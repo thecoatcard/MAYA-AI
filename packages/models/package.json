@@ -1,0 +1,11 @@
+{
+  "name": "@coatcard/models",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "src/index.ts",
+  "dependencies": {
+    "@google/genai": "^1.0.0",
+    "@coatcard/core": "workspace:*"
+  }
+}

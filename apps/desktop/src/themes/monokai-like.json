@@ -1,0 +1,18 @@
+﻿{
+  "$schema": "coatcard-theme/1",
+  "id": "monokai-like",
+  "name": "Monokai-like",
+  "type": "dark",
+  "tokens": {
+    "surface.base": "#232420", "surface.raised": "#2b2c26", "surface.overlay": "#33342d", "surface.high": "#3d3e35", "list.hover": "#383931",
+    "border.subtle": "#32332c", "border.default": "#44463c", "border.strong": "#5e6054", "input.border": "#bcbcae",
+    "text.primary": "#f1f1e8", "text.strong": "#ffffff", "text.secondary": "#bcbcae", "text.onAccent": "#161710",
+    "accent.base": "#a6e22e", "accent.alt": "#b390ff", "accent.gradFrom": "#a6e22e", "accent.gradTo": "#c2ee5a",
+    "status.ok": "#a6e22e", "status.warn": "#e6db74", "status.bad": "#ff7da6", "status.info": "#66d9ef", "status.dangerSolid": "#c2185b", "text.onSolid": "#ffffff",
+    "scrim": "rgba(10, 10, 6, 0.6)", "shadow.color": "#000000",
+    "code.bg": "#1c1d19", "code.head": "#272822",
+    "chat.userBubbleFrom": "#44493a", "chat.userBubbleTo": "#4a4d3a", "chat.userFg": "#f8f8f0",
+    "kind.pptx": "#fd971f", "kind.docx": "#66d9ef", "kind.xlsx": "#a6e22e", "kind.pdf": "#ff6b9a", "kind.image": "#b390ff", "kind.code": "#66d9ef", "kind.md": "#c2b8ff",
+    "syntax.kw": "#ff6b9a", "syntax.str": "#e6db74", "syntax.com": "#9a9a84", "syntax.num": "#b390ff", "syntax.fn": "#a6e22e", "syntax.type": "#66d9ef", "syntax.attr": "#fd971f", "syntax.var": "#f1f1e8", "syntax.add": "#a6e22e", "syntax.del": "#ff6b9a"
+  }
+}

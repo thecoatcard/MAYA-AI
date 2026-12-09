@@ -1,0 +1,133 @@
+/* ============================================================================================================
+   Design tokens, three layers (docs/DESIGN_SYSTEM.md sections 2-6, 10, 13). Components use layers 2 and 3 only, never a
+   colour literal (scripts/check-css.mjs). Reset, scrollbars, focus ring and body live in base.css.
+   1. Theme layer   --t-*   colours a theme sets. The values below are the defaults = Coatcard Dark, mirrored in
+                            src/themes/coatcard-dark.json (a test keeps them identical). applyTheme() overrides them on :root.
+   2. Semantic      legacy names (--bg, --panel, --fg ...) alias layer 1, plus derived tokens computed with color-mix(),
+                            so a theme only declares base colours.
+   3. Non-colour    radii, spacing, type scale, sizes, density, z-index, motion. Mirrored for GSAP in src/lib/tokens.ts
+                            (a test keeps TOKEN_DEFAULTS identical to the plain values declared here).
+   Retired names stay as DEPRECATED aliases (marked below) until Stage 11 removes them; new CSS must not use them.
+   ============================================================================================================ */
+
+/* ---------- Layer 1: theme-set colours (defaults: Coatcard Dark) ---------- */
+:root {
+  color-scheme: dark;
+  --t-surface-base: #0a0e1b; --t-surface-raised: #101629; --t-surface-overlay: #172037; --t-surface-high: #1f2a47; --t-list-hover: #1b2542;
+  --t-border-subtle: #161e35; --t-border-default: #1f2842; --t-border-strong: #2e3a5c; --t-input-border: #9ba7c7;
+  --t-text-primary: #e9edf9; --t-text-strong: #ffffff; --t-text-secondary: #9ba7c7; --t-text-onAccent: #0a0e1b;
+  --t-accent-base: #8e9bff; --t-accent-alt: #b08cff; --t-accent-gradFrom: #93a0ff; --t-accent-gradTo: #b39bff;
+  --t-status-ok: #4ade80; --t-status-warn: #fbbf24; --t-status-bad: #ff7b7b; --t-status-info: #60a5fa; --t-status-dangerSolid: #d92d43; --t-text-onSolid: #ffffff;
+  --t-scrim: rgba(3, 6, 16, .62); --t-shadow-color: #000000;
+  --t-code-bg: #070b17; --t-code-head: #0d1426;
+  --t-chat-userBubbleFrom: #2a3560; --t-chat-userBubbleTo: #2c2f63; --t-chat-userFg: #f2f4ff;
+  --t-kind-pptx: #fb923c; --t-kind-docx: #60a5fa; --t-kind-xlsx: #4ade80; --t-kind-pdf: #ff7b7b; --t-kind-image: #c084fc; --t-kind-code: #7dd3fc; --t-kind-md: #a5b4fc;
+  --t-syntax-kw: #c4a7ff; --t-syntax-str: #9ee2a8; --t-syntax-com: #7f8cb0; --t-syntax-num: #ffb98a; --t-syntax-fn: #8fc7ff; --t-syntax-type: #ffd98a; --t-syntax-attr: #8de3e0; --t-syntax-var: #f9a8d4; --t-syntax-add: #4ade80; --t-syntax-del: #ff7b7b;
+}
+
+/* ---------- Layer 3: non-colour tokens (theme independent) ---------- */
+:root {
+  /* radii: small set (section 5.2). 2xs badges/kbd/checkbox, xs controls, sm cards/popovers, md dialogs only, pill dots/switches */
+  --r-2xs: 4px; --r-xs: 6px; --r-sm: 8px; --r-md: 12px; --r-pill: 999px;
+  /* spacing, 4px base (section 5.1) */
+  --s-0h: 2px; --s-1: 4px; --s-1h: 6px; --s-2: 8px; --s-3: 12px; --s-4: 16px; --s-5: 24px; --s-6: 32px; --s-7: 40px; --s-8: 48px;
+  /* type scale (section 4): 13px is the default UI size, 14px chat and document body */
+  --fs-2xs: 11px; --fs-xs: 12px; --fs-sm: 13px; --fs-base: 14px; --fs-lg: 16px; --fs-xl: 20px; --fs-2xl: 24px;
+  --fw-regular: 400; --fw-medium: 500; --fw-semibold: 600;
+  --lh-tight: 1.3; --lh-ui: 1.4; --lh-body: 1.55;
+  --tnum: tabular-nums; /* font-variant-numeric for counts, times, sizes and tables (class .tnum in base.css) */
+  --tracking-display: -0.01em; /* letter-spacing at 20px and above only */
+  /* fonts: Inter Variable is bundled (styles/fonts.css); the system stack keeps text readable while it loads and if it fails */
+  --font: "Inter Variable", Inter, "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", "Segoe UI Symbol", "Cambria Math", sans-serif;
+  --mono: "Cascadia Code", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  /* density, comfortable defaults (section 6); :root[data-density="compact"] below overrides the rows that change */
+  --control-h: 32px; --control-h-sm: 28px; --control-h-lg: 36px;
+  --row-h: 32px; --row-h-2: 52px; --table-row-h: 36px; --panel-header-h: 32px; --tab-h: 32px; --toolbar-h: 40px;
+  --titlebar-h: 36px; --statusbar-h: 24px; --activitybar-w: 48px;
+  /* other sizes */
+  --sidebar-w: 252px; --page-header-h: 60px; --thread-min-h: 160px; --win-btn-w: 46px;
+  --page-max-w: 1100px; --page-max-w-wide: 1280px; --page-pad-x: var(--s-5);
+  --w-reading: 760px; --w-form: 720px; --w-list: 960px; --w-wide: 1200px;
+  --icon-xs: 12px; --icon-sm: 14px; --icon-md: 16px; --icon-lg: 20px;
+  /* z-index scale */
+  --z-raised: 1; --z-sticky: 2; --z-exiting: 4; --z-scrim: 20; --z-overlay: 30; --z-popover: 50; --z-modal: 100;
+  /* motion (section 10): durations and easings; the GSAP helpers read the same values via lib/tokens.ts */
+  --dur-fast: 120ms; --dur-base: 160ms; --dur-slow: 200ms; --spinner-slow: 1600ms;
+  --ease-out: cubic-bezier(.2, .7, .2, 1); --ease-in-out: cubic-bezier(.65, 0, .35, 1);
+  --tooltip-delay: 400ms;
+  /* per-brightness strengths used by the derived colour tokens (overridden for light and hc below) */
+  --accent-soft-pct: 15%; --ring-pct: 38%; --hover-mix: white;
+  --tone-fill-pct: 14%; --tone-fg-pct: 100%; /* chip recipe (section 3.2), dark */
+  --shadow-pct-2: 45%; --shadow-pct-3: 55%;
+
+  /* DEPRECATED aliases (removed in Stage 11): old names for the scales above, mapped to the nearest step */
+  --r-lg: var(--r-md);                                                   /* 16 -> 12 */
+  --fs-meta: var(--fs-xs); --fs-status: var(--fs-xs);                   /* 11.5, 12.5 -> 12 */
+  --fs-md: var(--fs-base);                                              /* 15 -> 14 */
+  --t-fast: var(--dur-fast); --t-base: var(--dur-base); --t-slow: var(--dur-slow); --ease: var(--ease-out);
+  --spring: var(--ease-out);                                            /* springs are retired */
+}
+:root[data-density="compact"] {
+  --control-h: 28px; --control-h-sm: 24px; --control-h-lg: 32px;
+  --row-h: 28px; --row-h-2: 44px; --table-row-h: 28px; --panel-header-h: 28px; --tab-h: 28px;
+  --activitybar-w: 44px;
+}
+:root[data-theme="light"] { --accent-soft-pct: 10%; --ring-pct: 36%; --hover-mix: black; --tone-fill-pct: 10%; --tone-fg-pct: 75%; --shadow-pct-2: 12%; --shadow-pct-3: 18%; }
+:root[data-theme="hc"] { --shadow-pct-2: 70%; --shadow-pct-3: 80%; --accent-soft-pct: 22%; --ring-pct: 70%; --tone-fill-pct: 0%; --tone-fg-pct: 100%; }
+
+/* ---------- Layer 2: semantic names + derived tokens ---------- */
+:root {
+  --bg: var(--t-surface-base); --panel: var(--t-surface-raised); --panel-2: var(--t-surface-overlay); --elev-3: var(--t-surface-high); --hover: var(--t-list-hover);
+  --elev-1: var(--panel); --elev-2: var(--panel-2);
+  --border: var(--t-border-default); --border-soft: var(--t-border-subtle); --border-strong: var(--t-border-strong);
+  --fg: var(--t-text-primary); --fg-strong: var(--t-text-strong); --dim: var(--t-text-secondary);
+  --accent: var(--t-accent-base); --accent-2: var(--t-accent-alt); --accent-fg: var(--t-text-onAccent);
+  --accent-soft: color-mix(in srgb, var(--accent) var(--accent-soft-pct), transparent);
+  --accent-hover: color-mix(in srgb, var(--accent) 88%, var(--hover-mix)); --accent-active: color-mix(in srgb, var(--accent) 78%, var(--hover-mix));
+  --ring: color-mix(in srgb, var(--accent) var(--ring-pct), transparent);
+  --ok: var(--t-status-ok); --warn: var(--t-status-warn); --bad: var(--t-status-bad); --info: var(--t-status-info);
+  --danger-solid: var(--t-status-dangerSolid); --on-solid: var(--t-text-onSolid);
+  --scrim: var(--t-scrim); --shadow-color: var(--t-shadow-color);
+  /* elevation (section 5.3): flat by default; shadows only on floating (2) and modal (3) layers and drag ghosts */
+  --shadow-1: none;
+  --shadow-2: 0 4px 12px color-mix(in srgb, var(--t-shadow-color) var(--shadow-pct-2), transparent);
+  --shadow: 0 16px 40px color-mix(in srgb, var(--t-shadow-color) var(--shadow-pct-3), transparent);
+  --code-bg: var(--t-code-bg); --code-head: var(--t-code-head);
+  /* chat: a solid user block. chat.userBubbleFrom is the one colour consumed; userBubbleTo and accent.gradFrom/gradTo are ignored (schema keeps them for old user themes) */
+  --user-bg: var(--panel-2); --user-bubble: var(--t-chat-userBubbleFrom); --user-fg: var(--t-chat-userFg);
+  --user-border: color-mix(in srgb, var(--accent) 30%, transparent);
+  --kind-pptx: var(--t-kind-pptx); --kind-docx: var(--t-kind-docx); --kind-xlsx: var(--t-kind-xlsx); --kind-pdf: var(--t-kind-pdf); --kind-image: var(--t-kind-image);
+  --kind-code: var(--t-kind-code); --kind-md: var(--t-kind-md);
+  --syntax-kw: var(--t-syntax-kw); --syntax-str: var(--t-syntax-str); --syntax-com: var(--t-syntax-com); --syntax-num: var(--t-syntax-num); --syntax-fn: var(--t-syntax-fn);
+  --syntax-type: var(--t-syntax-type); --syntax-attr: var(--t-syntax-attr); --syntax-var: var(--t-syntax-var); --syntax-add: var(--t-syntax-add); --syntax-del: var(--t-syntax-del);
+  --tok-kw: var(--syntax-kw); --tok-str: var(--syntax-str); --tok-com: var(--syntax-com); --tok-num: var(--syntax-num); --tok-fn: var(--syntax-fn);
+  --tok-type: var(--syntax-type); --tok-attr: var(--syntax-attr); --tok-var: var(--syntax-var); --tok-add: var(--syntax-add); --tok-del: var(--syntax-del);
+  /* IDE-style parts: optional theme tokens defaulting to the core surfaces (fallbacks pinned by OPTIONAL_FALLBACK in lib/theme/schema.ts) */
+  --titlebar-bg: var(--t-titleBar-bg, var(--bg)); --activitybar-bg: var(--t-activityBar-bg, var(--bg)); --activitybar-fg: var(--t-activityBar-fg, var(--dim));
+  --sidebar-bg: var(--t-sideBar-bg, var(--bg)); --statusbar-bg: var(--t-statusBar-bg, var(--bg)); --statusbar-fg: var(--t-statusBar-fg, var(--dim));
+  --editor-bg: var(--t-editor-bg, var(--bg)); --tab-active-bg: var(--t-tab-activeBg, var(--bg)); --tab-inactive-bg: var(--t-tab-inactiveBg, var(--panel));
+  --input-bg: var(--t-input-bg, var(--bg)); --input-border: var(--t-input-border, var(--border-strong));
+  --focus-border: var(--t-focus-border, var(--accent)); --sash-idle: transparent; --sash-hover: var(--t-sash-hover, var(--accent)); --sash-active: var(--t-sash-active, var(--accent));
+  --terminal-bg: var(--t-terminal-bg, var(--code-bg)); --terminal-fg: var(--t-terminal-fg, var(--fg)); --link: var(--t-text-link, var(--accent));
+  /* email preview canvas: mail renders on white in every theme, on purpose */
+  --paper: #ffffff; --paper-fg: #222222;
+
+  /* DEPRECATED aliases (removed in Stage 11): gradients, glass, wash, sheen and glows are retired (section 5.3). Each maps to the
+     nearest flat value. Tokens used as a background-image layer stay valid images (a one-colour gradient), so existing
+     `linear-gradient(...) padding-box, var(--grad-border) border-box` declarations keep parsing. */
+  --grad: var(--accent); --grad-hover: var(--accent-hover);
+  --grad-border: linear-gradient(var(--border), var(--border));
+  --glass: var(--panel); --glass-strong: var(--panel-2);
+  --sheen: linear-gradient(transparent, transparent);
+  --glow: none; --glow-soft: none;
+}
+
+/* Chip tone recipe (section 3.2): `data-tone="ok|warn|bad|info|accent"` sets the tone; --tone-fill / --tone-fg are the tinted surface and its text.
+   Declared per element (not on :root) because they read --tone, which only exists there. Contrast is pinned by themes.test.ts. */
+[data-tone="ok"] { --tone: var(--ok); } [data-tone="warn"] { --tone: var(--warn); } [data-tone="bad"] { --tone: var(--bad); }
+[data-tone="info"] { --tone: var(--info); } [data-tone="accent"] { --tone: var(--accent); }
+:where([data-tone]) { --tone-fill: color-mix(in srgb, var(--tone) var(--tone-fill-pct), var(--panel)); --tone-fg: color-mix(in srgb, var(--tone) var(--tone-fg-pct), var(--fg)); }
+
+@media (prefers-contrast: more) {
+  :root { --border: color-mix(in srgb, var(--t-border-default) 55%, var(--t-text-primary)); --border-strong: color-mix(in srgb, var(--t-border-strong) 45%, var(--t-text-primary)); --dim: color-mix(in srgb, var(--t-text-secondary) 65%, var(--t-text-strong)); --ring: color-mix(in srgb, var(--accent) 75%, transparent); --syntax-com: color-mix(in srgb, var(--t-syntax-com) 60%, var(--t-text-strong)); }
+}

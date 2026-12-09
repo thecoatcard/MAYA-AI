@@ -1,47 +1,12 @@
-# Dependencies and build output
-node_modules/
-dist/
-build/
-out/
-.next/
-coverage/
-__pycache__/
-*.pyc
-.venv/
-venv/
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-
-# Secrets and credentials: never commit (see governance/SECURITY_POLICY.md)
+node_modules
+dist
 .env
-.env.*
-!.env.example
-*.pem
-*.key
-*.p12
-*.pfx
-*.jks
-*.keystore
-id_rsa
-id_rsa.*
-id_ed25519
-id_ed25519.*
-credentials.json
-service-account*.json
-*.tfstate
-*.tfstate.*
-.netrc
-secrets/
+outputs
+.coatcard
 
-# Local, per-developer tool state
-.claude/settings.local.json
-CLAUDE.local.md
-AGENTS.local.md
-.codemie/
-
-# Logs and OS files
-*.log
-npm-debug.log*
-.DS_Store
-Thumbs.db
+apps/desktop/scripts/.qa-out
+apps/desktop/release/
+apps/desktop/.playwright-mcp/
+apps/desktop/stage*.log
+stage*.log
+tsconfig.tsbuildinfo

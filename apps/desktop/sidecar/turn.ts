@@ -1,0 +1,162 @@
+import { redactSecrets } from "@coatcard/tools-fs";
+import { summarizeArgs } from "./activity.js";
+
+export type StepStatus = "running" | "done" | "error" | "denied";
+export interface Step {
+  turnId: string;
+  id: string;
+  kind: "thinking" | "tool";
+  tool?: string;
+  title: string;
+  detail?: string;
+  status: StepStatus;
+  startedAt: number;
+  endedAt?: number;
+  /** Why the tool ran without asking (additive): a permission mode, a stored rule, or the user's approval. */
+  approvedBy?: "mode:auto-edit" | "mode:allow-all" | "rule" | "user";
+}
+export type Emit = (event: string, data: unknown) => void;
+
+const DETAIL_MAX = 200;
+const THOUGHT_MAX = 8000;
+const THOUGHT_THROTTLE_MS = 120;
+const PRIMARY = ["path", "file_path", "filepath", "query", "command", "cmd", "url", "q", "name", "to", "repo"];
+
+/** Short, redacted description of tool args: the primary field (path/query/command...) first 200 chars; never bulk content. */
+export function stepDetail(args: unknown): string | undefined {
+  if (!args || typeof args !== "object") return undefined;
+  const a = args as Record<string, unknown>;
+  for (const k of PRIMARY) {
+    const v = a[k];
+    if (typeof v === "string" && v.trim()) return redactSecrets(v.replace(/\s+/g, " ").trim().slice(0, DETAIL_MAX));
+  }
+  const s = summarizeArgs(args, DETAIL_MAX);
+  return s || undefined;
+}
+
+/** Tracks one chat turn: emits turn.start / step / turn.end. */
+export class TurnTracker {
+  readonly startedAt: number;
+  private steps = new Map<string, Step>();
+  private seq = 0;
+  private thinking?: Step;
+  private lastThoughtEmit = 0;
+  private turns = 0;
+  private outTokens = 0;
+  private modelMs = 0;
+  private replyChars = 0;
+  private cachedTokens: number | undefined;
+  private ttftMs: number | undefined;
+  private lastMark: number;
+
+  constructor(readonly id: string, private emit: Emit, private now: () => number = Date.now) {
+    this.startedAt = this.lastMark = now();
+    emit("turn.start", { turnId: id, startedAt: this.startedAt });
+  }
+
+  private put(s: Step) {
+    this.steps.set(s.id, s);
+    this.emit("step", { ...s });
+  }
+
+  /** Characters of reply text/thoughts since the last reply boundary (used to estimate tokens when usage is missing). */
+  addChars(n: number) { this.replyChars += n; }
+
+  thought(text: string, final: boolean) {
+    const t = this.now();
+    let s = this.thinking;
+    if (!s) {
+      s = this.thinking = { turnId: this.id, id: `${this.id}-think-${++this.seq}`, kind: "thinking", title: "Thinking", status: "running", startedAt: final ? this.lastMark : t };
+      // streaming: the step starts when thoughts start; non-streaming: thoughts arrive with the reply, so it spans the model call
+    } else if (!final && t - this.lastThoughtEmit < THOUGHT_THROTTLE_MS) {
+      s.detail = redactSecrets(text.slice(0, THOUGHT_MAX));
+      return;
+    }
+    s.detail = redactSecrets(text.slice(0, THOUGHT_MAX));
+    this.lastThoughtEmit = t;
+    if (final) { s.status = "done"; s.endedAt = t; this.thinking = undefined; this.replyChars += text.length; }
+    this.put(s);
+  }
+
+  private closeThinking() {
+    const s = this.thinking;
+    if (!s) return;
+    this.thinking = undefined;
+    s.status = "done"; s.endedAt = this.now();
+    this.put(s);
+  }
+
+  /** Step starts (or is re-seen by the legacy onTool "run" hook): idempotent per id. */
+  toolStart(name: string, args: unknown, callId?: string): Step {
+    const id = callId ?? `${name}-${++this.seq}`;
+    const have = this.steps.get(id);
+    if (have) return have;
+    this.closeThinking();
+    const detail = stepDetail(args);
+    const s: Step = { turnId: this.id, id, kind: "tool", tool: name, title: name, ...(detail ? { detail } : {}), status: "running", startedAt: this.now() };
+    this.put(s);
+    return s;
+  }
+
+  toolEnd(name: string, args: unknown, info: { ok: boolean; ms: number; error?: string; denied?: boolean; revised?: boolean; feedback?: string; approvedBy?: Step["approvedBy"] }, callId?: string): Step {
+    const s = this.steps.get(callId ?? "") ?? this.toolStart(name, args, callId);
+    if (info.approvedBy) s.approvedBy = info.approvedBy;
+    s.status = info.denied || info.revised ? "denied" : info.ok ? "done" : "error";
+    s.endedAt = this.now();
+    // A revision request is shown as a denied step (additive contract: no new status) whose detail says what was asked.
+    if (info.revised) s.detail = redactSecrets(`Revision requested: ${(info.feedback ?? "").replace(/\s+/g, " ")}`).slice(0, DETAIL_MAX);
+    if (!info.ok && info.error && !info.denied) s.detail = [s.detail, redactSecrets(info.error).replace(/\s+/g, " ").slice(0, DETAIL_MAX)].filter(Boolean).join(" - ").slice(0, DETAIL_MAX * 2);
+    this.lastMark = s.endedAt;
+    this.put(s);
+    return s;
+  }
+
+  /** One model reply finished. */
+  usage(u: { outputTokens?: number; thoughtTokens?: number; cachedTokens?: number }, ms: number, ttftMs?: number) {
+    if (this.ttftMs === undefined && typeof ttftMs === "number") this.ttftMs = Math.max(0, Math.round(ttftMs));
+    if (typeof u.cachedTokens === "number") this.cachedTokens = (this.cachedTokens ?? 0) + u.cachedTokens;
+    this.closeThinking();
+    this.turns++;
+    this.modelMs += Math.max(0, ms);
+    const known = typeof u.outputTokens === "number" ? u.outputTokens + (u.thoughtTokens ?? 0) : undefined;
+    this.outTokens += known ?? Math.ceil(this.replyChars / 4);
+    this.replyChars = 0;
+    this.lastMark = this.now();
+  }
+
+  /** Finalise dangling steps (abort/error) and emit turn.end. */
+  end() {
+    this.closeThinking();
+    for (const s of this.steps.values()) {
+      if (s.status === "running") { s.status = "error"; s.endedAt = this.now(); this.put(s); }
+    }
+    const endedAt = this.now();
+    // text produced by a reply that never reported usage (aborted mid-stream) still counts as an estimate
+    const outputTokens = this.outTokens + Math.ceil(this.replyChars / 4);
+    const secs = this.modelMs / 1000;
+    const tokensPerSec = secs > 0 && outputTokens > 0 ? Math.round((outputTokens / secs) * 10) / 10 : 0;
+    this.emit("turn.end", { turnId: this.id, endedAt, steps: this.steps.size, turns: this.turns, outputTokens, tokensPerSec, ...(this.ttftMs !== undefined ? { ttftMs: this.ttftMs } : {}), ...(this.cachedTokens !== undefined ? { cachedTokens: this.cachedTokens } : {}) });
+  }
+}
+
+/** Voice: map LiveEvents.onToolStatus to step events (turnId "voice"). */
+export class VoiceSteps {
+  private n = 0;
+  private open = new Map<string, Step[]>();
+  constructor(private emit: Emit, private now: () => number = Date.now) {}
+  status(name: string, status: "run" | "denied" | "error" | "done") {
+    const put = (s: Step) => this.emit("step", { ...s });
+    if (status === "run") {
+      const s: Step = { turnId: "voice", id: `${name}-${++this.n}`, kind: "tool", tool: name, title: name, status: "running", startedAt: this.now() };
+      (this.open.get(name) ?? this.open.set(name, []).get(name)!).push(s);
+      put(s);
+      return;
+    }
+    const q = this.open.get(name);
+    let s = q?.shift();
+    if (!s) s = { turnId: "voice", id: `${name}-${++this.n}`, kind: "tool", tool: name, title: name, status: "running", startedAt: this.now() };
+    s.status = status === "done" ? "done" : status;
+    s.endedAt = this.now();
+    put(s);
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "name": "@coatcard/tools-agent",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "src/index.ts",
+  "dependencies": {
+    "@coatcard/core": "workspace:*",
+    "@coatcard/models": "workspace:*",
+    "zod": "^4.0.0"
+  }
+}

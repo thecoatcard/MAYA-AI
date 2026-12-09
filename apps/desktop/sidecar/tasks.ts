@@ -1,0 +1,387 @@
+import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { redactSecrets } from "@coatcard/tools-fs";
+import { webStepSummary } from "@coatcard/tools-web";
+import { describeError, isPermissionMode, logDetail, type ApprovedBy, type ImagePart, type PermissionMode, type UserError } from "@coatcard/core";
+import { atomicWriteFile, KeyedQueue } from "./fsutil.js";
+
+export type TaskStatus = "queued" | "running" | "waiting-input" | "done" | "failed" | "cancelled";
+export interface TaskTodo { content: string; status: "pending" | "in_progress" | "completed" }
+export interface TaskStep { id: string; name: string; summary: string; status: "running" | "done" | "error" | "denied"; startedAt: string; ms?: number; error?: string; /** Why the call ran without a prompt (the task's own mode, a rule, or the user's click). */ approvedBy?: ApprovedBy }
+/** A stored image attached to a task (bytes live under .coatcard/attachments/task-<id>/, never in tasks.json). */
+export interface TaskImageRef { id: string; name: string; mime: string; bytes: number }
+export interface Task {
+  id: string;
+  title: string;
+  /** What the agent is asked to do ("Run this task: <prompt>"). */
+  prompt: string;
+  status: TaskStatus;
+  /** This task's OWN permission mode (set at creation, changed only by tasks.setMode; global mode changes never touch it). Older tasks: manual. */
+  mode: PermissionMode;
+  /** Images attached at creation (references only). */
+  images?: TaskImageRef[];
+  createdAt: string;
+  startedAt?: string;
+  finishedAt?: string;
+  todos: TaskTodo[];
+  result?: string;
+  /** Structured user-safe failure (set when status is failed). */
+  error?: UserError;
+  /** true exactly while status is "waiting-input" (kept for older UIs) */
+  waitingForUser?: boolean;
+  /** Tool-call log (capped) */
+  steps: TaskStep[];
+  /** Streamed assistant text (capped, keeps the tail) */
+  output: string;
+}
+/** What task.update / tasks.list carry: the task without the bulky log. */
+export type TaskSummary = Omit<Task, "steps" | "output"> & { stepCount: number; outputLength: number };
+
+export interface TaskAgentLike { send(text: string, opts?: { images?: ImagePart[] }): Promise<string>; abort?(): void }
+export interface TaskAgentHandlers {
+  taskId: string;
+  cwd: string;
+  /** The task's mode when the agent is built (the host keeps a live controller for it; see setMode). */
+  mode: PermissionMode;
+  onTool(name: string, args: unknown, status: string): void;
+  onToolStart(name: string, args: unknown, callId: string): void;
+  onToolEnd(name: string, args: unknown, info: { ok: boolean; ms: number; error?: string; denied?: boolean; approvedBy?: ApprovedBy }, callId?: string): void;
+  onText(text: string): void;
+  onDelta(d: { type: "text"; text: string } | { type: "thought"; text: string } | { type: "reset" }): void;
+  onTodos(todos: TaskTodo[]): void;
+}
+
+export const MAX_RUNNING_TASKS = 3;
+export const MAX_STORED_TASKS = 50;
+export const TASK_LIMITS = { prompt: 20_000, title: 120, result: 8000, output: 20_000, steps: 100, summary: 160 };
+const queue = new KeyedQueue();
+const ORPHAN = "Interrupted: the app was closed while this task was running.";
+const ACTIVE = new Set<TaskStatus>(["running", "waiting-input"]);
+const STATUSES = new Set<TaskStatus>(["queued", "running", "waiting-input", "done", "failed", "cancelled"]);
+const oneLine = (s: string, n: number) => s.replace(/\s+/g, " ").trim().slice(0, n);
+
+export function summarizeStepArgs(args: unknown, tool?: string): string {
+  if (!args || typeof args !== "object") return "";
+  const web = tool ? webStepSummary(tool, args) : undefined;
+  if (web) return redactSecrets(oneLine(web, TASK_LIMITS.summary));
+  const s = Object.entries(args as Record<string, unknown>).map(([k, v]) => `${k}=${typeof v === "string" ? v : JSON.stringify(v)}`).join(" ");
+  return redactSecrets(oneLine(s, TASK_LIMITS.summary));
+}
+
+const toSummary = (t: Task): TaskSummary => {
+  const { steps, output, ...rest } = t;
+  return structuredClone({ ...rest, stepCount: steps.length, outputLength: output.length });
+};
+
+export class TaskManager {
+  private tasks: Task[] = [];
+  private live = new Map<string, { agent?: TaskAgentLike; cancelled: boolean }>();
+  private cwd: string;
+  private timer?: ReturnType<typeof setTimeout>;
+  constructor(private o: {
+    cwd: string;
+    makeAgent(h: TaskAgentHandlers): TaskAgentLike;
+    /** Expand `@` mentions / `/` commands in the prompt right before it is sent (the stored prompt stays as typed). */
+    expandPrompt?(text: string, taskId: string): Promise<string | { text: string; images?: ImagePart[] }>;
+    /** Images stored for the task, loaded (base64 attached) right before the prompt is sent. */
+    loadImages?(task: Task): Promise<ImagePart[]>;
+    /** Mode for tasks created without an explicit one (the current global mode). */
+    defaultMode?(): PermissionMode;
+    /** A task's mode changed through setMode (live controllers follow). */
+    onModeChange?(id: string, mode: PermissionMode): void;
+    /** A task was deleted or trimmed (drop its stored attachments). */
+    onRemoved?(task: Task): void;
+    emit(task: TaskSummary): void;
+    /** Streaming events keyed by taskId (task.step / task.output). */
+    emitEvent?(event: "task.step" | "task.output", data: unknown): void;
+    activity?(kind: "task", title: string, status: string): void;
+    /** Called before a task's pending permission requests must be dropped (cancel / finish). */
+    onSettled?(taskId: string): void;
+    max?: number;
+  }) { this.cwd = o.cwd; }
+
+  private file = (cwd = this.cwd) => join(cwd, ".coatcard", "tasks.json");
+  private max = () => this.o.max ?? MAX_RUNNING_TASKS;
+
+  /** Load tasks of a workspace; active tasks on disk are orphans and become 'failed'. Pending writes of the previous folder are flushed first. */
+  async load(cwd: string): Promise<void> {
+    await this.flush();
+    this.cwd = cwd;
+    this.tasks = [];
+    try {
+      const j = JSON.parse(await readFile(this.file(cwd), "utf8"));
+      if (Array.isArray(j?.tasks)) this.tasks = j.tasks.filter(validTask).slice(0, MAX_STORED_TASKS).map(normalize);
+    } catch { /* none */ }
+    let changed = false;
+    for (const t of this.tasks) {
+      delete t.waitingForUser;
+      if (ACTIVE.has(t.status)) { t.status = "failed"; t.finishedAt = new Date().toISOString(); t.result = t.result ?? ORPHAN; changed = true; }
+    }
+    if (changed) await this.persist();
+  }
+
+  list(): TaskSummary[] { return this.tasks.map(toSummary); }
+  /** Full task including log (steps) and streamed output. */
+  get(id: string): Task {
+    const t = this.find(id);
+    return structuredClone(t);
+  }
+  runningCount(): number { return this.live.size; }
+  private find(id: string): Task {
+    const t = this.tasks.find((x) => x.id === id);
+    if (!t) throw new Error("unknown task id");
+    return t;
+  }
+
+  /** Create a queued task (not started). */
+  create(prompt: string, title?: string, mode?: PermissionMode): TaskSummary {
+    const task = this.build(prompt, title, "queued", mode);
+    this.add(task);
+    return toSummary(task);
+  }
+
+  /** Start a queued (or finished: re-run) task. Throws when the concurrency cap is reached. */
+  start(id: string): TaskSummary {
+    const task = this.find(id);
+    if (this.live.has(id) || ACTIVE.has(task.status)) throw new Error("task is already running");
+    this.guardCap();
+    if (task.status !== "queued") { // re-run: fresh log
+      task.steps = []; task.output = ""; task.todos = []; delete task.result; delete task.error; delete task.finishedAt;
+    }
+    task.status = "running";
+    task.startedAt = new Date().toISOString();
+    this.launch(task);
+    return toSummary(task);
+  }
+
+  /** Create and start in one go (legacy task.run). */
+  run(text: string): TaskSummary {
+    this.guardCap();
+    const task = this.build(text, undefined, "running", undefined);
+    task.startedAt = task.createdAt;
+    this.add(task);
+    this.launch(task);
+    return toSummary(task);
+  }
+
+  /** Attach stored image references to a task (called right after create, before start). */
+  setImages(id: string, images: TaskImageRef[]): TaskSummary {
+    const task = this.find(id);
+    task.images = images.slice(0, 4);
+    this.changed(task);
+    return toSummary(task);
+  }
+
+  /**
+   * Change a queued or running task's mode. Applies live (the host's per-task controller follows via onModeChange).
+   * Hosts must enforce the allow-all confirmation before calling.
+   */
+  setMode(id: string, mode: PermissionMode): TaskSummary {
+    if (!isPermissionMode(mode)) throw new Error("unknown mode");
+    const task = this.find(id);
+    if (task.status !== "queued" && !this.live.has(id)) throw new Error("task is not queued or running");
+    if (task.mode !== mode) { task.mode = mode; this.changed(task); this.o.activity?.("task", `Task mode: ${task.title.slice(0, 40)} -> ${mode}`, "mode"); }
+    this.o.onModeChange?.(id, mode);
+    return toSummary(task);
+  }
+
+  /** The agent itself changed the task's mode (plan approved): record it, do not echo back to the controller. */
+  noteMode(id: string, mode: PermissionMode): void {
+    const task = this.tasks.find((t) => t.id === id);
+    if (task && task.mode !== mode) { task.mode = mode; this.changed(task); }
+  }
+
+  rename(id: string, title: string): TaskSummary {
+    const task = this.find(id);
+    const t = oneLine(title, TASK_LIMITS.title);
+    if (!t) throw new Error("title is empty");
+    task.title = t;
+    this.changed(task);
+    return toSummary(task);
+  }
+
+  /** Remove a task; a running one is cancelled first. */
+  delete(id: string): void {
+    const task = this.find(id);
+    if (this.live.has(id)) this.cancel(id);
+    this.tasks = this.tasks.filter((t) => t !== task);
+    this.o.onRemoved?.(task);
+    this.persistSoon();
+    this.o.activity?.("task", `Task deleted: ${task.title}`, "deleted");
+  }
+
+  private guardCap() {
+    if (this.live.size >= this.max()) throw new Error(`Too many tasks running (max ${this.max()}). Wait for one to finish or cancel it.`);
+  }
+  private build(prompt: string, title: string | undefined, status: TaskStatus, mode?: PermissionMode): Task {
+    const p = prompt.trim();
+    if (!p) throw new Error("prompt is empty");
+    return {
+      id: randomUUID(), title: oneLine(title?.trim() || p, title ? TASK_LIMITS.title : 60), prompt: p.slice(0, TASK_LIMITS.prompt), status, mode: mode && isPermissionMode(mode) ? mode : this.o.defaultMode?.() ?? "manual",
+      createdAt: new Date().toISOString(), todos: [], steps: [], output: "",
+    };
+  }
+  private add(task: Task) {
+    this.tasks.unshift(task);
+    this.trim();
+    this.changed(task);
+  }
+
+  private launch(task: Task) {
+    const state: { agent?: TaskAgentLike; cancelled: boolean } = { cancelled: false };
+    this.live.set(task.id, state);
+    this.changed(task);
+    this.o.activity?.("task", `Task started: ${task.title}`, "running");
+    const cwd = this.cwd;
+    const stepOf = (callId: string) => task.steps.find((s) => s.id === callId);
+    (async () => {
+      try {
+        state.agent = this.o.makeAgent({
+          taskId: task.id, cwd, mode: task.mode,
+          onTool: (name, _args, status) => this.o.activity?.("task", `${task.title.slice(0, 30)}: ${name}`, status),
+          onToolStart: (name, args, callId) => {
+            if (state.cancelled) return;
+            const step: TaskStep = { id: callId, name, summary: summarizeStepArgs(args, name), status: "running", startedAt: new Date().toISOString() };
+            task.steps.push(step);
+            if (task.steps.length > TASK_LIMITS.steps) task.steps.splice(0, task.steps.length - TASK_LIMITS.steps);
+            this.o.emitEvent?.("task.step", { taskId: task.id, step: { ...step } });
+            this.persistSoon();
+          },
+          onToolEnd: (name, args, info, callId) => {
+            if (state.cancelled) return;
+            let step = callId ? stepOf(callId) : undefined;
+            if (!step) { // agent did not report a start
+              step = { id: callId ?? randomUUID(), name, summary: summarizeStepArgs(args, name), status: "running", startedAt: new Date().toISOString() };
+              task.steps.push(step);
+            }
+            step.status = info.denied ? "denied" : info.ok ? "done" : "error";
+            step.ms = info.ms;
+            if (info.approvedBy) step.approvedBy = info.approvedBy;
+            if (info.error) step.error = redactSecrets(info.error).slice(0, 300);
+            this.o.emitEvent?.("task.step", { taskId: task.id, step: { ...step } });
+            this.persistSoon();
+          },
+          onText: (text) => this.appendOutput(task, state, text),
+          onDelta: (d) => { if (d.type === "text") this.appendOutput(task, state, d.text); },
+          onTodos: (todos) => { task.todos = todos.map((t) => ({ content: String(t.content).slice(0, 300), status: t.status })).slice(0, 50); this.changed(task); },
+        });
+        const images: ImagePart[] = this.o.loadImages && task.images?.length ? await this.o.loadImages(task) : [];
+        let text = task.prompt;
+        if (this.o.expandPrompt && /(^|[\s([{,;=])@|^\s*\//.test(task.prompt)) { // plain prompts skip the async hop
+          const ex = await this.o.expandPrompt(task.prompt, task.id);
+          if (typeof ex === "string") text = ex; else { text = ex.text; images.push(...(ex.images ?? [])); }
+        }
+        const out = await (images.length ? state.agent.send(text, { images }) : state.agent.send(text));
+        if (state.cancelled) return this.finish(task, "cancelled");
+        task.result = redactSecrets(out || "(no output)").slice(0, TASK_LIMITS.result);
+        this.finish(task, "done");
+      } catch (e) {
+        if (state.cancelled) return this.finish(task, "cancelled");
+        try { console.error(`[coatcard] task ${task.id}: ${logDetail(e)}`); } catch { /* ignore */ }
+        const ue = describeError(e instanceof Error && !(e as any).summary ? Object.assign(new Error(redactSecrets(e.message)), { name: e.name, status: (e as any).status }) : e);
+        const rs = (s: string, n: number) => redactSecrets(s).slice(0, n);
+        task.error = { ...ue, message: rs(ue.message, 300), ...(ue.hint ? { hint: rs(ue.hint, 240) } : {}), ...(ue.detail ? { detail: rs(ue.detail, 220) } : {}) };
+        task.result = rs(ue.kind === "unknown" ? ue.message : [ue.title, ue.message, ue.hint].filter(Boolean).join(" - "), 600);
+        this.finish(task, "failed");
+      }
+    })();
+  }
+
+  private appendOutput(task: Task, state: { cancelled: boolean }, text: string) {
+    if (state.cancelled || !text) return;
+    const t = redactSecrets(text);
+    task.output = (task.output + t).slice(-TASK_LIMITS.output);
+    this.o.emitEvent?.("task.output", { taskId: task.id, text: t });
+    this.persistSoon();
+  }
+
+  /** Flag a running task as waiting for (or no longer waiting for) input (approval, question, plan review). */
+  setWaiting(id: string, waiting: boolean): void {
+    const task = this.tasks.find((t) => t.id === id);
+    if (!task || !this.live.has(id)) return;
+    const next: TaskStatus = waiting ? "waiting-input" : "running";
+    if (task.status === next) return;
+    task.status = next;
+    if (waiting) task.waitingForUser = true; else delete task.waitingForUser;
+    this.changed(task);
+  }
+
+  /** Cancel a running/waiting task (aborts its agent), or a queued one. */
+  cancel(id: string): TaskSummary {
+    const task = this.find(id);
+    const st = this.live.get(id);
+    if (!st) {
+      if (task.status !== "queued") throw new Error("task is not running");
+      task.status = "cancelled";
+      task.finishedAt = new Date().toISOString();
+      this.changed(task);
+      return toSummary(task);
+    }
+    st.cancelled = true;
+    this.o.onSettled?.(id);
+    try { st.agent?.abort?.(); } catch { /* ignore */ }
+    this.finish(task, "cancelled"); // immediate; the late send() rejection is ignored (already settled)
+    return toSummary(task);
+  }
+
+  abortAll(): void {
+    for (const id of [...this.live.keys()]) { try { this.cancel(id); } catch { /* ignore */ } }
+  }
+
+  private finish(task: Task, status: TaskStatus) {
+    if (!this.live.has(task.id)) return; // already settled
+    this.live.delete(task.id);
+    task.status = status;
+    delete task.waitingForUser;
+    task.finishedAt = new Date().toISOString();
+    for (const s of task.steps) if (s.status === "running") s.status = status === "cancelled" ? "denied" : "error";
+    this.o.onSettled?.(task.id);
+    this.changed(task);
+    this.o.activity?.("task", `Task ${status}: ${task.title}`, status);
+  }
+
+  private trim() {
+    if (this.tasks.length <= MAX_STORED_TASKS) return;
+    // Drop the oldest finished tasks first; never an active one.
+    for (let i = this.tasks.length - 1; i >= 0 && this.tasks.length > MAX_STORED_TASKS; i--) if (!ACTIVE.has(this.tasks[i].status) && this.tasks[i].status !== "queued") this.o.onRemoved?.(this.tasks.splice(i, 1)[0]);
+  }
+
+  private changed(task: Task) {
+    this.o.emit(toSummary(task));
+    void this.persist();
+  }
+
+  /** Debounced persistence for high-frequency updates (steps, output). */
+  private persistSoon() {
+    if (this.timer) return;
+    this.timer = setTimeout(() => { this.timer = undefined; void this.persist(); }, 1000);
+    this.timer.unref?.();
+  }
+  /** Write now (e.g. before switching workspace / shutdown). */
+  async flush(): Promise<void> {
+    if (this.timer) { clearTimeout(this.timer); this.timer = undefined; await this.persist(); }
+  }
+
+  private persist(): Promise<void> {
+    const file = this.file();
+    const data = JSON.stringify({ tasks: this.tasks }, null, 1);
+    return queue.run(file, () => atomicWriteFile(file, data)).catch(() => {});
+  }
+}
+
+function validTask(t: any): t is Task {
+  return t && typeof t.id === "string" && typeof t.title === "string" && STATUSES.has(t.status)
+    && (typeof t.startedAt === "string" || typeof t.createdAt === "string") && Array.isArray(t.todos);
+}
+/** Fill fields older versions did not store. */
+function normalize(t: Task): Task {
+  t.createdAt ??= t.startedAt ?? new Date().toISOString();
+  t.prompt = typeof t.prompt === "string" ? t.prompt : t.title;
+  // Migration: tasks from older versions have no mode (manual). allow-all is never restored from disk.
+  t.mode = isPermissionMode(t.mode) && t.mode !== "allow-all" ? t.mode : "manual";
+  if (!Array.isArray(t.images)) delete t.images;
+  t.steps = Array.isArray(t.steps) ? t.steps.slice(-TASK_LIMITS.steps) : [];
+  t.output = typeof t.output === "string" ? t.output.slice(-TASK_LIMITS.output) : "";
+  return t;
+}

@@ -1,0 +1,40 @@
+.page { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.page-toolbar { position: sticky; top: 0; z-index: var(--z-sticky); display: flex; align-items: center; justify-content: space-between; gap: var(--s-3); flex: none; height: var(--toolbar-h); padding: 0 var(--s-5); border-bottom: 1px solid var(--border); background: var(--editor-bg); }
+.page-toolbar h1 { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-lg); font-weight: var(--fw-semibold); color: var(--fg-strong); }
+.page-toolbar .mode { color: var(--dim); }
+.page-body { flex: 1; min-height: 0; overflow-y: auto; padding: 20px var(--page-pad-x) 32px; width: 100%; display: flex; flex-direction: column; gap: 14px; }
+.subtitle { color: var(--dim); }
+.cards, .grid { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 12px; }
+.card { border: 1px solid var(--border); background: var(--panel); border-radius: 12px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
+.card-row { display: flex; align-items: center; gap: 12px; }
+.card-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
+.bar { width: 100%; height: 6px; border-radius: 3px; overflow: hidden; accent-color: var(--accent); appearance: none; }
+.bar::-webkit-progress-bar { background: var(--panel-2); }
+.bar::-webkit-progress-value { background: var(--accent); }
+.task.failed { border-color: var(--bad); }
+
+.artifact { align-items: flex-start; }
+.art-icon { width: 48px; height: 48px; border-radius: 10px; display: grid; place-items: center; background: var(--panel-2); color: var(--accent); }
+.art-icon.pptx { color: var(--kind-pptx); } .art-icon.docx { color: var(--kind-docx); } .art-icon.xlsx { color: var(--kind-xlsx); } .art-icon.pdf { color: var(--kind-pdf); } .art-icon.image { color: var(--kind-image); }
+.artifact .card-title { max-width: 100%; }
+
+.notes-editor { display: flex; flex-direction: column; gap: 10px; flex: 1; min-height: 360px; }
+.notes-editor textarea { flex: 1; min-height: 300px; resize: vertical; padding: 12px; border-radius: 10px; border: 1px solid var(--input-border); background: var(--panel); font-family: var(--mono); font-size: 13px; line-height: 1.55; outline: none; }
+.notes-editor textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--ring); }
+.editor-bar { display: flex; align-items: center; gap: 10px; }
+
+.timeline { list-style: none; margin: 0; padding: 0 0 0 8px; border-left: 2px solid var(--border); display: flex; flex-direction: column; gap: 14px; }
+
+.panel { border: 1px solid var(--border); background: var(--panel); border-radius: 12px; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+.panel h2 { font-size: 15px; } .panel h3 { font-size: 13px; color: var(--dim); margin-bottom: 4px; }
+.models { margin: 0; padding-left: 0; list-style: none; display: flex; flex-direction: column; gap: 4px; }
+
+/* Empty states + page polish */
+.empty-card { align-self: center; width: 100%; max-width: 440px; margin-top: var(--s-5); padding: var(--s-5); display: flex; flex-direction: column; align-items: center; gap: 8px; text-align: center; border: 1px dashed var(--border-strong); border-radius: var(--r-lg); background: color-mix(in srgb, var(--panel) 70%, transparent); animation: rise-in 320ms var(--ease) both; }
+.empty-card h3 { font-size: var(--fs-lg); color: var(--fg-strong); }
+.empty-card p { color: var(--dim); max-width: 340px; }
+.empty-card-icon { width: 56px; height: 56px; display: grid; place-items: center; border-radius: 16px; color: var(--accent); background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--ring); margin-bottom: 6px; }
+@keyframes rise-in { from { opacity: 0; transform: translateY(8px); } }
+.card { transition: border-color var(--t-base) var(--ease), box-shadow var(--t-base) var(--ease), transform var(--t-base) var(--ease); }
+.card:hover { border-color: var(--border-strong); box-shadow: var(--shadow-2); }

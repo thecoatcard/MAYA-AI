@@ -1,0 +1,86 @@
+import type { ChatItem, ChatMsg } from "./types.js";
+import type { UiError } from "./errors.js";
+import type { TurnsState, Turn } from "../hooks/useTurns.js";
+
+/** A rendered row of the thread, derived purely from chat items + turns. */
+export type Row =
+  | { kind: "user"; key: string; msg: ChatMsg }
+  | { kind: "model"; key: string; msg: ChatMsg; prevUser?: string }
+  | { kind: "turn"; key: string; turn: Turn; msgs: ChatMsg[]; prevUser?: string }
+  | { kind: "voice"; key: string; turn: Turn }
+  | { kind: "tool"; key: string; name: string; status: string }
+  | { kind: "notice"; key: string; text: string; tone?: "info"; error?: UiError; retryText?: string };
+
+export function groupRows(items: ChatItem[], turns: TurnsState): Row[] {
+  const workIds = new Set<string>();
+  for (const i of items) if (i.kind === "work") workIds.add(i.turnId);
+  const byTurn = new Map<string, ChatMsg[]>();
+  for (const it of items) {
+    if (it.kind === "msg" && it.role === "model" && it.turnId && workIds.has(it.turnId)) {
+      const l = byTurn.get(it.turnId); if (l) l.push(it); else byTurn.set(it.turnId, [it]);
+    }
+  }
+  const rows: Row[] = [];
+  let prevUser: string | undefined;
+  for (const it of items) {
+    if (it.kind === "tool") { if (!(it.turnId && workIds.has(it.turnId))) rows.push({ kind: "tool", key: it.id, name: it.name, status: it.status }); continue; }
+    if (it.kind === "notice") { rows.push({ kind: "notice", key: it.id, text: it.text, tone: it.tone, ...(it.error ? { error: it.error, retryText: prevUser } : {}) }); continue; }
+    if (it.kind === "work") {
+      const turn = turns[it.turnId];
+      if (!turn) continue;
+      if (turn.voice) rows.push({ kind: "voice", key: it.id, turn });
+      else rows.push({ kind: "turn", key: it.id, turn, msgs: byTurn.get(it.turnId) ?? [], prevUser });
+      continue;
+    }
+    if (it.role === "model" && it.turnId && workIds.has(it.turnId)) continue;
+    if (it.role === "user") { prevUser = it.text; rows.push({ kind: "user", key: it.id, msg: it }); }
+    else rows.push({ kind: "model", key: it.id, msg: it, prevUser });
+  }
+  return rows;
+}
+
+const ATTACH = /^Attached file ([^\n]+?):\n```\n[\s\S]*?\n```\n\n/;
+/** Split the composer's "Attached file X:" preamble off a user message so it can render as chips. */
+export function splitAttachments(text: string): { files: string[]; body: string } {
+  const files: string[] = [];
+  let rest = text;
+  for (;;) {
+    const m = ATTACH.exec(rest);
+    if (!m) break;
+    files.push(m[1]!);
+    rest = rest.slice(m[0].length);
+  }
+  return { files, body: rest };
+}
+
+/** Best-effort plain text from markdown (for "Copy message"). */
+export function toPlainText(md: string): string {
+  return md
+    .replace(/\r\n?/g, "\n")
+    .replace(/^\s{0,3}```[^\n]*\n?/gm, "")
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, "$1 ($2)")
+    .replace(/^\s{0,3}#{1,6}\s+/gm, "")
+    .replace(/^\s*>\s?(?:\[![A-Z]+\]\s*)?/gm, "")
+    .replace(/(\*\*|__|~~)(.+?)\1/g, "$2")
+    .replace(/(?<![\w*])\*(?!\s)([^*\n]+?)\*(?!\w)/g, "$1")
+    .replace(/`([^`\n]+)`/g, "$1")
+    .replace(/^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/gm, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+export function fmtClock(ts: number | undefined): string {
+  if (!ts) return "";
+  try { return new Date(ts).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }); } catch { return ""; }
+}
+export function fmtFull(ts: number | undefined): string {
+  if (!ts) return "";
+  try { return new Date(ts).toLocaleString(); } catch { return ""; }
+}
+
+/** Window the rows: keep the last `limit`, report how many are hidden. */
+export function windowRows<T>(rows: T[], limit: number): { rows: T[]; hidden: number } {
+  const hidden = Math.max(0, rows.length - limit);
+  return { rows: hidden ? rows.slice(hidden) : rows, hidden };
+}

@@ -1,26 +1,24 @@
 {
-  "name": "maya-ai-governance",
-  "version": "0.0.0",
+  "name": "coatcard-ai",
   "private": true,
-  "description": "Repository governance automation for MAYA AI (MYAI). Application code is not implemented yet.",
   "type": "module",
-  "engines": {
-    "node": ">=22"
-  },
   "scripts": {
-    "setup": "node scripts/governance/setup.mjs",
-    "validate": "node scripts/validation/validate.mjs --stage full",
-    "validate:fast": "node scripts/validation/validate.mjs --stage fast",
-    "validate:ci": "node scripts/validation/validate.mjs --stage ci",
-    "test": "node --test \"scripts/**/*.test.mjs\"",
-    "lint": "node scripts/validation/validate.mjs --stage lint",
-    "typecheck": "node scripts/validation/validate.mjs --stage typecheck",
-    "docs:check": "node scripts/validation/check-docs.mjs",
-    "security:check": "node scripts/validation/validate.mjs --stage security",
-    "agents:sync": "node scripts/governance/sync-agent-files.mjs",
-    "agents:check": "node scripts/governance/sync-agent-files.mjs --check"
+    "build": "tsc -b",
+    "test": "vitest run",
+    "cli": "tsx apps/cli/src/main.ts",
+    "embeddings:up": "docker compose up -d --wait embeddings",
+    "embeddings:down": "docker compose down",
+    "embeddings:logs": "docker compose logs -f embeddings"
   },
   "devDependencies": {
-    "yaml": "2.9.1"
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.0",
+    "vitest": "^3.0.0"
+  },
+  "pnpm": {
+    "patchedDependencies": {
+      "node-pty@1.1.0": "patches/node-pty@1.1.0.patch"
+    }
   }
 }

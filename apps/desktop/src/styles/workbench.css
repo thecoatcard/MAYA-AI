@@ -1,0 +1,64 @@
+/* ============ Workbench shell: activity bar, side bar, editor, panels, sashes. Colours come from tokens only. ============ */
+.skip-link { position: absolute; left: var(--s-2); top: -100px; z-index: var(--z-modal); padding: var(--s-2) var(--s-3); border-radius: var(--r-xs); background: var(--panel-2); color: var(--fg); border: 1px solid var(--focus-border); }
+.skip-link:focus { top: var(--s-2); }
+
+.wb-body { position: relative; display: flex; min-height: 0; min-width: 0; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+.wb-center { flex: 1 1 0; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.editor { flex: 1 1 0; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--editor-bg); }
+.editor:focus { outline: none; }
+.editor:focus-visible { outline: 2px solid var(--focus-border); outline-offset: -2px; }
+
+/* ---- Activity bar: a toolbar of 20px icons. The list scrolls when the window is short (UI-010); Settings stays pinned below it. Flat: an accent bar and accent icon mark the active item. ---- */
+.activity-bar { --ab-item-h: 48px; position: relative; z-index: var(--z-overlay); flex: none; width: var(--activitybar-w); display: flex; flex-direction: column; min-height: 0; background: var(--activitybar-bg); border-right: 1px solid var(--border); }
+.ab-stack { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.ab-list { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; align-items: stretch; padding: var(--s-1) 0; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.ab-foot { flex: none; display: flex; flex-direction: column; padding: var(--s-1) 0; border-top: 1px solid var(--border-soft); }
+.ab-item { position: relative; flex: none; box-sizing: border-box; width: 100%; height: var(--ab-item-h); display: grid; place-items: center; padding: 0; border: 0; border-radius: 0; background: none; color: var(--activitybar-fg); transition: color var(--dur-fast) var(--ease-out); }
+.ab-item:hover { color: var(--fg); background: var(--hover); }
+.ab-item.active { color: var(--accent); }
+.ab-item.active::before { content: ""; position: absolute; left: 0; top: var(--s-2); bottom: var(--s-2); width: 2px; background: var(--accent); }
+.ab-item:focus-visible { outline: 2px solid var(--focus-border); outline-offset: -2px; }
+.ab-item svg { flex: none; }
+.ab-badge { position: absolute; top: var(--s-1); right: var(--s-1); min-width: 16px; height: 16px; padding: 0 var(--s-1); display: inline-grid; place-items: center; border-radius: var(--r-pill); background: var(--accent); color: var(--accent-fg); font-size: var(--fs-2xs); font-weight: var(--fw-semibold); line-height: 1; pointer-events: none; }
+.ab-badge.warn { background: var(--warn); color: var(--bg); }
+@media (max-height: 520px) { .activity-bar { --ab-item-h: 40px; } }
+
+/* ---- Zones (side bar, right panel, bottom panel): size lives in --zone-size ---- */
+.zone { position: relative; flex: none; min-width: 0; min-height: 0; overflow: hidden; contain: layout; background: var(--sidebar-bg); }
+.zone:focus { outline: none; }
+.zone-x { width: var(--zone-size, 0px); }
+.zone-y { height: var(--zone-size, 0px); }
+.zone[data-collapsed="true"] { visibility: hidden; }
+.zone-inner { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.zone-x > .zone-inner { height: 100%; width: max(var(--zone-size, 0px), var(--zone-hold, 0px)); }
+.zone-y > .zone-inner { width: 100%; height: max(var(--zone-size, 0px), var(--zone-hold, 0px)); }
+.side-bar > .zone-inner { border-right: 1px solid var(--border); }
+.right-panel > .zone-inner { border-left: 1px solid var(--border); background: var(--panel); }
+.bottom-panel > .zone-inner { border-top: 1px solid var(--border); background: var(--panel); }
+.zone.is-dragging { will-change: width, height; }
+
+/* ---- Sash ---- */
+.sash { position: relative; flex: none; z-index: var(--z-sticky); touch-action: none; outline: none; }
+.sash-v { width: 8px; margin: 0 -4px; cursor: col-resize; }
+.sash-h { height: 8px; margin: -4px 0; cursor: row-resize; }
+.sash::after { content: ""; position: absolute; background: var(--sash-idle); transition: background var(--dur-fast) var(--ease-out); }
+.sash-v::after { top: 0; bottom: 0; left: 3px; width: 2px; }
+.sash-h::after { left: 0; right: 0; top: 3px; height: 2px; }
+.sash:hover::after { background: var(--sash-hover); transition-delay: 120ms; }
+.sash[data-active]::after, .sash:focus-visible::after { background: var(--sash-active); transition-delay: 0s; }
+body.wb-dragging { user-select: none; }
+body.wb-dragging-x, body.wb-dragging-x * { cursor: col-resize !important; }
+body.wb-dragging-y, body.wb-dragging-y * { cursor: row-resize !important; }
+@media (forced-colors: active) { .sash:hover::after, .sash[data-active]::after, .sash:focus-visible::after { background: Highlight; } .ab-item.active { color: Highlight; } }
+
+/* ---- Narrow: the side bar is an overlay drawer, the activity bar stays ---- */
+.scrim { position: absolute; top: 0; bottom: 0; right: 0; left: var(--activitybar-w); background: var(--scrim); z-index: var(--z-scrim); animation: fade var(--dur-base) var(--ease-out); }
+@keyframes fade { from { opacity: 0; } }
+.zone.overlay { position: absolute; top: 0; bottom: 0; left: var(--activitybar-w); z-index: var(--z-overlay); }
+.zone.overlay > .zone-inner { box-shadow: var(--shadow); }
+
+/* ---- Editor: Chat stays mounted while another activity is shown ---- */
+.editor-chat { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; }
+.editor-chat[hidden] { display: none; }
+
+/* Panels (right / bottom): see panels.css */

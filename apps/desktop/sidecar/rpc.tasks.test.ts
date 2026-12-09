@@ -1,0 +1,156 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { MemoryStore, ModeController } from "@coatcard/core";
+import { Rpc, type Deps } from "./rpc.js";
+import { Workspace } from "./workspace.js";
+
+const tick = (ms = 10) => new Promise((r) => setTimeout(r, ms));
+async function until(f: () => boolean | Promise<boolean>, ms = 3000) {
+  const t0 = Date.now();
+  while (!(await f())) { if (Date.now() - t0 > ms) throw new Error("until timeout"); await tick(5); }
+}
+const dirs: string[] = [];
+const tmp = async () => { const d = await mkdtemp(join(tmpdir(), "cc-tasks-")); dirs.push(d); return d; };
+afterEach(async () => { for (const d of dirs.splice(0)) await rm(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); });
+
+async function setup(taskAgent: Deps["makeTaskAgent"], mode: "manual" | "plan" | "auto-edit" = "manual") {
+  const cwd = await tmp();
+  const mem = await tmp();
+  const events: any[] = [];
+  const modes = new ModeController(mode);
+  const rpc = new Rpc({
+    workspace: new Workspace({ cwd }), env: {}, modes, userMemory: new MemoryStore(mem),
+    makeAgent: () => ({ send: async () => "chat" }),
+    makeTaskAgent: taskAgent,
+    startVoice: async () => ({ sendAudio() {}, sendText() {}, close() {} }),
+  }, (event, data) => events.push({ event, data }));
+  const call = (method: string, params?: any) => rpc.handle({ id: 1, method, params });
+  const ok = async (method: string, params?: any) => { const r = await call(method, params); if (r.error) throw new Error(r.error); return r.result as any; };
+  return { rpc, cwd, events, call, ok, modes, of: (e: string) => events.filter((x) => x.event === e).map((x) => x.data) };
+}
+
+describe("tasks.* CRUD", () => {
+  it("create (queued) -> start -> streams step/output -> done; get returns log; list is summary only", async () => {
+    let seen: any;
+    const s = await setup((h) => {
+      seen = h;
+      return { send: async (prompt) => {
+        h.onToolStart("read_file", { path: "a.txt" }, "c1");
+        h.onToolEnd("read_file", { path: "a.txt" }, { ok: true, ms: 5 }, "c1");
+        h.onDelta({ type: "text", text: "hello " });
+        h.onText("world");
+        return `done: ${prompt}`;
+      } };
+    });
+    const c = await s.ok("tasks.create", { prompt: "  summarize a.txt " });
+    expect(c.task).toMatchObject({ status: "queued", prompt: "summarize a.txt", title: "summarize a.txt" });
+    expect((await s.ok("tasks.list"))[0]).toMatchObject({ id: c.id, status: "queued", stepCount: 0 });
+    expect((await s.ok("tasks.list"))[0].steps).toBeUndefined();
+
+    await s.ok("tasks.start", { id: c.id });
+    await until(async () => (await s.ok("tasks.get", { id: c.id })).status === "done");
+    const t = await s.ok("tasks.get", { id: c.id });
+    expect(t.result).toBe("done: summarize a.txt");
+    expect(t.output).toBe("hello world");
+    expect(t.steps).toMatchObject([{ id: "c1", name: "read_file", summary: "path=a.txt", status: "done", ms: 5 }]);
+    expect(s.of("task.step").map((e) => [e.taskId, e.step.status])).toEqual([[c.id, "running"], [c.id, "done"]]);
+    expect(s.of("task.output").map((e) => e.text)).toEqual(["hello ", "world"]);
+    expect(s.of("task.update").map((e) => e.task.status)).toEqual(["queued", "running", "done"]);
+    expect(seen.taskId).toBe(c.id);
+    // persisted with log
+    await until(async () => { try { return JSON.parse(await readFile(join(s.cwd, ".coatcard", "tasks.json"), "utf8")).tasks[0].status === "done"; } catch { return false; } });
+  });
+
+  it("validates, renames, deletes (cancelling a running task and its approvals), caps concurrency at 3", async () => {
+    const asks: any[] = [];
+    const aborted: number[] = [];
+    const s = await setup((h) => {
+      asks.push(h.ask);
+      return { abort: () => aborted.push(1), send: () => new Promise<string>(() => {}) };
+    });
+    expect((await s.call("tasks.create", { prompt: "" })).error).toMatch(/invalid params/);
+    expect((await s.call("tasks.start", { id: "nope" })).error).toMatch(/unknown task/);
+    const ids: string[] = [];
+    for (const p of ["a", "b", "c", "d"]) ids.push((await s.ok("tasks.create", { prompt: p, title: `T-${p}` })).id);
+    for (const id of ids.slice(0, 3)) await s.ok("tasks.start", { id });
+    expect((await s.call("tasks.start", { id: ids[3] })).error).toMatch(/Too many tasks/);
+    expect((await s.call("tasks.start", { id: ids[0] })).error).toMatch(/already running/);
+    expect((await s.ok("tasks.rename", { id: ids[3], title: "renamed" })).task.title).toBe("renamed");
+
+    // approval is tagged and flips the task to waiting-input; delete cancels everything
+    const p = asks[0]({ name: "write_file", risk: "write" }, { path: "x" });
+    expect(s.of("permission.request")[0].taskId).toBe(ids[0]);
+    expect((await s.ok("tasks.get", { id: ids[0] })).status).toBe("waiting-input");
+    await s.ok("tasks.delete", { id: ids[0] });
+    expect(await p).toBe("deny");
+    expect(s.of("permission.cancel").length).toBe(1);
+    expect(aborted.length).toBe(1);
+    expect((await s.ok("tasks.list")).some((t: any) => t.id === ids[0])).toBe(false);
+    // a slot is free again
+    await s.ok("tasks.start", { id: ids[3] });
+    // cancel a queued task
+    const q = (await s.ok("tasks.create", { prompt: "q" })).id;
+    expect((await s.ok("tasks.cancel", { id: q })).task.status).toBe("cancelled");
+    s.rpc.shutdown();
+  });
+
+  it("a finished task can be re-run with a fresh log; legacy task.run still works", async () => {
+    let n = 0;
+    const s = await setup((h) => ({ send: async () => { h.onText(`run${++n}`); return `r${n}`; } }));
+    const { id } = await s.ok("tasks.create", { prompt: "go" });
+    await s.ok("tasks.run", { id });
+    await until(async () => (await s.ok("tasks.get", { id })).status === "done");
+    await s.ok("tasks.start", { id });
+    await until(async () => (await s.ok("tasks.get", { id })).result === "r2");
+    expect((await s.ok("tasks.get", { id })).output).toBe("run2");
+    const legacy = await s.ok("task.run", { text: "old api" });
+    await until(async () => (await s.ok("tasks.get", { id: legacy.id })).status === "done");
+  });
+
+  it("plan mode: the task agent gets a plan-mode controller and plan reviews are tagged with taskId", async () => {
+    let h0: any;
+    const s = await setup((h) => { h0 = h; return { send: () => new Promise<string>(() => {}) }; }, "plan");
+    await s.ok("mode.set", { mode: "plan" });
+    const { id } = await s.ok("tasks.create", { prompt: "refactor" });
+    await s.ok("tasks.start", { id });
+    await until(() => !!h0);
+    expect(h0.modes.get()).toBe("plan");
+    void h0.reviewPlan("1. do things");
+    await until(() => s.of("plan.request").length === 1);
+    expect(s.of("plan.request")[0].taskId).toBe(id);
+    expect((await s.ok("tasks.get", { id })).status).toBe("waiting-input");
+    await s.ok("plan.reply", { id: s.of("plan.request")[0].id, decision: "reject" });
+    await until(async () => (await s.ok("tasks.get", { id })).status === "running");
+    s.rpc.shutdown();
+  });
+
+  it("orphaned active tasks fail on reload; queued ones survive", async () => {
+    const s = await setup(() => ({ send: () => new Promise<string>(() => {}) }));
+    const a = (await s.ok("tasks.create", { prompt: "q" })).id;
+    const b = (await s.ok("tasks.create", { prompt: "r" })).id;
+    await s.ok("tasks.start", { id: b });
+    await s.rpc.tasks.flush();
+    await tick(50);
+    await until(async () => JSON.parse(await readFile(join(s.cwd, ".coatcard", "tasks.json"), "utf8").catch(() => "{}")).tasks?.some((x: any) => x.status === "running"));
+    await s.rpc.tasks.load(s.cwd);
+    const l = s.rpc.tasks.list();
+    expect(l.find((t) => t.id === a)!.status).toBe("queued");
+    expect(l.find((t) => t.id === b)!.status).toBe("failed");
+  });
+});
+
+describe("memory.* RPC", () => {
+  it("list/add/update/delete, refuses secrets", async () => {
+    const s = await setup(undefined);
+    expect((await s.ok("memory.list")).memories).toEqual([]);
+    const { memory } = await s.ok("memory.add", { text: "I prefer tabs", tags: ["Style"] });
+    expect(memory).toMatchObject({ text: "I prefer tabs", source: "user", tags: ["style"] });
+    expect((await s.call("memory.add", { text: "my password is hunter2hunter2" })).error).toMatch(/secret/);
+    await s.ok("memory.update", { id: memory.id, text: "I prefer spaces" });
+    expect((await s.ok("memory.list")).memories[0].text).toBe("I prefer spaces");
+    await s.ok("memory.delete", { id: memory.id });
+    expect((await s.call("memory.delete", { id: memory.id })).error).toMatch(/unknown/);
+  });
+});

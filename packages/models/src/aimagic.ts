@@ -1,0 +1,457 @@
+import { registerSecret, type GenerateRequest, type Message, type ModelProvider, type Part, type StreamDelta } from "@coatcard/core";
+
+export const DEFAULT_AIMAGIC_BASE_URL = "https://aimagicbackend.onrender.com";
+
+const MAX_SYSTEM_INSTRUCTION_CHARS = 8192;
+
+export function normalizeBaseUrl(url?: string): string {
+  const raw = (url ?? "").trim() || DEFAULT_AIMAGIC_BASE_URL;
+  return raw.replace(/\/+$/, "");
+}
+
+export interface AiMagicQuota {
+  plan: string;
+  used_today: number;
+  limit: number | null;
+  remaining: number | null;
+  reset_in_seconds: number | null;
+  plan_details?: Record<string, unknown> | null;
+}
+
+export interface AiMagicUser {
+  email: string;
+  role: string;
+  plan?: string;
+  status?: string;
+  limits?: {
+    max_requests_per_min?: number | null;
+    max_requests_per_day?: number | null;
+  };
+}
+
+export class AiMagicError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly retryAfterMs?: number;
+  readonly limit?: number;
+  readonly requestId?: string;
+
+  constructor(
+    message: string,
+    opts: { status: number; code?: string; retryAfterMs?: number; limit?: number; requestId?: string },
+  ) {
+    super(message);
+    this.name = "AiMagicError";
+    this.status = opts.status;
+    this.code = opts.code ?? `HTTP_${opts.status}`;
+    this.retryAfterMs = opts.retryAfterMs;
+    this.limit = opts.limit;
+    this.requestId = opts.requestId;
+  }
+}
+
+async function parseErrorResponse(res: Response): Promise<AiMagicError> {
+  let body: any = null;
+  try {
+    const ct = res.headers.get("content-type") ?? "";
+    if (ct.includes("application/json")) body = await res.json();
+    else {
+      const txt = await res.text();
+      try { body = JSON.parse(txt); } catch { body = { error: txt.slice(0, 300) }; }
+    }
+  } catch {
+    body = null;
+  }
+  const code = typeof body?.code === "string" ? body.code : `HTTP_${res.status}`;
+  const msg = typeof body?.error === "string" && body.error.trim()
+    ? body.error.trim()
+    : res.status === 401
+      ? "Session expired. Please sign in to AiMagic again."
+      : res.status === 429
+        ? "AiMagic rate or daily quota limit exceeded."
+        : `AiMagic backend error (HTTP ${res.status}).`;
+  const resetSec = Number(body?.reset_in_seconds);
+  const retryAfterMs = Number.isFinite(resetSec) && resetSec > 0 ? resetSec * 1000 : undefined;
+  const limit = Number.isFinite(Number(body?.limit)) ? Number(body.limit) : undefined;
+  const requestId = typeof body?.request_id === "string" ? body.request_id : undefined;
+  return new AiMagicError(msg, { status: res.status, code, retryAfterMs, limit, requestId });
+}
+
+async function jsonRequest<T>(
+  path: string,
+  opts: {
+    method?: "GET" | "POST" | "PATCH";
+    token?: string;
+    baseUrl?: string;
+    body?: unknown;
+    signal?: AbortSignal;
+    fetchImpl?: typeof fetch;
+  } = {},
+): Promise<T> {
+  if (opts.token) registerSecret(opts.token);
+  const f = opts.fetchImpl ?? fetch;
+  const url = `${normalizeBaseUrl(opts.baseUrl)}${path}`;
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (opts.token) headers.Authorization = `Bearer ${opts.token}`;
+  if (opts.body !== undefined) headers["Content-Type"] = "application/json";
+
+  let res: Response;
+  try {
+    res = await f(url, {
+      method: opts.method ?? (opts.body !== undefined ? "POST" : "GET"),
+      headers,
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      signal: opts.signal,
+    });
+  } catch (err) {
+    if (opts.signal?.aborted) throw opts.signal.reason ?? err;
+    throw new AiMagicError("Could not reach AiMagic backend. Check your internet connection.", {
+      status: 0,
+      code: "NETWORK_ERROR",
+    });
+  }
+  if (!res.ok) throw await parseErrorResponse(res);
+  return (await res.json()) as T;
+}
+
+// ── Auth & Account Endpoints ─────────────────────────────────────────────────
+
+export function requestOtp(opts: { email: string; baseUrl?: string; signal?: AbortSignal; fetchImpl?: typeof fetch }) {
+  return jsonRequest<{ message: string; isNewUser?: boolean }>("/auth/login", {
+    method: "POST",
+    baseUrl: opts.baseUrl,
+    body: { email: opts.email.trim() },
+    signal: opts.signal,
+    fetchImpl: opts.fetchImpl,
+  });
+}
+
+export function verifyOtp(opts: {
+  email: string;
+  otp: string;
+  referralCode?: string;
+  baseUrl?: string;
+  signal?: AbortSignal;
+  fetchImpl?: typeof fetch;
+}) {
+  const body: Record<string, string> = { email: opts.email.trim(), otp: opts.otp.trim() };
+  if (opts.referralCode?.trim()) body.referralCode = opts.referralCode.trim();
+  return jsonRequest<{ token: string; message: string }>("/auth/verify", {
+    method: "POST",
+    baseUrl: opts.baseUrl,
+    body,
+    signal: opts.signal,
+    fetchImpl: opts.fetchImpl,
+  });
+}
+
+export function logoutSession(opts: { token: string; baseUrl?: string; signal?: AbortSignal; fetchImpl?: typeof fetch }) {
+  return jsonRequest<{ message: string }>("/auth/logout", {
+    method: "POST",
+    token: opts.token,
+    baseUrl: opts.baseUrl,
+    signal: opts.signal,
+    fetchImpl: opts.fetchImpl,
+  });
+}
+
+export function getMe(opts: { token: string; baseUrl?: string; signal?: AbortSignal; fetchImpl?: typeof fetch }) {
+  return jsonRequest<{ email: string; role: string }>("/auth/me", {
+    method: "GET",
+    token: opts.token,
+    baseUrl: opts.baseUrl,
+    signal: opts.signal,
+    fetchImpl: opts.fetchImpl,
+  });
+}
+
+export function getUserProfile(opts: { token: string; baseUrl?: string; signal?: AbortSignal; fetchImpl?: typeof fetch }) {
+  return jsonRequest<AiMagicUser>("/v1/users/me", {
+    method: "GET",
+    token: opts.token,
+    baseUrl: opts.baseUrl,
+    signal: opts.signal,
+    fetchImpl: opts.fetchImpl,
+  });
+}
+
+export function getQuota(opts: { token: string; baseUrl?: string; signal?: AbortSignal; fetchImpl?: typeof fetch }) {
+  return jsonRequest<AiMagicQuota>("/v1/quota", {
+    method: "GET",
+    token: opts.token,
+    baseUrl: opts.baseUrl,
+    signal: opts.signal,
+    fetchImpl: opts.fetchImpl,
+  });
+}
+
+export function getAvailableModels(opts: { token: string; baseUrl?: string; signal?: AbortSignal; fetchImpl?: typeof fetch }) {
+  return jsonRequest<{ models: string[] }>("/v1/models/available", {
+    method: "GET",
+    token: opts.token,
+    baseUrl: opts.baseUrl,
+    signal: opts.signal,
+    fetchImpl: opts.fetchImpl,
+  });
+}
+
+export async function checkAiMagicToken(token: string, baseUrl?: string, signal?: AbortSignal, fetchImpl?: typeof fetch): Promise<AiMagicQuota> {
+  return getQuota({ token, baseUrl, signal, fetchImpl });
+}
+
+// ── Payload Conversion (Coatcard Message <-> AiMagicBackend /v1/generate*) ──
+
+function messageToParts(m: Message): any[] {
+  if (m.raw && Array.isArray((m.raw as any).parts) && (m.raw as any).parts.length > 0) {
+    return (m.raw as any).parts;
+  }
+  let signed = false;
+  return m.parts.map((p) =>
+    p.type === "text"
+      ? { text: p.text }
+      : p.type === "image"
+        ? p.data
+          ? { inlineData: { mimeType: p.mime, data: p.data } }
+          : { text: `[image: ${p.name ?? "image"}, omitted]` }
+        : p.type === "call"
+          ? {
+              functionCall: { id: p.id, name: p.name, args: p.args },
+              ...(signed ? {} : ((signed = true), { thoughtSignature: "skip_thought_signature_validator" })),
+            }
+          : {
+              functionResponse: {
+                id: p.id,
+                name: p.name,
+                response: p.isError ? { error: p.output } : { output: p.output },
+              },
+            },
+  );
+}
+
+function buildBackendPayload(req: GenerateRequest, model?: string): Record<string, unknown> {
+  const history: Array<{ role: "user" | "model" | "function"; parts: any[] }> = [];
+
+  // AiMagicBackend /v1/generate & /v1/generate/stream cap systemInstruction at 8192 chars.
+  let systemInstruction: string | undefined;
+  const sys = (req.system ?? "").trim();
+  if (sys.length > MAX_SYSTEM_INSTRUCTION_CHARS) {
+    systemInstruction = sys.slice(0, MAX_SYSTEM_INSTRUCTION_CHARS);
+    const overflow = sys.slice(MAX_SYSTEM_INSTRUCTION_CHARS);
+    history.push({ role: "user", parts: [{ text: `[Additional system context]\n${overflow}` }] });
+    history.push({ role: "model", parts: [{ text: "Understood." }] });
+  } else if (sys.length > 0) {
+    systemInstruction = sys;
+  }
+
+  const msgs = req.messages ?? [];
+  let lastParts: any[] = [{ text: "Continue." }];
+  if (msgs.length > 0) {
+    const last = msgs[msgs.length - 1]!;
+    if (last.role === "user") {
+      for (let i = 0; i < msgs.length - 1; i++) {
+        const m = msgs[i]!;
+        history.push({ role: m.role, parts: messageToParts(m) });
+      }
+      lastParts = messageToParts(last);
+    } else {
+      for (const m of msgs) {
+        history.push({ role: m.role, parts: messageToParts(m) });
+      }
+    }
+  }
+
+  const body: Record<string, unknown> = {
+    parts: lastParts,
+  };
+  if (history.length > 0) body.history = history;
+  if (systemInstruction) body.systemInstruction = systemInstruction;
+  if (model && model !== "auto") body.model = model;
+  if (req.thinking === true) body.thinkingBudget = 8192;
+  else if (req.thinking === false) body.thinkingBudget = 0;
+  if (req.tools?.length) {
+    body.tools = [
+      {
+        functionDeclarations: req.tools.map((t) => ({
+          name: t.name,
+          description: t.description,
+          parametersJsonSchema: t.parameters,
+        })),
+      },
+    ];
+  }
+  return body;
+}
+
+const usageOf = (u: any): Message["usage"] | undefined =>
+  u
+    ? {
+        ...(typeof u.promptTokenCount === "number" ? { inputTokens: u.promptTokenCount } : {}),
+        ...(typeof u.candidatesTokenCount === "number" ? { outputTokens: u.candidatesTokenCount } : {}),
+        ...(typeof u.thoughtsTokenCount === "number" ? { thoughtTokens: u.thoughtsTokenCount } : {}),
+        ...(typeof u.cachedContentTokenCount === "number" ? { cachedTokens: u.cachedContentTokenCount } : {}),
+      }
+    : undefined;
+
+function partsToMessage(content: any, finishReason?: string, usageMetadata?: any): Message {
+  let n = 0;
+  const parts: Part[] = ((content?.parts ?? []) as any[]).flatMap((p): Part[] => {
+    if (p.functionCall) {
+      return [
+        {
+          type: "call",
+          id: p.functionCall.id ?? `call_${Date.now()}_${n++}`,
+          name: p.functionCall.name ?? "",
+          args: (p.functionCall.args ?? {}) as Record<string, unknown>,
+        },
+      ];
+    }
+    return p.text && !p.thought ? [{ type: "text", text: p.text }] : [];
+  });
+  const thoughts = ((content?.parts ?? []) as any[])
+    .filter((p) => p.thought && typeof p.text === "string")
+    .map((p) => p.text)
+    .join("");
+  const usage = usageOf(usageMetadata);
+  return {
+    role: "model",
+    parts,
+    raw: content,
+    ...(finishReason ? { finishReason } : {}),
+    ...(thoughts ? { thoughts } : {}),
+    ...(usage && Object.keys(usage).length ? { usage } : {}),
+  };
+}
+
+// ── AiMagic ModelProvider ────────────────────────────────────────────────────
+
+export interface AiMagicModelOptions {
+  token: string;
+  baseUrl?: string;
+  model?: string;
+  fetchImpl?: typeof fetch;
+}
+
+export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
+  registerSecret(opts.token);
+  const baseUrl = normalizeBaseUrl(opts.baseUrl);
+  const f = opts.fetchImpl ?? fetch;
+
+  return {
+    async generate(req) {
+      const payload = buildBackendPayload(req, opts.model);
+      const data = await jsonRequest<{
+        text?: string;
+        functionCalls?: Array<{ id?: string; name: string; args?: Record<string, unknown> }> | null;
+        usageMetadata?: any;
+      }>("/v1/generate", {
+        method: "POST",
+        token: opts.token,
+        baseUrl,
+        body: payload,
+        signal: req.signal,
+        fetchImpl: f,
+      });
+      req.onFirstChunk?.();
+      const rawParts: any[] = [];
+      if (data.text) rawParts.push({ text: data.text });
+      if (Array.isArray(data.functionCalls)) {
+        for (const fc of data.functionCalls) rawParts.push({ functionCall: fc });
+      }
+      return partsToMessage({ role: "model", parts: rawParts }, "STOP", data.usageMetadata);
+    },
+
+    async stream(req, onDelta: (d: StreamDelta) => void) {
+      const payload = buildBackendPayload(req, opts.model);
+      let res: Response;
+      try {
+        res = await f(`${baseUrl}/v1/generate/stream`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "text/event-stream",
+            Authorization: `Bearer ${opts.token}`,
+          },
+          body: JSON.stringify(payload),
+          signal: req.signal,
+        });
+      } catch (err) {
+        if (req.signal?.aborted) throw req.signal.reason ?? err;
+        throw new AiMagicError("Could not reach AiMagic backend. Check your internet connection.", {
+          status: 0,
+          code: "NETWORK_ERROR",
+        });
+      }
+
+      if (!res.ok) throw await parseErrorResponse(res);
+      const reader = res.body?.getReader();
+      if (!reader) {
+        throw new AiMagicError("AiMagic stream returned an empty body.", { status: 502, code: "EMPTY_STREAM" });
+      }
+
+      const decoder = new TextDecoder();
+      let buf = "";
+      let started = false;
+      const acc: any[] = [];
+      let reason: string | undefined;
+      let usage: any;
+
+      const processLine = (line: string) => {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith(":") || !trimmed.startsWith("data:")) return;
+        const dataStr = trimmed.slice(5).trim();
+        if (!dataStr || dataStr === "[DONE]") return;
+        let chunk: any;
+        try { chunk = JSON.parse(dataStr); } catch { return; }
+        if (chunk?.error) {
+          throw new AiMagicError(String(chunk.error), {
+            status: Number(chunk.status) || 502,
+            code: String(chunk.code || "STREAM_ERROR"),
+          });
+        }
+        if (!started) {
+          req.onFirstChunk?.();
+          started = true;
+        }
+        reason = chunk?.candidates?.[0]?.finishReason
+          ?? (chunk?.promptFeedback?.blockReason ? `BLOCKED:${chunk.promptFeedback.blockReason}` : undefined)
+          ?? reason;
+        if (chunk?.usageMetadata) usage = chunk.usageMetadata;
+        for (const p of chunk?.candidates?.[0]?.content?.parts ?? []) {
+          const last = acc[acc.length - 1];
+          if (
+            typeof p.text === "string" &&
+            !p.functionCall &&
+            last &&
+            typeof last.text === "string" &&
+            !last.functionCall &&
+            !!last.thought === !!p.thought
+          ) {
+            last.text += p.text;
+            if (p.thoughtSignature) last.thoughtSignature = p.thoughtSignature;
+          } else {
+            acc.push({ ...p });
+          }
+          if (p.text && !p.thought) onDelta({ type: "text", text: p.text });
+          else if (p.text && p.thought) onDelta({ type: "thought", text: p.text });
+        }
+      };
+
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const lines = buf.split(/\r?\n/);
+          buf = lines.pop() ?? "";
+          for (const line of lines) processLine(line);
+        }
+        buf += decoder.decode();
+        if (buf.trim()) processLine(buf);
+      } finally {
+        reader.releaseLock();
+      }
+
+      return partsToMessage({ role: "model", parts: acc }, reason, usage);
+    },
+  };
+}

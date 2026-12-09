@@ -1,0 +1,86 @@
+import { redactSecrets } from "./redact.js";
+
+export type ErrorKind = "models_quota" | "models_overloaded" | "models_auth" | "models_unavailable" | "network" | "timeout" | "auth" | "cancelled" | "tool" | "unknown";
+
+/** What a user may see for ANY failure. Never contains stack traces, key values or per-slot dumps. */
+export interface UserError {
+  kind: ErrorKind;
+  title: string;
+  message: string;
+  hint?: string;
+  retryAfterMs?: number;
+  retryable: boolean;
+  /** Short redacted technical summary (<= ~200 chars) for a collapsed "Details" section. */
+  detail?: string;
+}
+
+const MAX_DETAIL = 200;
+
+/** One-line, redacted, capped: no stack frames, no newlines, no key material. */
+export function shortDetail(e: unknown, max = MAX_DETAIL): string {
+  let s = e instanceof Error ? `${e.name && e.name !== "Error" ? `${e.name}: ` : ""}${e.message}` : typeof e === "string" ? e : (() => { try { return JSON.stringify(e) ?? String(e); } catch { return String(e); } })();
+  s = redactSecrets(s ?? "");
+  s = s.split("\n").filter((l) => !/^\s+at\s/.test(l)).join(" ").replace(/\s+/g, " ").trim();
+  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+}
+
+/** Full redacted detail for log files / console only. */
+export function logDetail(e: unknown): string {
+  const raw = e instanceof Error ? `${e.stack ?? e.message}${(e as any).detail ? `\n${(e as any).detail}` : ""}` : String(e);
+  return redactSecrets(raw).slice(0, 8_000);
+}
+
+const fmtWait = (ms: number) => (ms < 90_000 ? `~${Math.max(1, Math.ceil(ms / 1000))} sec` : ms < 90 * 60_000 ? `~${Math.ceil(ms / 60_000)} min` : `~${Math.ceil(ms / 3_600_000)} h`);
+
+/** Convert any thrown value into a calm, plain-English, actionable shape. */
+export function describeError(e: unknown): UserError {
+  const x = e as any;
+  const msg = String(x?.message ?? e ?? "");
+  const detail = shortDetail(e);
+  const mk = (u: Omit<UserError, "detail">): UserError => ({ ...u, detail });
+
+  if (x?.name === "ModelsUnavailableError" || x?.code === "MODELS_UNAVAILABLE") {
+    const s = x.summary ?? {};
+    const cause = s.cause ?? "quota";
+    const retryAfterMs: number | undefined = typeof s.retryAfterMs === "number" ? s.retryAfterMs : undefined;
+    const wait = retryAfterMs !== undefined ? fmtWait(retryAfterMs) : undefined;
+    const d = `${s.slots ?? "?"} slots (${s.keys ?? "?"} keys x ${s.models ?? "?"} models): ${Object.entries(s.counts ?? {}).filter(([, n]) => n).map(([k, n]) => `${n} ${k}`).join(", ") || "none ready"}${wait ? `; retry in ${wait}` : ""}`;
+    const base = { retryAfterMs, detail: d };
+    if (cause === "auth") return { ...base, kind: "models_auth", title: "Sign in required", message: "Your AiMagic session is missing or expired.", hint: "Sign in to your AiMagic account in Settings > Connections.", retryable: false, retryAfterMs: undefined };
+    if (cause === "overload" || cause === "network") return { ...base, kind: "models_overloaded", title: "AI service is busy", message: "The AiMagic backend is busy right now.", hint: wait ? `This usually clears quickly. Try again in ${wait}.` : "This usually clears quickly. Try again in a minute.", retryable: true };
+    if (cause === "model") return { ...base, kind: "models_unavailable", title: "No usable model", message: "None of the configured AI models could handle this request.", hint: "Clear custom model overrides in Settings > Connections to use the default backend routing.", retryable: false, retryAfterMs: undefined };
+    return { ...base, kind: "models_quota", title: "AiMagic quota limit reached", message: "You have reached your current AiMagic request limit.", hint: wait ? `Try again in ${wait}, or upgrade your plan in AiMagic.` : "Try again later, or check your daily quota in Settings > Connections.", retryable: true };
+  }
+  if (x?.name === "AbortError" || x?.code === "ABORT_ERR" || /^(aborted|cancell?ed|the operation was aborted)\b/i.test(msg) || /\bAborted\b/.test(msg) && msg.length < 40)
+    return mk({ kind: "cancelled", title: "Stopped", message: "The request was cancelled.", retryable: true });
+  if (x?.code === "MALFORMED_FUNCTION_CALL" || /\bMALFORMED_FUNCTION_CALL\b/.test(msg))
+    return { kind: "tool", title: "Couldn't prepare a tool call", message: "The AI returned an invalid tool request.", hint: "Ask Maya to continue from the last successful step, or break the task into smaller steps.", retryable: false, detail: "MALFORMED_FUNCTION_CALL" };
+  if (x?.name === "TimeoutError" || /timed? ?out|ETIMEDOUT|DEADLINE_EXCEEDED|no response/i.test(msg))
+    return mk({ kind: "timeout", title: "Took too long", message: "The AI did not respond in time.", hint: "Try again. If this keeps happening, check your connection.", retryable: true });
+  if (/ENOTFOUND|ECONNREFUSED|ECONNRESET|EAI_AGAIN|ENETUNREACH|fetch failed|network|offline|getaddrinfo/i.test(msg))
+    return mk({ kind: "network", title: "Can't reach AiMagic", message: "Looks like you're offline or the connection dropped.", hint: "Check your internet connection and try again.", retryable: true });
+  if (x?.status === 401 || x?.status === 403 || x?.code === "session_superseded" || /UNAUTHENTICATED|PERMISSION_DENIED|AIMAGIC_TOKEN|Sign in to AiMagic/i.test(msg))
+    return mk({ kind: "auth", title: "Sign in required", message: x?.code === "session_superseded" ? "You signed in on another device, so this session ended." : "Your AiMagic session is missing or expired.", hint: "Sign in to AiMagic again to continue.", retryable: false });
+  if (x?.status === 429 || x?.code === "DAILY_LIMIT_EXCEEDED" || x?.code === "RATE_LIMIT_EXCEEDED" || /RESOURCE_EXHAUSTED|quota|rate limit/i.test(msg)) {
+    const retryAfterMs = typeof x?.retryAfterMs === "number" ? x.retryAfterMs : 60_000;
+    const isDaily = x?.code === "DAILY_LIMIT_EXCEEDED" || /daily/i.test(msg);
+    return mk({
+      kind: "models_quota",
+      title: isDaily ? "Daily quota reached" : "Rate limit reached",
+      message: isDaily ? "You have used your daily AiMagic request quota." : "Too many requests in a short window.",
+      hint: `Try again in ${fmtWait(retryAfterMs)}.`,
+      retryable: true,
+      retryAfterMs,
+    });
+  }
+  if (x?.status === 503 || /high demand|overloaded|UNAVAILABLE/i.test(msg))
+    return mk({ kind: "models_overloaded", title: "AI service is busy", message: "The AI service is overloaded right now.", hint: "Try again in a minute.", retryable: true });
+  if (x?.name === "ToolError" || x?.kind === "tool")
+    return mk({ kind: "tool", title: "A tool failed", message: "One of the tools could not finish its job.", hint: "You can try again or rephrase the request.", retryable: true });
+  return mk({ kind: "unknown", title: "Something went wrong", message: detail ? `Something went wrong: ${detail}` : "Something went wrong.", hint: "Try again. If it keeps happening, restart the app.", retryable: true });
+}
+
+/** Single plain-text line for CLIs and logs. */
+export function formatErrorLine(u: UserError): string {
+  return u.hint ? `${u.title}: ${u.message} ${u.hint}` : `${u.title}: ${u.message}`;
+}

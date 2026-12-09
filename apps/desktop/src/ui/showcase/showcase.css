@@ -1,0 +1,14 @@
+/* Dev-only showcase layout (src/ui/showcase). Token-only, same rules as ui.css. Never imported by the app entry in production builds. */
+html:has(.sc), body:has(.sc) { overflow: auto; }
+.sc { min-height: 100%; background: var(--bg); color: var(--fg); }
+.sc-bar { position: sticky; top: 0; z-index: var(--z-overlay); display: flex; align-items: flex-end; justify-content: space-between; flex-wrap: wrap; gap: var(--s-4); padding: var(--s-3) var(--s-5); border-bottom: 1px solid var(--border); background: var(--panel); }
+.sc-bar__title { margin: 0; font-size: var(--fs-lg); font-weight: var(--fw-semibold); color: var(--fg-strong); }
+.sc-bar__field { min-width: 180px; }
+.sc-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: var(--s-4); padding: var(--s-5); align-items: start; }
+.sc-cell { display: flex; flex-direction: column; gap: var(--s-3); min-width: 0; padding: var(--s-3) 0 0; border-top: 1px solid var(--border-soft); }
+.sc-cell--wide { grid-column: 1 / -1; }
+.sc-cell__title { margin: 0; font-size: var(--fs-xs); font-weight: var(--fw-semibold); color: var(--dim); }
+.sc-cell__body { display: flex; flex-direction: column; gap: var(--s-3); min-width: 0; }
+.sc-label { color: var(--dim); font-size: var(--fs-xs); }
+.sc-two { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: var(--s-4); }
+.sc-nowrap { white-space: nowrap; font-weight: var(--fw-medium); }

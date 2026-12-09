@@ -1,0 +1,74 @@
+/* ============================================================================================================
+   Base: reset, body, focus ring, selection, scrollbars and the few global helpers. Tokens come from tokens.css; the font files
+   from fonts.css. Everything after the "Shared component rules" marker was inherited from the old theme.css and is moved to
+   the primitives (Stage 2) and shell/overlay stages as each is migrated; it is not part of the base layer proper.
+   ============================================================================================================ */
+
+/* ---------- Reset and body ---------- */
+* { box-sizing: border-box; }
+html, body, #root { height: 100%; }
+body { margin: 0; background: var(--editor-bg); color: var(--fg); font: var(--fs-sm)/var(--lh-ui) var(--font); -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; overflow: hidden; }
+/* chat and document prose is 14/1.55 (section 4); everything else inherits the 13px UI size from body */
+.md { font-size: var(--fs-base); line-height: var(--lh-body); }
+button, input, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; }
+button:disabled { cursor: default; opacity: .5; }
+:focus-visible { outline: 2px solid var(--focus-border); outline-offset: 2px; border-radius: var(--r-xs); }
+::selection { background: var(--ring); }
+h1, h2, h3, h4, p { margin: 0; }
+code, pre, .mono { font-family: var(--mono); }
+.tnum { font-variant-numeric: var(--tnum); }
+.grow { flex: 1; min-width: 0; }
+.ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.muted { color: var(--dim); }
+.small { font-size: var(--fs-sm); }
+.error { color: var(--bad); }
+.ok-text { color: var(--ok); }
+
+/* ---------- Scrollbars ---------- */
+* { scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: var(--r-pill); border: 2px solid transparent; background-clip: content-box; }
+::-webkit-scrollbar-thumb:hover { background: var(--dim); background-clip: content-box; }
+
+@media (prefers-contrast: more) {
+  :focus-visible { outline-width: 3px; }
+  .btn, .chip, .composer, .card, .panel { border-color: var(--border-strong); }
+}
+
+/* ---------- Shared component rules (inherited from theme.css; migrate to src/ui in Stage 2+) ---------- */
+.spin { animation: spin 1s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.dot { width: 9px; height: 9px; border-radius: 50%; flex: none; background: var(--dim); }
+.dot.ok { background: var(--ok); } .dot.warn { background: var(--warn); } .dot.off { background: var(--border-strong); }
+.badge { font-size: var(--fs-2xs); padding: 1px var(--s-2); border-radius: var(--r-pill); border: 1px solid var(--border-strong); color: var(--dim); margin-left: 10px; }
+
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 8px 14px; border-radius: var(--r-sm); border: 1px solid var(--border); background: var(--panel-2); font-weight: 500; transition: background var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease), transform var(--t-fast) var(--ease), box-shadow var(--t-base) var(--ease); }
+.btn:hover:not(:disabled) { background: var(--hover); border-color: var(--border-strong); }
+.btn:active:not(:disabled) { transform: translateY(1px) scale(.99); }
+.btn.small { padding: 4px 10px; font-size: var(--fs-sm); }
+.btn.primary { background: var(--accent); color: var(--accent-fg); border-color: transparent; font-weight: 600; box-shadow: var(--shadow-1); }
+.btn.primary:hover:not(:disabled) { background: var(--accent-hover); box-shadow: var(--glow); }
+.link { background: none; border: 0; padding: 0; color: var(--link); text-decoration: underline; text-underline-offset: 2px; }
+.icon-btn { width: var(--control-h); height: var(--control-h); display: inline-grid; place-items: center; border-radius: var(--r-sm); border: 1px solid transparent; background: none; color: var(--dim); transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease); }
+.icon-btn:hover { background: var(--hover); color: var(--fg); }
+.icon-btn.outlined { border-color: var(--border-strong); color: var(--fg); }
+.icon-btn.on { color: var(--accent); background: var(--accent-soft); }
+
+.path-form { display: flex; gap: 6px; padding: 4px; }
+.path-form input { flex: 1; min-width: 0; padding: 6px 8px; border-radius: var(--r-xs); border: 1px solid var(--border-strong); background: var(--bg); }
+.menu-anchor { position: relative; }
+
+/* Skeletons */
+.skeleton-lines { display: flex; flex-direction: column; gap: 8px; width: 100%; max-width: 420px; }
+.skeleton-lines.wide { max-width: 560px; }
+.skeleton-lines i { display: block; height: 12px; border-radius: var(--r-xs); background: linear-gradient(90deg, var(--panel-2) 0%, var(--elev-3) 50%, var(--panel-2) 100%); background-size: 200% 100%; animation: shimmer 1.4s linear infinite; }
+.skeleton-lines i:nth-child(2) { width: 78%; } .skeleton-lines i:nth-child(3) { width: 56%; }
+@keyframes shimmer { to { background-position: -200% 0; } }
+.page-fallback { flex: 1; padding: var(--s-5); display: flex; justify-content: center; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition: none !important; scroll-behavior: auto !important; }
+  .spin { animation: none; }
+}

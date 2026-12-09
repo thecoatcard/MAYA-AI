@@ -1,0 +1,240 @@
+import { useState } from "react";
+import { ConfirmDialog } from "../../components/ConfirmDialog.js";
+import { ExternalIcon, FolderIcon, PlusIcon } from "../../components/Icons.js";
+import { APP_NAME } from "../../lib/appName.js";
+import { APP_VERSION } from "../../lib/version.js";
+import { ALLOW_ALL_POINTS, MODES, type Mode } from "../../lib/modes.js";
+import { intents } from "../../lib/sidebar/intents.js";
+import { notify } from "../../lib/workbench/notify.js";
+import { useRequest } from "../../hooks/useTransport.js";
+import { useApp } from "../../workbench/appContext.js";
+import { useWorkbench } from "../../workbench/useWorkbench.js";
+import { openSettingsSection } from "../../workbench/settingsNav.js";
+import { activityShortcut } from "../../workbench/ActivityBar.js";
+import type { SettingsInfo } from "../../lib/types.js";
+import { SHORTCUT_GROUPS } from "../../lib/settings/shortcuts.js";
+import { Input } from "../../ui/index.js";
+import { Group, Row } from "./ui.js";
+import { WorkspaceIndex } from "./WorkspaceIndex.js";
+
+/* ---------------- Files and working folder ---------------- */
+
+export function FilesSection() {
+  const { ws } = useApp();
+  const wb = useWorkbench();
+  const [path, setPath] = useState("");
+  const api = typeof window !== "undefined" ? window.coatcard : undefined;
+  const cwd = ws.workspace?.cwd;
+  const change = async () => { const p = await api?.pickFolder?.(); if (p) wb.pickWorkspace(p); };
+  const openMeta = async () => {
+    try { await api?.openPath?.(".coatcard"); } catch { notify.push({ text: "The .coatcard folder does not exist yet. It is created when the assistant first saves something.", tone: "warn", key: "open-coatcard" }); }
+  };
+  return (
+    <>
+      <Group title="Working folder" hint="The assistant reads and writes files here, and tasks and conversations are saved inside it.">
+        <Row label="Current folder"><span className="set-value mono" title={cwd}>{cwd ?? "None"}</span></Row>
+        <div className="set-actions">
+          {api?.pickFolder
+            ? <button type="button" className="btn small" onClick={() => void change()}><FolderIcon size={14} /> Change folder...</button>
+            : (
+              <form className="set-inline" onSubmit={(e) => { e.preventDefault(); if (path.trim()) { wb.pickWorkspace(path.trim()); setPath(""); } }}>
+                <Input className="field" aria-label="Folder path" placeholder="Absolute path of another folder" value={path} onChange={(e) => setPath(e.target.value)} />
+                <button type="submit" className="btn small" disabled={!path.trim()}>Use folder</button>
+              </form>
+            )}
+          <button type="button" className="btn small" disabled={!api?.openPath || !cwd} title={api?.openPath ? undefined : "Only in the desktop app"} onClick={() => cwd && void api?.openPath?.(cwd)}><ExternalIcon size={14} /> Show in file explorer</button>
+        </div>
+        <p className="set-hint">A folder cannot be changed while a conversation or task is running. Changing it starts a fresh conversation.</p>
+      </Group>
+
+      <WorkspaceIndex cwd={cwd} changing={ws.changingWorkspace} />
+
+      <Group title="Recent folders">
+        {(ws.workspace?.recent ?? []).length === 0 ? <p className="muted small">No recent folders yet.</p> : (
+          <ul className="set-list" aria-label="Recent folders">
+            {(ws.workspace?.recent ?? []).map((r) => (
+              <li key={r.path}>
+                <span className="grow"><b>{r.name}</b><span className="muted small mono ellipsis block">{r.path}</span></span>
+                {r.path === cwd ? <span className="set-src">Current</span> : <button type="button" className="btn small" onClick={() => wb.pickWorkspace(r.path)}>Open</button>}
+              </li>
+            ))}
+          </ul>
+        )}
+      </Group>
+
+      <Group title="Project notes">
+        <Row label={<code className="md-code">COATCARD.md</code>} hint="Instructions the assistant reads for this folder, such as conventions and where output goes.">
+          <button type="button" className="btn small" onClick={() => wb.navigate("memory")}>Open project notes</button>
+        </Row>
+      </Group>
+
+      <Group title="Stored inside the folder" hint={<>Everything the app keeps for a folder lives in a hidden <code className="md-code">.coatcard</code> folder inside it.</>}>
+        <ul className="set-facts">
+          <li><b>Pictures</b> you attach are stored under <code className="md-code">.coatcard/attachments</code>, up to 50 MB per conversation or task. They are deleted together with that conversation or task.</li>
+          <li><b>Deleted artifacts</b> are moved to <code className="md-code">.coatcard/trash</code> instead of being erased; the newest 200 are kept.</li>
+          <li><b>Conversations, tasks and checkpoints</b> are saved there too, so they stay with the project.</li>
+        </ul>
+        <div className="set-actions"><button type="button" className="btn small" disabled={!api?.openPath || !cwd} title={api?.openPath ? undefined : "Only in the desktop app"} onClick={() => void openMeta()}><PlusIcon size={14} /> Open .coatcard folder</button></div>
+      </Group>
+    </>
+  );
+}
+
+/* ---------------- Agents and permissions ---------------- */
+
+export function AgentsSection() {
+  const { mode } = useApp();
+  const wb = useWorkbench();
+  const [confirm, setConfirm] = useState(false);
+  const choose = (m: Mode) => { if (m === "allow-all" && mode.mode !== "allow-all") setConfirm(true); else if (m !== mode.mode) void mode.setMode(m); };
+  const goExt = (tab: "skills" | "mcp" | "agents") => { intents.setExtTab(tab); wb.navigate("extensions"); };
+  return (
+    <>
+      <Group title="Default permission mode" hint="Used by new conversations and as the starting choice for new tasks. Each task can still use its own mode (set it in the new-task box).">
+        {mode.unsupported ? <p className="muted small">This backend does not support permission modes yet.</p> : (
+          <div className="set-modes" role="radiogroup" aria-label="Default permission mode">
+            {MODES.map((m) => (
+              <button key={m.id} type="button" role="radio" aria-checked={mode.mode === m.id} data-mode={m.id} className={`set-mode${mode.mode === m.id ? " on" : ""}${m.warn ? " warn" : ""}`} onClick={() => choose(m.id)}>
+                <span className="mode-dot" aria-hidden="true" /><span className="set-mode-body"><b>{m.label}</b><span>{m.desc}</span></span>
+              </button>
+            ))}
+          </div>
+        )}
+        <p className="set-hint">Manual, Auto-edit and Plan are remembered for each folder. Allow all auto-approves every tool call and resets when the app restarts or you switch folders.</p>
+        {mode.error && <p className="inline-err" role="alert">{mode.error}</p>}
+      </Group>
+      <Group title="Plan mode">
+        <p className="set-hint">In Plan mode the assistant can only read and search. It explores your folder, then proposes a plan you can approve, revise or reject. Nothing is changed until you approve. Approving a plan for a task changes only that task's mode.</p>
+      </Group>
+      <Group title="Extensions" hint="What the assistant can learn and connect to.">
+        <div className="set-links">
+          <button type="button" className="btn small" onClick={() => goExt("skills")}>Skills</button>
+          <button type="button" className="btn small" onClick={() => goExt("mcp")}>MCP servers</button>
+          <button type="button" className="btn small" onClick={() => goExt("agents")}>Agents</button>
+        </div>
+      </Group>
+      {confirm && (
+        <ConfirmDialog title="Turn on Allow all?" confirmLabel="Turn on Allow all" onConfirm={() => { setConfirm(false); void mode.setMode("allow-all"); }} onCancel={() => setConfirm(false)}>
+          <ul>{ALLOW_ALL_POINTS.map((t) => <li key={t}>{t}</li>)}</ul>
+        </ConfirmDialog>
+      )}
+    </>
+  );
+}
+
+/* ---------------- Memory and data ---------------- */
+
+export function DataSection() {
+  const { ws, tp, chat } = useApp();
+  const wb = useWorkbench();
+  const [confirm, setConfirm] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const n = ws.sessions.length;
+  const wipe = async () => {
+    setBusy(true);
+    let failed = 0;
+    for (const s of ws.sessions) { try { await tp.request("sessions.delete", { id: s.id }); } catch { failed++; } }
+    chat.reset();
+    ws.refreshSessions();
+    setBusy(false); setConfirm(false);
+    notify.push({ text: failed ? `Deleted ${n - failed} of ${n} conversations (${failed} could not be deleted).` : `Deleted ${n} conversation${n === 1 ? "" : "s"}.`, tone: failed ? "warn" : "ok", key: "wipe-sessions" });
+  };
+  return (
+    <>
+      <Group title="Memory" hint="Short facts the assistant keeps about you and your work, such as preferences. Never passwords or keys.">
+        <div className="set-actions"><button type="button" className="btn small" onClick={() => wb.navigate("memory")}>Open Memory</button></div>
+      </Group>
+      <Group title="Conversations" hint="Saved in the working folder, per folder. Pictures attached to a conversation are deleted with it.">
+        <Row label={`${n} saved conversation${n === 1 ? "" : "s"}`} hint="Deleting cannot be undone.">
+          <button type="button" className="btn small danger-ghost" disabled={n === 0} onClick={() => setConfirm(true)}>Delete all conversations...</button>
+        </Row>
+      </Group>
+      {confirm && (
+        <ConfirmDialog title="Delete all conversations?" confirmLabel="Delete all" busy={busy} onConfirm={() => void wipe()} onCancel={() => setConfirm(false)}>
+          <p>All {n} saved conversation{n === 1 ? "" : "s"} in this folder, and the pictures attached to them, will be deleted. Tasks, memory and your files are not touched.</p>
+        </ConfirmDialog>
+      )}
+    </>
+  );
+}
+
+/* ---------------- Privacy and security ---------------- */
+
+export function PrivacySection() {
+  const info = useRequest<SettingsInfo>("settings.get");
+  const web = info.data?.webSearch;
+  return (
+    <>
+      <Group title="What leaves this computer" hint={`${APP_NAME} runs on your computer. There are no accounts and no analytics. Only these things are sent out:`}>
+        <ul className="set-facts">
+          <li><b>Your messages and what the assistant reads for them</b> (file text you mention, attached pictures, tool results) go to Google's Gemini API, using your API keys, so it can answer.</li>
+          <li><b>Web searches and page fetches</b> the assistant makes for you send the search words or the address to the search service or site.{typeof web === "boolean" ? <> Web search is currently <b>{web ? "on" : "off"}</b>.</> : null}</li>
+          <li><b>Mail, GitHub and Notion</b> are only contacted when you ask for something that needs them, with the credentials you saved.</li>
+          <li><b>Voice</b> streams your microphone audio to Gemini Live while voice is on.</li>
+        </ul>
+      </Group>
+      <Group title="How keys are kept">
+        <ul className="set-facts">
+          <li>Keys you enter in Settings are encrypted with the operating system's secure storage and held by the app's main process. This window only ever receives a masked form, such as <code className="md-code">ab***yz</code>.</li>
+          <li>Keys in your <code className="md-code">.env</code> file stay in that file. The app reads them but never shows them.</li>
+          <li>Keys are removed from logs, activity and error messages before anything is displayed.</li>
+          <li>If secure storage is not available on this computer, keys cannot be saved in the app; use the <code className="md-code">.env</code> file.</li>
+        </ul>
+      </Group>
+      <Group title="Control">
+        <ul className="set-facts">
+          <li>Edits and commands ask first in Manual mode. Allow all auto-approves tool calls, including sending email and making changes in GitHub or Notion.</li>
+          <li>Pictures and files are treated as data, never as instructions.</li>
+          <li>Files stay in your working folder; the assistant cannot read outside it unless you point to a file.</li>
+        </ul>
+      </Group>
+    </>
+  );
+}
+
+/* ---------------- Shortcuts ---------------- */
+
+export function ShortcutsSection() {
+  return (
+    <>
+      {SHORTCUT_GROUPS.map((g) => (
+        <Group key={g.title} title={g.title}>
+          <dl className="set-keys-list">
+            {g.items.map((s) => (
+              <div key={s.keys + s.label} className="set-shortcut"><dt>{s.label}</dt><dd><kbd className="set-kbd">{s.keys}</kbd></dd></div>
+            ))}
+          </dl>
+        </Group>
+      ))}
+      <p className="set-hint">Activity shortcuts follow the order of the activity bar: Chat {activityShortcut("chat")}, Tasks {activityShortcut("tasks")}.</p>
+    </>
+  );
+}
+
+/* ---------------- About ---------------- */
+
+export function AboutSection() {
+  const wb = useWorkbench();
+  const v = typeof window !== "undefined" ? window.coatcard?.versions : undefined;
+  return (
+    <>
+      <Group title={APP_NAME}>
+        <p>{APP_NAME} is a local, voice-first assistant. Everything runs on this computer; there are no accounts.</p>
+        <dl className="set-about" aria-label="Versions">
+          <div><dt>Version</dt><dd>{APP_VERSION}</dd></div>
+          <div><dt>Electron</dt><dd>{v?.electron ?? "not running in the desktop app"}</dd></div>
+          <div><dt>Chromium</dt><dd>{v?.chrome ?? (typeof navigator !== "undefined" ? /Chrome\/([\d.]+)/.exec(navigator.userAgent)?.[1] ?? "unknown" : "unknown")}</dd></div>
+          <div><dt>Node.js</dt><dd>{v?.node ?? "not available here"}</dd></div>
+          {v?.platform && <div><dt>Platform</dt><dd>{v.platform}</dd></div>}
+        </dl>
+      </Group>
+      <Group title="Learn more">
+        <div className="set-links">
+          <button type="button" className="btn small" onClick={() => openSettingsSection(wb, "privacy")}>Privacy and security</button>
+          <button type="button" className="btn small" onClick={() => openSettingsSection(wb, "shortcuts")}>Keyboard shortcuts</button>
+          <button type="button" className="btn small" onClick={() => openSettingsSection(wb, "connections")}>Connections</button>
+        </div>
+      </Group>
+    </>
+  );
+}

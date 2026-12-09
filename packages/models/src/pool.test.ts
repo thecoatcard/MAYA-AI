@@ -1,0 +1,232 @@
+import { describe, expect, it, vi } from "vitest";
+import type { GenerateRequest, Message } from "@coatcard/core";
+import { fallbackPool, ModelsUnavailableError, type Slot } from "./pool.js";
+
+const ok = (t: string) => ({ generate: async () => ({ role: "model" as const, parts: [{ type: "text" as const, text: t }] }) });
+const err = (status: number, message = "x") => ({ generate: async () => { throw Object.assign(new Error(message), { status }); } });
+const slot = (id: string, keyId: string, model: string, provider: Slot["provider"]): Slot => ({ id, keyId, model, provider });
+const req = { system: "", messages: [], tools: [] };
+const text = async (p: ReturnType<typeof fallbackPool>) => ((await p.generate(req)).parts[0] as any).text;
+const malformed: Message = { role: "model", parts: [], finishReason: "MALFORMED_FUNCTION_CALL" };
+
+describe("fallbackPool", () => {
+  it("quota: next key takes over, exhausted slot cools down then recovers", async () => {
+    let t = 0;
+    const slots = [slot("a", "k1", "m", err(429)), slot("b", "k2", "m", ok("B"))];
+    const p = fallbackPool(slots, { now: () => t });
+    expect(await text(p)).toBe("B");
+    slots[0].provider = ok("A");
+    expect(await text(p)).toBe("B"); // a still cooling
+    t = 61_000;
+    expect(await text(p)).toBe("A");
+  });
+  it("bad model (404): skips that model on every key", async () => {
+    let calls = 0;
+    const counting = { generate: async () => { calls++; throw Object.assign(new Error("not found"), { status: 404 }); } };
+    const p = fallbackPool([slot("m1#1", "k1", "m1", counting), slot("m1#2", "k2", "m1", counting), slot("m2#1", "k1", "m2", ok("M2"))]);
+    expect(await text(p)).toBe("M2");
+    expect(calls).toBe(1);
+  });
+  it("model-specific 400 (unsupported feature) falls through instead of failing", async () => {
+    const p = fallbackPool([slot("a", "k1", "m1", err(400, "thinking is not supported by this model")), slot("b", "k1", "m2", ok("M2"))]);
+    expect(await text(p)).toBe("M2");
+  });
+  it("auth: disables the key for all its models", async () => {
+    const p = fallbackPool([slot("a", "k1", "m1", err(403)), slot("a2", "k1", "m2", ok("no")), slot("b", "k2", "m1", ok("B"))]);
+    expect(await text(p)).toBe("B");
+  });
+  it("waits for a cooldown instead of failing, when the wait is short", async () => {
+    let t = 0;
+    let first = true;
+    const flaky = { generate: async () => { if (first) { first = false; throw Object.assign(new Error("x"), { status: 503 }); } return { role: "model" as const, parts: [{ type: "text" as const, text: "OK" }] }; } };
+    const p = fallbackPool([slot("a", "k1", "m", flaky)], { now: () => t, sleep: async (ms) => { t += ms; } });
+    expect(await text(p)).toBe("OK");
+    expect(t).toBe(30_000); // 503 cools the whole model for 30s
+  });
+  it("gives up when recovery is too far away or request is genuinely bad", async () => {
+    await expect(fallbackPool([slot("a", "k", "m", err(429))], { sleep: async () => {}, maxWaitMs: 1_000 }).generate(req)).rejects.toBeInstanceOf(ModelsUnavailableError);
+    await expect(fallbackPool([slot("a", "k", "m1", err(400, "bad")), slot("b", "k", "m2", err(400, "bad"))]).generate(req)).rejects.toThrow("bad");
+  });
+  it("exhausted pool throws a compact structured error with recovery time", async () => {
+    const slots: Slot[] = [];
+    for (let k = 1; k <= 5; k++) for (const m of ["m1", "m2", "m3"]) slots.push(slot(`${m}#${k}`, `k${k}`, m, err(429, "RESOURCE_EXHAUSTED retry in 120s")));
+    const e: any = await fallbackPool(slots, { now: () => 0, sleep: async () => {}, maxWaitMs: 1_000 }).generate(req).catch((x) => x);
+    expect(e).toBeInstanceOf(ModelsUnavailableError);
+    expect(e.message.length).toBeLessThan(100);
+    expect(e.message).toMatch(/Try again in ~3 min/);
+    expect(e.message).not.toMatch(/#/);
+    expect(e.summary).toMatchObject({ cause: "quota", keys: 5, models: 3, slots: 15, retryAfterMs: 120_500 });
+    expect(e.summary.counts.quota).toBe(15);
+    expect(e.detail).toContain("m1#1: quota");
+  });
+  it("all keys rejected: auth cause, no retry time", async () => {
+    const e: any = await fallbackPool([slot("a", "k1", "m", err(403))]).generate(req).catch((x) => x);
+    expect(e.summary.cause).toBe("auth");
+    expect(e.summary.retryAfterMs).toBeUndefined();
+  });
+  it("caps total failover time", async () => {
+    let t = 0;
+    const e: any = await fallbackPool([slot("a", "k", "m", err(503))], { now: () => t, sleep: async (ms) => { t += ms; }, maxTotalMs: 10_000 }).generate(req).catch((x) => x);
+    expect(e).toBeInstanceOf(ModelsUnavailableError);
+    expect(t).toBe(0);
+  });
+  it("strips provider-native payloads when replaying on a different model", async () => {
+    let seen: any;
+    const spy = { generate: async (r: any) => { seen = r.messages; return { role: "model" as const, parts: [] }; } };
+    const p = fallbackPool([slot("a", "k1", "m1", err(503)), slot("b", "k2", "m2", spy)]);
+    await p.generate({ ...req, messages: [{ role: "model", parts: [], raw: { sig: 1 } }] });
+    expect(seen[0].raw).toBeUndefined();
+  });
+});
+
+describe("fallbackPool.stream", () => {
+  const streamer = (chunks: string[], failAfter?: number) => ({
+    generate: async () => ({ role: "model" as const, parts: [] }),
+    stream: async (_r: any, on: (d: any) => void) => {
+      for (let i = 0; i < chunks.length; i++) {
+        if (failAfter === i) throw Object.assign(new Error("x"), { status: 500 });
+        on({ type: "text", text: chunks[i] });
+      }
+      return { role: "model" as const, parts: [{ type: "text" as const, text: chunks.join("") }] };
+    },
+  });
+  it("restarts on next slot after deltas and signals reset", async () => {
+    const ev: any[] = [];
+    const p = fallbackPool([slot("a", "k1", "m", streamer(["ab", "cd"], 1)), slot("b", "k2", "m", streamer(["X", "Y"]))]);
+    const m = await p.stream!(req, (d) => ev.push(d.type === "text" ? d.text : "RESET"));
+    expect(ev).toEqual(["ab", "RESET", "X", "Y"]);
+    expect((m.parts[0] as any).text).toBe("XY");
+  });
+  it("no reset when failure precedes any delta; falls back to generate for non-streaming slots", async () => {
+    const ev: string[] = [];
+    const p = fallbackPool([slot("a", "k1", "m", streamer(["a"], 0)), slot("b", "k2", "m", ok("plain"))]);
+    await p.stream!(req, (d) => ev.push(d.type === "text" ? d.text : "RESET"));
+    expect(ev).toEqual(["plain"]);
+  });
+  it("overloaded model (503): moves to the next MODEL instead of cycling every key of the same model", async () => {
+    let calls = 0;
+    const busy = { generate: async () => { calls++; throw Object.assign(new Error("This model is currently experiencing high demand"), { status: 503 }); } };
+    const p = fallbackPool([slot("m1#1", "k1", "m1", busy), slot("m1#2", "k2", "m1", busy), slot("m1#3", "k3", "m1", busy), slot("m2#1", "k1", "m2", ok("M2"))]);
+    expect(await text(p)).toBe("M2");
+    expect(calls).toBe(1);
+  });
+});
+
+describe("malformed function call recovery", () => {
+  it("prefers a different model over another key and keeps existing tool results", async () => {
+    const first = vi.fn(async () => malformed);
+    const sameModel = vi.fn(ok("same model").generate);
+    const otherModel = vi.fn(async (_r: GenerateRequest) => ok("recovered").generate());
+    const p = fallbackPool([slot("a", "k1", "m1", { generate: first }), slot("b", "k2", "m1", { generate: sameModel }), slot("c", "k1", "m2", { generate: otherModel })]);
+    const toolResult: Message = { role: "user", parts: [{ type: "result", id: "call1", name: "browser_click", output: "clicked once" }] };
+    const tools = [{ name: "browser_snapshot", description: "Read the page", parameters: { type: "object" } }];
+    const reply = await p.generate({ ...req, messages: [toolResult], tools });
+    expect(reply.parts).toEqual([{ type: "text", text: "recovered" }]);
+    expect(first).toHaveBeenCalledOnce();
+    expect(sameModel).not.toHaveBeenCalled();
+    expect(otherModel).toHaveBeenCalledWith(expect.objectContaining({
+      messages: [toolResult], tools, system: expect.stringMatching(/Continue from the existing conversation and tool results/),
+    }));
+  });
+
+  it("clears partial streaming text and discards malformed tool parts", async () => {
+    const p = fallbackPool([
+      slot("a", "k1", "m1", {
+        generate: async () => malformed,
+        stream: async (_req, emit) => {
+          emit({ type: "text", text: "partial" });
+          return { ...malformed, parts: [{ type: "call", id: "invalid", name: "browser_click", args: {} }] };
+        },
+      }),
+      slot("b", "k1", "m2", ok("recovered")),
+    ]);
+    const events: unknown[] = [];
+    expect((await p.stream!(req, (event) => events.push(event))).parts).toEqual([{ type: "text", text: "recovered" }]);
+    expect(events).toEqual([{ type: "text", text: "partial" }, { type: "reset" }, { type: "text", text: "recovered" }]);
+  });
+
+  it("tries a single configured slot once more and preserves a specific failure", async () => {
+    const generate = vi.fn(async () => malformed);
+    const p = fallbackPool([slot("a", "k1", "m1", { generate })]);
+    await expect(p.generate(req)).rejects.toMatchObject({ code: "MALFORMED_FUNCTION_CALL" });
+    expect(generate).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("fallbackPool hardening", () => {
+  const hang = { generate: () => new Promise<never>(() => {}) };
+
+  it("a hung request times out and fails over (provider ignores the signal)", async () => {
+    const p = fallbackPool([slot("a", "k1", "m1", hang), slot("a2", "k2", "m1", hang), slot("b", "k1", "m2", ok("B"))], { attemptTimeoutMs: 30 });
+    expect(await text(p)).toBe("B");
+  });
+  it("a hung stream with no chunks times out; a slow-but-steady stream does not", async () => {
+    const hungStream = { generate: hang.generate, stream: () => new Promise<never>(() => {}) };
+    const steady = {
+      generate: hang.generate,
+      stream: async (_r: any, on: (d: any) => void) => {
+        for (let i = 0; i < 5; i++) { await new Promise((r) => setTimeout(r, 20)); on({ type: "text", text: "x" }); }
+        return { role: "model" as const, parts: [{ type: "text" as const, text: "xxxxx" }] };
+      },
+    };
+    const p1 = fallbackPool([slot("a", "k1", "m1", hungStream), slot("b", "k2", "m2", steady)], { attemptTimeoutMs: 60 });
+    const m = await p1.stream!(req, () => {});
+    expect((m.parts[0] as any).text).toBe("xxxxx");
+    const p2 = fallbackPool([slot("s", "k1", "m", steady)], { attemptTimeoutMs: 60 });
+    expect(((await p2.stream!(req, () => {})).parts[0] as any).text).toBe("xxxxx"); // 100ms total > 60ms, but never silent for 60ms
+  });
+  it("caller abort during a hung attempt rejects promptly and does not fail over", async () => {
+    const c = new AbortController();
+    const p = fallbackPool([slot("a", "k1", "m", hang), slot("b", "k2", "m", ok("B"))], { attemptTimeoutMs: 5_000 });
+    const r = p.generate({ ...req, signal: c.signal });
+    setTimeout(() => c.abort(new Error("Aborted")), 10);
+    await expect(r).rejects.toThrow("Aborted");
+  });
+  it("per-day quota cools for a long time; retryDelay is honored for per-minute quota", async () => {
+    let t = 0;
+    const daily = err(429, "Quota exceeded for metric GenerateRequestsPerDayPerProjectPerModel-FreeTier");
+    const minute = err(429, 'RESOURCE_EXHAUSTED {"retryDelay":"7s"}');
+    const slots = [slot("a", "k1", "m", daily), slot("b", "k2", "m", minute), slot("c", "k3", "m", ok("C"))];
+    const p = fallbackPool(slots, { now: () => t });
+    expect(await text(p)).toBe("C");
+    slots[0].provider = ok("A"); slots[1].provider = ok("B");
+    t = 10_000; // b's 7s(+0.5) delay is over, a's daily is not
+    const got = new Set<string>();
+    for (let i = 0; i < 6; i++) got.add(await text(p));
+    expect(got.has("A")).toBe(false);
+    expect(got.has("B")).toBe(true);
+    t = 61 * 60_000;
+    const later = new Set<string>();
+    for (let i = 0; i < 6; i++) later.add(await text(p));
+    expect(later.has("A")).toBe(true);
+  });
+  it("spreads load across healthy keys of the same model", async () => {
+    const seen: string[] = [];
+    const tag = (n: string) => ({ generate: async () => (seen.push(n), { role: "model" as const, parts: [{ type: "text" as const, text: n }] }) });
+    const p = fallbackPool([slot("a", "k1", "m", tag("a")), slot("b", "k2", "m", tag("b")), slot("c", "k3", "m", tag("c"))]);
+    for (let i = 0; i < 6; i++) await p.generate(req);
+    expect(new Set(seen).size).toBe(3);
+  });
+  it("never leaks keys in surfaced or reported errors", async () => {
+    const leaky = err(400, "bad request https://x/v1?key=AIzaSyA1234567890abcdefghijklmnopqrstu");
+    const reported: string[] = [];
+    const p = fallbackPool([slot("a", "k", "m1", leaky), slot("b", "k", "m2", leaky)], { onFallback: (_i, _k, e) => reported.push(String((e as Error).message)) });
+    const e: any = await p.generate(req).catch((x) => x);
+    expect(e.message).not.toMatch(/AIza/);
+    expect(e.stack ?? "").not.toMatch(/AIza/);
+    expect(reported.join()).not.toMatch(/AIza/);
+  });
+  it("does not misclassify a generic 400 that merely mentions 'model' as a model outage", async () => {
+    await expect(fallbackPool([slot("a", "k", "m1", err(400, "contents must alternate between user and model roles")), slot("b", "k", "m2", err(400, "contents must alternate between user and model roles"))]).generate(req)).rejects.toThrow(/alternate/);
+  });
+});
+
+describe("timeouts cool the whole model", () => {
+  it("a hung model is attempted once (not once per key)", async () => {
+    let calls = 0;
+    const hang = { generate: () => (calls++, new Promise<never>(() => {})) };
+    const p = fallbackPool([slot("a", "k1", "m1", hang), slot("a2", "k2", "m1", hang), slot("a3", "k3", "m1", hang), slot("b", "k1", "m2", ok("B"))], { attemptTimeoutMs: 20 });
+    expect(await text(p)).toBe("B");
+    expect(calls).toBe(1);
+  });
+});
