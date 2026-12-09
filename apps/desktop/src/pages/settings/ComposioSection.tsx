@@ -6,6 +6,17 @@ interface Toolkit { slug: string; name: string; logo?: string; connected: boolea
 interface Page { items: Toolkit[]; cursor: string | null; totalPages: number }
 interface Reviewed { tool: string; version: string; trusted: boolean }
 
+function ToolkitLogo({ slug, name }: Toolkit) {
+  const [failed, setFailed] = useState(false);
+  return <span className="marketplace-logo" aria-hidden="true">
+    {failed ? name.trim().charAt(0).toUpperCase() : (
+      <img src={`https://logos.composio.dev/api/${encodeURIComponent(slug)}`}
+        alt="" loading="lazy" decoding="async" referrerPolicy="no-referrer"
+        onError={() => setFailed(true)} />
+    )}
+  </span>;
+}
+
 export function ComposioSection() {
   const transport = useTransport();
   const [search, setSearch] = useState("");
@@ -68,7 +79,7 @@ export function ComposioSection() {
     {busy && !loaded && <p role="status" className="set-hint">Loading apps…</p>}
     {loaded && !items.length && <p className="set-hint">No apps found.</p>}
     <div className="marketplace-grid" aria-busy={busy}>{items.map((item) => <section className="set-conn" key={item.slug}>
-      <header className="set-conn-head"><div className="grow"><h3 className="set-conn-title">{item.name}</h3><span className="muted small">{item.connected ? "Connected" : item.isNoAuth ? "No account required" : "Not connected"}</span></div>
+      <header className="set-conn-head"><ToolkitLogo {...item} /><div className="grow"><h3 className="set-conn-title">{item.name}</h3><span className="muted small">{item.connected ? "Connected" : item.isNoAuth ? "No account required" : "Not connected"}</span></div>
         {!item.connected && !item.isNoAuth && <button type="button" className="btn small" disabled={busy} onClick={() => void connect(item.slug)}>Connect</button>}
         {item.connected && <button type="button" className="btn small" disabled={busy} onClick={() => void disconnect(item.slug)}>Disconnect</button>}
       </header>
