@@ -1,6 +1,6 @@
 {
   "name": "@coatcard/desktop",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
   "files": ["dist", "electron", "sidecar", "shared", "package.json"],
@@ -11,7 +11,8 @@
     "npmRebuild": false,
     "directories": { "output": "release" },
     "files": ["dist/**/*", "electron/**/*", "sidecar/**/*", "shared/**/*", "package.json", "!**/*.test.*", "!**/*.log", "!**/.env*"],
-    "win": { "target": "zip", "signAndEditExecutable": false }
+    "win": { "target": "nsis", "signAndEditExecutable": false },
+    "nsis": { "oneClick": false, "perMachine": false, "allowToChangeInstallationDirectory": true, "runAfterFinish": false }
   },
   "dependencies": {
     "@coatcard/core": "workspace:*",

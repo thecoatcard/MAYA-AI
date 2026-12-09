@@ -1,4 +1,4 @@
-// Build a local Windows ZIP from a filtered pnpm deploy, then smoke-test the packaged app.
+// Build an offline Windows installer from a filtered pnpm deploy, then smoke-test the installed app.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
@@ -35,7 +35,7 @@ try {
   for (const name of [".env", ".env.local", "secrets.json"]) {
     if (existsSync(path.join(stage, name))) throw new Error(`Private file copied into package staging: ${name}`);
   }
-  runPnpm(["--filter", "@coatcard/desktop", "exec", "electron-builder", "--projectDir", stage, "--win", "zip", "--x64", "--publish", "never"]);
+  runPnpm(["--filter", "@coatcard/desktop", "exec", "electron-builder", "--projectDir", stage, "--win", "nsis", "--x64", "--publish", "never"]);
 
   const exe = path.join(stage, "release", "win-unpacked", "Maya AI.exe");
   const smoke = spawnSync(exe, [], {
@@ -49,14 +49,33 @@ try {
     throw new Error(`Packaged smoke check failed (${smoke.error?.message ?? smoke.status}).`);
   }
 
-  const zips = readdirSync(path.join(stage, "release")).filter((name) => name.toLowerCase().endsWith(".zip"));
-  if (zips.length !== 1) throw new Error("Expected exactly one Windows ZIP artifact.");
+  const installers = readdirSync(path.join(stage, "release")).filter((name) => name.toLowerCase().endsWith(".exe"));
+  if (installers.length !== 1) throw new Error("Expected exactly one Windows installer EXE.");
+  const source = path.join(stage, "release", installers[0]);
+  const installDir = path.join(stage, "installed");
+  const install = spawnSync(source, ["/S", `/D=${installDir}`], { timeout: 600_000, windowsHide: true });
+  if (install.error || install.status !== 0) throw new Error(`Installer smoke check failed (${install.error?.message ?? install.status}).`);
+  const installedExe = path.join(installDir, "Maya AI.exe");
+  if (!existsSync(installedExe)) throw new Error("Installer did not create Maya AI.exe.");
+  const installedSmoke = spawnSync(installedExe, [], {
+    cwd: installDir,
+    env: { ...process.env, COATCARD_SMOKE: "1" },
+    encoding: "utf8",
+    timeout: 90_000,
+    windowsHide: true,
+  });
+  if (installedSmoke.error || installedSmoke.status !== 0 || !installedSmoke.stdout?.includes("SMOKE composio: bridge checked")) {
+    throw new Error(`Installed app smoke check failed (${installedSmoke.error?.message ?? installedSmoke.status}).`);
+  }
+  const uninstall = readdirSync(installDir).find((name) => /^uninstall.*\.exe$/i.test(name));
+  if (!uninstall) throw new Error("Installer did not create an uninstaller.");
+  const removed = spawnSync(path.join(installDir, uninstall), ["/S"], { timeout: 300_000, windowsHide: true });
+  if (removed.error || removed.status !== 0) throw new Error(`Uninstaller smoke check failed (${removed.error?.message ?? removed.status}).`);
   mkdirSync(releaseDir, { recursive: true });
-  const source = path.join(stage, "release", zips[0]);
-  const target = path.join(releaseDir, zips[0]);
+  const target = path.join(releaseDir, installers[0]);
   cpSync(source, target);
   const hash = createHash("sha256").update(readFileSync(target)).digest("hex");
-  console.log(`Windows preview: ${target} (${Math.round(statSync(target).size / 1048576)} MiB)`);
+  console.log(`Windows installer: ${target} (${Math.round(statSync(target).size / 1048576)} MiB)`);
   console.log(`SHA256: ${hash}`);
   succeeded = true;
 } finally {
@@ -66,7 +85,11 @@ try {
     if (path.dirname(realStage) !== realTemp || !path.basename(realStage).startsWith("coatcard-package-")) {
       throw new Error("Refusing to clean an unexpected package staging path.");
     }
-    rmSync(realStage, { recursive: true, force: true });
+    try {
+      rmSync(realStage, { recursive: true, force: true, maxRetries: 30, retryDelay: 1000 });
+    } catch (error) {
+      console.warn(`Package staging could not be removed yet: ${realStage} (${error.message})`);
+    }
   } else {
     console.error(`Package staging kept for diagnosis: ${stage}`);
   }
