@@ -86,7 +86,7 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
         setStatus("unavailable");
         notify.push({ tone: "error", key: "voice-start", text: connected
           ? "Couldn’t start your microphone. Check microphone permissions and try again."
-          : "Couldn’t connect to Gemini Live. Check Settings → Connections and try again." });
+          : "Couldn’t connect to Gemini Live. Check Settings → Plugin Marketplace and try again." });
       }
       return false;
     } finally {

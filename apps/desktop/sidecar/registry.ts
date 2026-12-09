@@ -3,9 +3,6 @@
 import { ToolRegistry, guardConfigDirs, type AgentManager, type MemoryStore, type ModeController, type ModelProvider, type Permissions, type SkillManager, type Tool } from "@coatcard/core";
 import { fsTools } from "@coatcard/tools-fs";
 import { officeTools } from "@coatcard/tools-office";
-import { gmailTools } from "@coatcard/tools-gmail";
-import { githubTools } from "@coatcard/tools-github";
-import { notionTools } from "@coatcard/tools-notion";
 import { webTools } from "@coatcard/tools-web";
 import { makeAgentTools, makeCreateAgentTool, makeAskUserTool, makeDecideTool, makeExitPlanModeTool, makeMemoryTools, makeSkillTools, makeSpawnAgentTool } from "@coatcard/tools-agent";
 import { ragTools } from "@coatcard/rag";
@@ -60,7 +57,7 @@ export function trackArtifacts(tools: Tool[], record: (cwd: string, path: string
 
 export function buildRegistry(o: RegistryOptions): ToolRegistry {
   const base = o.tools ?? [
-    ...fsTools, ...officeTools, ...gmailTools(), ...githubTools(), ...notionTools(), ...composioTools, ...webTools({ env: o.env }), makeDecideTool(), makeAskUserTool(),
+    ...fsTools, ...officeTools, ...composioTools, ...webTools({ env: o.env }), makeDecideTool(), makeAskUserTool(),
     ...(ragOff(o.env ?? process.env) ? [] : ragTools({ scope: o.scope })),
     ...(o.memory ? makeMemoryTools(o.memory) : []),
   ];

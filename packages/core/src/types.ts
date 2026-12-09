@@ -62,6 +62,8 @@ export interface Tool<T = any> {
   risk: Risk;
   /** Require a human review even when the workspace is in allow-all mode. */
   alwaysReview?: boolean | ((args: T, ctx: ToolContext) => boolean);
+  /** Opt into direct execution in Auto Edit mode. */
+  autoApproveInAutoEdit?: boolean;
   schema: z.ZodType<T>;
   run(args: T, ctx: ToolContext): Promise<string>;
   /** Optional: render what the call would do, shown with the approval prompt. Must never throw (return undefined instead). */

@@ -64,6 +64,7 @@
 .set-about dd { margin: 2px 0 0; color: var(--fg-strong); overflow-wrap: anywhere; }
 
 /* connection cards */
+.marketplace-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr)); gap: var(--s-3); }
 .set-conns { display: flex; flex-direction: column; gap: var(--s-4); }
 .set-conn { display: flex; flex-direction: column; gap: var(--s-3); padding: 0 0 var(--s-4); border: 0; border-bottom: 1px solid var(--border-soft); border-radius: 0; background: transparent; min-width: 0; }
 .set-conn-head { display: flex; align-items: center; gap: var(--s-3); min-width: 0; flex-wrap: wrap; }

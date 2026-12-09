@@ -3,6 +3,7 @@ import { app, BrowserWindow, Menu, ipcMain, session, protocol, net, dialog, shel
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { createInterface } from "node:readline";
+import { startUpdates } from "./updates.mjs";
 import { resolveAppFile } from "./appPath.mjs";
 import { classifyOpen, classifyExternalUrl, MAX_PATH } from "./openPolicy.mjs";
 import { loadState, saveState, exceedsWorkArea, MIN_WIDTH, MIN_HEIGHT } from "./windowState.mjs";
@@ -401,6 +402,7 @@ app.whenReady().then(() => {
   spawnSidecar();
   createWindow();
   if (smoke) runSmoke();
+  else startUpdates(app);
 });
 
 app.on("window-all-closed", () => app.quit());

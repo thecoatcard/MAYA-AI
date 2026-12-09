@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useTransport } from "../../hooks/useTransport.js";
 import { Group } from "./ui.js";
 
@@ -10,24 +10,28 @@ export function ComposioSection() {
   const transport = useTransport();
   const [search, setSearch] = useState("");
   const [items, setItems] = useState<Toolkit[]>([]);
+  const [activeSearch, setActiveSearch] = useState("");
   const [cursor, setCursor] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [authorizationOpened, setAuthorizationOpened] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [reviewed, setReviewed] = useState<Reviewed[]>([]);
   const refreshReviewed = async () => {
     try { setReviewed(await transport.request<Reviewed[]>("composio.reviewed")); } catch { setReviewed([]); }
   };
-  const load = async (next?: string) => {
+  const load = async (query: string, next?: string) => {
     setBusy(true); setError("");
     try {
-      const page = await transport.request<Page>("composio.toolkits", { search: search.trim(), ...(next ? { cursor: next } : {}) });
+      const page = await transport.request<Page>("composio.toolkits", { search: query, ...(next ? { cursor: next } : {}) });
       setItems((old) => next ? [...old, ...page.items] : page.items);
-      setCursor(page.cursor); setLoaded(true);
+      setActiveSearch(query); setCursor(page.cursor); setLoaded(true);
+      setAuthorizationOpened(false);
       await refreshReviewed();
     } catch (e) { setError(e instanceof Error ? e.message : "Could not load connected apps."); }
     finally { setBusy(false); }
   };
+  useEffect(() => { void load(""); }, [transport]);
   const connect = async (toolkit: string) => {
     setBusy(true); setError("");
     try {
@@ -35,13 +39,14 @@ export function ComposioSection() {
       if (!link.redirectUrl || !/^https:\/\//.test(link.redirectUrl)) throw new Error("No secure connection link was returned.");
       if (window.coatcard?.openExternal) await window.coatcard.openExternal(link.redirectUrl);
       else window.open(link.redirectUrl, "_blank", "noopener,noreferrer");
+      setAuthorizationOpened(true);
     } catch (e) { setError(e instanceof Error ? e.message : "Could not start connection."); }
     finally { setBusy(false); }
   };
   const disconnect = async (toolkit: string) => {
     if (!window.confirm(`Disconnect ${toolkit} from Composio?`)) return;
     setBusy(true); setError("");
-    try { await transport.request("composio.disconnect", { toolkit }); await load(); }
+    try { await transport.request("composio.disconnect", { toolkit }); await load(activeSearch); }
     catch (e) { setError(e instanceof Error ? e.message : "Could not disconnect app."); }
     finally { setBusy(false); }
   };
@@ -52,22 +57,24 @@ export function ComposioSection() {
     finally { setBusy(false); }
   };
   return <Group>
-    <h3>Connected apps via Composio</h3>
-    <p className="set-hint">Use your AiMagic sign-in to connect an app. The assistant asks for review before each connected app action.</p>
-    <form onSubmit={(e) => { e.preventDefault(); void load(); }} className="set-toolbar">
+    <h3>Browse apps</h3>
+    <p className="set-hint">Connect an app to use it in chat. Manual asks for review unless you trust a read-only action. Auto Edit and Allow All run Composio actions automatically.</p>
+    <form onSubmit={(e) => { e.preventDefault(); void load(search.trim()); }} className="set-toolbar">
       <input className="field grow" aria-label="Search connected apps" placeholder="Search apps, for example Slack or Google Drive" value={search} onChange={(e) => setSearch(e.target.value)} maxLength={100} />
       <button className="btn small" type="submit" disabled={busy}>{busy ? "Loading..." : "Search apps"}</button>
     </form>
+    {authorizationOpened && <p role="status" className="set-hint">Finish authorizing in your browser, then select Refresh connections.</p>}
     {error && <p role="alert" className="set-hint">{error}</p>}
+    {busy && !loaded && <p role="status" className="set-hint">Loading apps…</p>}
     {loaded && !items.length && <p className="set-hint">No apps found.</p>}
-    <div className="set-conns">{items.map((item) => <section className="set-conn" key={item.slug}>
-      <header className="set-conn-head"><div className="grow"><h3 className="set-conn-title">{item.name}</h3><span className="muted small">{item.connected || item.isNoAuth ? "Ready" : "Not connected"}</span></div>
+    <div className="marketplace-grid" aria-busy={busy}>{items.map((item) => <section className="set-conn" key={item.slug}>
+      <header className="set-conn-head"><div className="grow"><h3 className="set-conn-title">{item.name}</h3><span className="muted small">{item.connected ? "Connected" : item.isNoAuth ? "No account required" : "Not connected"}</span></div>
         {!item.connected && !item.isNoAuth && <button type="button" className="btn small" disabled={busy} onClick={() => void connect(item.slug)}>Connect</button>}
         {item.connected && <button type="button" className="btn small" disabled={busy} onClick={() => void disconnect(item.slug)}>Disconnect</button>}
       </header>
     </section>)}</div>
-    {cursor && <button className="btn small" type="button" disabled={busy} onClick={() => void load(cursor)}>Load more</button>}
-    {loaded && <button className="btn small" type="button" disabled={busy} onClick={() => void load()}>Refresh connections</button>}
+    {cursor && <button className="btn small" type="button" disabled={busy} onClick={() => void load(activeSearch, cursor)}>Load more</button>}
+    {loaded && <button className="btn small" type="button" disabled={busy} onClick={() => void load(activeSearch)}>Refresh connections</button>}
     {reviewed.length > 0 && <div className="set-conns"><h3>Reviewed read-only actions</h3>
       <p className="set-hint">Trust applies only for this app session. You can turn it off here; actions with write or destructive hints are never eligible.</p>
       {reviewed.map((action) => <section className="set-conn" key={action.tool}><header className="set-conn-head">

@@ -232,6 +232,8 @@ Smoke check: `COATCARD_SMOKE=1 pnpm exec electron .` (after `pnpm build`; set `V
 ## Windows installer
 Run `pnpm --filter @coatcard/desktop package:win` from the repository root on Windows. The script builds the renderer, deploys production dependencies to a temporary stage, creates one offline NSIS installer EXE in `apps/desktop/release/`, installs it silently in an isolated temporary directory, smoke-tests the installed app, and uninstalls it. The sidecar runs under Electron's Node mode with `tsx`; the Composio master key stays on AiMagicBackend. The installer is unsigned, so Windows may show an unknown publisher warning.
 
+Installed Windows builds check GitHub Releases at startup and every 24 hours. Updates download automatically and install when you quit. Publish the installer, its blockmap, and `latest.yml` together to a stable release in `thecoatcard/MAYA-AI`. Installations older than 0.2.0 need one manual upgrade.
+
 ## Tests
 `pnpm --filter @coatcard/desktop test` (audio helpers, sidecar RPC dispatch, every new method with injected fakes in `sidecar/rpc.features.test.ts`, open-path policy and window-state sanitising in `electron/openPolicy.test.ts`). The Electron shell is only covered by the smoke check above; mic/audio are not automated.
 

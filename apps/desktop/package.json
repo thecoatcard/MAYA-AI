@@ -1,18 +1,44 @@
 {
   "name": "@coatcard/desktop",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "files": ["dist", "electron", "sidecar", "shared", "package.json"],
+  "files": [
+    "dist",
+    "electron",
+    "sidecar",
+    "shared",
+    "package.json"
+  ],
   "build": {
     "appId": "ai.coatcard.maya",
     "productName": "Maya AI",
     "asar": false,
+    "publish": { "provider": "github", "owner": "thecoatcard", "repo": "MAYA-AI" },
     "npmRebuild": false,
-    "directories": { "output": "release" },
-    "files": ["dist/**/*", "electron/**/*", "sidecar/**/*", "shared/**/*", "package.json", "!**/*.test.*", "!**/*.log", "!**/.env*"],
-    "win": { "target": "nsis", "signAndEditExecutable": false },
-    "nsis": { "oneClick": false, "perMachine": false, "allowToChangeInstallationDirectory": true, "runAfterFinish": false }
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "sidecar/**/*",
+      "shared/**/*",
+      "package.json",
+      "!**/*.test.*",
+      "!**/*.log",
+      "!**/.env*"
+    ],
+    "win": {
+      "target": "nsis",
+      "signAndEditExecutable": false
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "runAfterFinish": false
+    }
   },
   "dependencies": {
     "@coatcard/core": "workspace:*",
@@ -31,6 +57,7 @@
     "@gsap/react": "^2.1.2",
     "@xterm/addon-fit": "0.11.0",
     "@xterm/xterm": "6.0.0",
+    "electron-updater": "6.8.11",
     "gsap": "^3.15.1",
     "katex": "0.19.1",
     "node-pty": "1.1.0",

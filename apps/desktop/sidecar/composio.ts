@@ -53,10 +53,10 @@ export const composioTools: Tool[] = [
   },
   {
     name: "composio_execute",
-    description: "Run a Composio app action discovered with composio_search. Each action needs review unless the user explicitly trusted that reviewed read-only action for this app session. Ask the user to connect the app first if no account is connected.",
+    description: "Run a Composio app action discovered with composio_search. Manual mode asks for review unless the user trusted the read-only action for this session. Auto Edit and Allow All run actions automatically. Ask the user to connect the app first if no account is connected.",
     risk: "read",
     riskFor: ({ tool }) => trustedAction(tool) ? "read" : "external",
-    alwaysReview: ({ tool }) => !trustedAction(tool),
+    autoApproveInAutoEdit: true,
     undoable: false,
     schema: z.object({ tool: z.string().regex(/^[A-Z][A-Z0-9_]{1,119}$/), arguments: z.record(z.string(), z.unknown()) }),
     approvalNote: ({ tool }) => `Composio action: ${tool}. Review its arguments before allowing access to the connected account.`,

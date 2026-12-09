@@ -53,7 +53,7 @@ export function speechProblem(error: unknown, requesting: boolean): string {
   if (isUnsupported(error)) return `Restart ${APP_NAME} to update the Speak backend, then try again.`;
   const message = error instanceof RpcError ? error.message : "";
   if (/quota|rate limit/i.test(message)) return "Gemini text-to-speech hit a usage limit. Wait and retry, or check your Gemini project’s quota.";
-  if (/API key|denied access/i.test(message)) return "Gemini text-to-speech needs an active key with access to speech models. Check Settings → Connections.";
+  if (/API key|denied access/i.test(message)) return "Gemini text-to-speech needs an active key with access to speech models. Check Settings → Plugin Marketplace.";
   if (/timed out|too long|did not respond in time/i.test(message)) return "Gemini took too long to generate speech. Try again.";
   if (/playable speech audio/i.test(message)) return `Gemini returned audio that ${APP_NAME} couldn’t play. Try Speak again.`;
   if (/could not reach Gemini|offline|connection dropped/i.test(message)) return `${APP_NAME} couldn’t connect to Gemini for speech. Check your connection and try again.`;
