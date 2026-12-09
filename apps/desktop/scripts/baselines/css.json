@@ -1,0 +1,54 @@
+{
+ "note": "Per-rule per-file counts for scripts/check-css.mjs. Counts may only go down. Rewrite with: node scripts/check-css.mjs --update-baseline",
+ "rules": {
+  "gradient": {
+   "styles/base.css": 1,
+   "styles/extensions.css": 2,
+   "styles/features.css": 1,
+   "styles/tokens.css": 2
+  },
+  "backdrop-filter": {},
+  "text-shadow": {},
+  "box-shadow": {
+   "styles/appearance.css": 2,
+   "styles/base.css": 2,
+   "styles/chat.css": 2,
+   "styles/composerMenu.css": 1,
+   "styles/email.css": 1,
+   "styles/extensions.css": 1,
+   "styles/features.css": 8,
+   "styles/motion.css": 10,
+   "styles/pages.css": 3,
+   "styles/panels.css": 4,
+   "styles/settings.css": 1,
+   "styles/sidebar.css": 4,
+   "styles/workbench.css": 1
+  },
+  "important": {
+   "styles/base.css": 4,
+   "styles/motion.css": 6,
+   "styles/workbench.css": 2
+  },
+  "duration-literal": {
+   "styles/base.css": 3,
+   "styles/markdown.css": 1,
+   "styles/motion.css": 2,
+   "styles/pages.css": 1,
+   "styles/sidebar.css": 1,
+   "styles/workbench.css": 2
+  },
+  "off-scale-px": {
+   "styles/appearance.css": 7,
+   "styles/base.css": 4,
+   "styles/chat.css": 1,
+   "styles/extensions.css": 21,
+   "styles/features.css": 29,
+   "styles/images.css": 1,
+   "styles/motion.css": 4,
+   "styles/pages.css": 13,
+   "styles/panels.css": 9,
+   "styles/settings.css": 1,
+   "styles/sidebar.css": 3
+  }
+ }
+}

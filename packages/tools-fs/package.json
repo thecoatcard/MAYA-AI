@@ -1,0 +1,11 @@
+{
+  "name": "@coatcard/tools-fs",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "src/index.ts",
+  "dependencies": {
+    "@coatcard/core": "workspace:*",
+    "zod": "^4.0.0"
+  }
+}

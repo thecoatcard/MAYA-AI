@@ -1,0 +1,23 @@
+{
+  "name": "@coatcard/cli",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "coatcard": "bin/coatcard.mjs"
+  },
+  "dependencies": {
+    "@coatcard/core": "workspace:*",
+    "@coatcard/models": "workspace:*",
+    "@coatcard/tools-fs": "workspace:*",
+    "@coatcard/tools-office": "workspace:*",
+    "@coatcard/tools-gmail": "workspace:*",
+    "@coatcard/tools-github": "workspace:*",
+    "@coatcard/tools-notion": "workspace:*",
+    "@coatcard/tools-web": "workspace:*",
+    "@coatcard/tools-agent": "workspace:*",
+    "@coatcard/mcp": "workspace:*",
+    "@coatcard/rag": "workspace:*",
+    "tsx": "^4.19.0"
+  }
+}

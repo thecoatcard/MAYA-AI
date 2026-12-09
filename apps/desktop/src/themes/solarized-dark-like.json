@@ -1,0 +1,18 @@
+﻿{
+  "$schema": "coatcard-theme/1",
+  "id": "solarized-dark-like",
+  "name": "Solarized Dark-like",
+  "type": "dark",
+  "tokens": {
+    "surface.base": "#002b36", "surface.raised": "#04353f", "surface.overlay": "#073e4b", "surface.high": "#0b4856", "list.hover": "#0a4250",
+    "border.subtle": "#06404c", "border.default": "#0f4f5e", "border.strong": "#2a6877", "input.border": "#a8b8b8",
+    "text.primary": "#b9c6c6", "text.strong": "#fdf6e3", "text.secondary": "#a8b8b8", "text.onAccent": "#00212b",
+    "accent.base": "#67b7ed", "accent.alt": "#b58ae0", "accent.gradFrom": "#4aa9ea", "accent.gradTo": "#2aa198",
+    "status.ok": "#a4b61a", "status.warn": "#e0a82a", "status.bad": "#ff857a", "status.info": "#67b7ed", "status.dangerSolid": "#c9302c", "text.onSolid": "#fdf6e3",
+    "scrim": "rgba(0, 20, 26, 0.6)", "shadow.color": "#000d11",
+    "code.bg": "#00222b", "code.head": "#03303a",
+    "chat.userBubbleFrom": "#0d4a5a", "chat.userBubbleTo": "#13505f", "chat.userFg": "#fdf6e3",
+    "kind.pptx": "#e2873a", "kind.docx": "#4aa9ea", "kind.xlsx": "#a4b61a", "kind.pdf": "#ff7a6e", "kind.image": "#c28ae8", "kind.code": "#35b6aa", "kind.md": "#8fa6f0",
+    "syntax.kw": "#a4b61a", "syntax.str": "#37b5aa", "syntax.com": "#7f9a9f", "syntax.num": "#ea7fb0", "syntax.fn": "#4aa9ea", "syntax.type": "#e0a82a", "syntax.attr": "#e2873a", "syntax.var": "#b58ae0", "syntax.add": "#a4b61a", "syntax.del": "#ff7a6e"
+  }
+}

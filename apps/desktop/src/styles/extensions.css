@@ -1,0 +1,115 @@
+/* ============ Extensions page (skills / MCP servers / agents) and nested agent steps. Tokens come from theme.css only. ============ */
+
+.ext-tab { display: flex; flex-direction: column; gap: var(--s-3); min-width: 0; }
+
+/* ---------- Cards ---------- */
+.ext-card-head { display: flex; align-items: center; gap: 10px; min-height: 40px; }
+.ext-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.ext-clamp { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; text-align: left; }
+.ext-actions { display: flex; align-items: center; gap: var(--s-2); }
+.ext-more summary { cursor: pointer; color: var(--dim); font-size: var(--fs-sm); padding: var(--s-1) 0; }
+.tone-text-warn { color: var(--warn); margin: 0; }
+
+.ext-dialog { max-height: calc(100vh - 2 * var(--s-5)); }
+.ext-sec { display: flex; flex-direction: column; gap: 6px; }
+.ext-sec h4 { margin: 0; font-size: var(--fs-xs); font-weight: 650; letter-spacing: .07em; text-transform: uppercase; color: var(--dim); }
+.ext-sec p { margin: 0; }
+.ext-sub { margin: 6px 0 0; font-size: var(--fs-sm); color: var(--dim); font-weight: 600; }
+.ext-desc { margin: 0; line-height: var(--lh-body); overflow-wrap: anywhere; }
+.ext-meta { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: var(--s-1) var(--s-3); margin: 0; font-size: var(--fs-sm); }
+.ext-meta dt { color: var(--dim); }
+.ext-meta dd { margin: 0; overflow-wrap: anywhere; }
+.ext-list { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 3px; font-size: var(--fs-sm); overflow-wrap: anywhere; }
+.ext-list.warn { color: var(--warn); }
+.ext-files { list-style: none; margin: 0; padding: 0; max-height: 160px; overflow: auto; display: flex; flex-direction: column; gap: 2px; font-size: var(--fs-sm); }
+.ext-files li { display: flex; justify-content: space-between; gap: 10px; padding: 3px var(--s-2); border-radius: var(--r-xs); }
+.ext-files li:hover { background: var(--hover); }
+.ext-body { max-height: 320px; overflow: auto; padding: 10px var(--s-3); border-radius: var(--r-sm); background: var(--bg); border: 1px solid var(--border); }
+.ext-body:focus-visible, .ext-log:focus-visible, .ext-preview pre:focus-visible { outline: 2px solid var(--accent); }
+.ext-log { max-height: 180px; overflow: auto; font-size: var(--fs-xs); }
+.ext-cred { display: flex; gap: 10px; padding: 10px var(--s-3); border-radius: var(--r-sm); color: var(--fg); background: color-mix(in srgb, var(--warn) 10%, transparent); border: 1px solid color-mix(in srgb, var(--warn) 34%, transparent); }
+.ext-cred > svg { flex: none; color: var(--warn); margin-top: 1px; }
+.ext-tools { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--s-2); }
+.ext-tool { display: flex; flex-direction: column; gap: var(--s-1); padding: 10px var(--s-3); border-radius: var(--r-sm); background: var(--bg); border: 1px solid var(--border); }
+.ext-tool.hidden { opacity: .75; border-style: dashed; }
+.ext-tool-head { display: flex; align-items: center; gap: var(--s-2); }
+.ext-tool p { margin: 0; }
+
+/* ---------- Forms ---------- */
+.ext-form { display: flex; flex-direction: column; gap: var(--s-3); min-width: 0; }
+.ext-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.ext-field > span { font-size: var(--fs-sm); font-weight: 600; color: var(--fg-strong); }
+.ext-field small { font-size: var(--fs-xs); line-height: 1.4; }
+.ext-field .field, .ext-form .field { width: 100%; }
+select.field { cursor: pointer; }
+textarea.field { resize: vertical; line-height: var(--lh-body); min-height: 76px; }
+.field:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--ring); }
+.field[aria-invalid="true"] { border-color: var(--bad); }
+.ext-row2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--s-3); }
+.ext-fs { margin: 0; padding: 0; border: 0; display: flex; flex-direction: column; gap: var(--s-2); min-width: 0; }
+.ext-fs legend { padding: 0; margin-bottom: 6px; font-size: var(--fs-sm); font-weight: 600; display: flex; align-items: center; gap: var(--s-2); }
+.ext-kv { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) 30px; gap: 6px; align-items: center; }
+.ext-add-row { align-self: flex-start; }
+.ext-errs { list-style: none; flex-direction: column; align-items: flex-start; gap: var(--s-1); }
+.ext-form-actions { display: flex; gap: var(--s-2); flex-wrap: wrap; }
+.ext-field .seg { align-self: flex-start; max-width: 100%; flex-wrap: wrap; }
+.seg button[role="radio"] { min-height: 32px; padding: 0 var(--s-3); }
+
+/* ---------- New agent ---------- */
+.ext-agent-form { display: flex; flex-direction: column; gap: var(--s-4); }
+.ext-gen { display: flex; flex-direction: column; gap: var(--s-2); padding: var(--s-3); border-radius: var(--r-md); background: var(--panel-2); border: 1px solid var(--border); }
+.ext-gen-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.ext-form-grid { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 18px; align-items: start; }
+.ext-preview { position: sticky; top: 0; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.ext-preview h4 { margin: 0; font-size: var(--fs-xs); font-weight: 650; letter-spacing: .07em; text-transform: uppercase; color: var(--dim); }
+.ext-preview pre { max-height: 460px; overflow: auto; margin: 0; }
+.ext-prompt { font-size: var(--fs-sm); min-height: 160px; }
+.ext-tool-opts { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 2px 10px; }
+.ext-tool-opt { display: flex; align-items: center; gap: var(--s-2); min-height: 30px; padding: 2px 6px; border-radius: var(--r-xs); font-size: var(--fs-sm); cursor: pointer; min-width: 0; }
+.ext-tool-opt:hover { background: var(--hover); }
+.ext-tool-opt input { flex: none; accent-color: var(--accent); }
+.ext-tool-opt.asked { background: color-mix(in srgb, var(--warn) 9%, transparent); }
+.ext-asked .ext-tool-opt.asked { background: none; }
+.ext-asked .ext-tool-opt:hover { background: color-mix(in srgb, var(--warn) 12%, transparent); }
+.ext-asked { display: flex; gap: 10px; padding: 10px var(--s-3); border-radius: var(--r-sm); background: color-mix(in srgb, var(--warn) 9%, transparent); border: 1px solid color-mix(in srgb, var(--warn) 34%, transparent); }
+.ext-asked > svg { flex: none; color: var(--warn); margin-top: 2px; }
+.ext-asked p { margin: 2px 0 6px; }
+.ext-asked-list { display: flex; flex-direction: column; gap: 2px; }
+
+/* ---------- Run an agent ---------- */
+.ext-run { display: flex; flex-direction: column; gap: 6px; padding-top: var(--s-2); border-top: 1px solid var(--border); }
+.ext-run-bar { display: flex; gap: var(--s-2); align-items: center; flex-wrap: wrap; }
+.ext-run-bar .field { min-width: 200px; }
+
+/* ---------- Child agent steps (work log + task steps) ---------- */
+.agent-steps { list-style: none; margin: 6px 0 0 var(--s-1); padding: 0 0 0 var(--s-3); border-left: 2px solid var(--border-strong); display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.agent-step { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; font-size: var(--fs-sm); min-width: 0; }
+.agent-step-ic { display: inline-flex; align-self: center; color: var(--accent); }
+.agent-step.denied .agent-step-ic { color: var(--warn); }
+.agent-step.error .agent-step-ic { color: var(--bad); }
+.agent-step-name { padding: 0 7px; border-radius: var(--r-pill); font-size: var(--fs-meta); font-weight: 650; color: var(--accent); background: var(--accent-soft); }
+.agent-step-tool { color: var(--fg); }
+.agent-step-detail { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dim); font-size: var(--fs-xs); }
+.tstep-kids { grid-column: 1 / -1; padding-left: 28px; }
+
+/* ---------- Narrow ---------- */
+@media (max-width: 899px) {
+  .ext-form-grid { grid-template-columns: minmax(0, 1fr); }
+  .ext-preview { position: static; }
+  .ext-dialog { max-height: 100vh; }
+}
+@media (max-width: 520px) {
+  .ext-row2 { grid-template-columns: minmax(0, 1fr); }
+  .ext-kv { grid-template-columns: minmax(0, 1fr) 30px; }
+  .ext-kv .ui-input:first-child { grid-column: 1 / -1; }
+}
+
+/* ---------- Permission card extras (tool-supplied note, expandable args) ---------- */
+.perm-note { margin: var(--s-2) 0 0; padding: var(--s-2) 10px; max-height: 200px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--fs-sm); line-height: var(--lh-body); color: var(--fg); border-radius: var(--r-xs); background: color-mix(in srgb, var(--warn) 8%, var(--panel)); border: 1px solid color-mix(in srgb, var(--warn) 30%, transparent); }
+.perm-note:focus-visible, .perm-args:focus-visible { outline: 2px solid var(--accent); }
+.perm pre.perm-args.clamp { max-height: 150px; overflow: hidden; -webkit-mask-image: linear-gradient(black 70%, transparent); mask-image: linear-gradient(black 70%, transparent); }
+.perm-more { margin: 0 0 var(--s-2); }
+
+.ext-group { display: flex; flex-direction: column; gap: var(--s-2); margin-top: var(--s-2); padding-top: 14px; border-top: 1px solid var(--border); }
+.ext-group-h { margin: 0; font-size: var(--fs-md); font-weight: 650; color: var(--fg-strong); }
+.ext-group > p { margin: 0; }

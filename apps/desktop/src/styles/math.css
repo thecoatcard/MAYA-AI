@@ -1,0 +1,28 @@
+/* Math (KaTeX) and chemistry. Colours inherit from the surrounding text; only chrome uses theme tokens. */
+.md .katex { font-size: 1.04em; color: inherit; text-indent: 0; }
+.md-math { display: inline; }
+.md-math-disp { display: block; contain: inline-size; margin: var(--s-2) 0; overflow-x: auto; overflow-y: hidden; max-width: 100%; }
+.md-math-disp .katex-display { margin: 0; min-width: max-content; }
+.md :is(td, th) .katex { font-size: 1em; }
+
+.md-math-block { position: relative; max-width: 100%; min-width: 0; contain: inline-size; border-radius: var(--r-sm); }
+.md-math-scroll { overflow-x: auto; overflow-y: hidden; max-width: 100%; padding: var(--s-1h) var(--s-1); overscroll-behavior-x: contain; border-radius: var(--r-sm); }
+.md-math-scroll:focus-visible { outline: 2px solid var(--focus-border); outline-offset: 2px; }
+.md-math-scroll .katex-display { margin: 0; min-width: max-content; }
+.md-math-copy { position: absolute; top: var(--s-0h); right: var(--s-0h); display: inline-flex; align-items: center; gap: var(--s-1); padding: var(--s-0h) var(--s-2); font: inherit; font-size: var(--fs-xs); color: var(--dim); background: var(--panel-2); border: 1px solid var(--border-soft); border-radius: var(--r-xs); cursor: pointer; opacity: 0; transition: opacity var(--t-fast) var(--ease), color var(--t-fast) var(--ease); }
+.md-math-block:hover .md-math-copy, .md-math-copy:focus-visible, .md-math-copy.ok { opacity: 1; }
+.md-math-copy:hover { color: var(--fg-strong); }
+.md-math-copy.ok { color: var(--ok); }
+@media (hover: none) { .md-math-copy { opacity: .7; } }
+
+.md-math-block.pending { padding: var(--s-3); border: 1px solid var(--border); background: color-mix(in srgb, var(--panel-2) 60%, transparent); text-align: center; }
+.md-math-pending { color: var(--dim); font-size: var(--fs-sm); font-style: italic; }
+
+/* Invalid or not-yet-typeset TeX: the raw source, subtly styled, never blank. */
+.md-math-raw { font-size: .88em; padding: var(--s-0h) var(--s-1); border-radius: var(--r-xs); background: var(--panel-2); border: 1px solid var(--border-soft); color: var(--dim); white-space: pre-wrap; overflow-wrap: anywhere; }
+.md-math-raw.err { border-color: color-mix(in srgb, var(--warn) 45%, var(--border-soft)); }
+.md-math-raw.display { display: block; padding: var(--s-2) var(--s-3); }
+
+.md-chem { line-height: 0; }
+sub.md-chem { font-size: .75em; vertical-align: -0.22em; }
+sup.md-chem { font-size: .75em; vertical-align: .42em; }

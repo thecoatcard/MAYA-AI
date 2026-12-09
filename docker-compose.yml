@@ -1,0 +1,46 @@
+# Local embeddings for codebase search (RAG). Code never leaves the machine in local mode.
+#   docker compose up -d embeddings      # starts Ollama, then pulls the model on first run (healthy once it is ready)
+#   EMBED_MODEL=mxbai-embed-large docker compose up -d embeddings   # other models: mxbai-embed-large, bge-m3
+# Also set COATCARD_EMBED_MODEL to the same name for the app. See packages/rag/README.md.
+services:
+  embeddings:
+    image: ollama/ollama:latest
+    container_name: coatcard-embeddings
+    ports:
+      - "127.0.0.1:11434:11434" # loopback only: not reachable from other machines
+    volumes:
+      - ollama-models:/root/.ollama
+    environment:
+      EMBED_MODEL: ${EMBED_MODEL:-nomic-embed-text}
+      OLLAMA_KEEP_ALIVE: 10m
+    # Start the server, wait until it answers, pull the embedding model (no-op when already in the volume), keep serving.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        ollama serve &
+        pid=$$!
+        until ollama list >/dev/null 2>&1; do sleep 1; done
+        echo "pulling $$EMBED_MODEL (first run downloads the model)"
+        ollama pull "$$EMBED_MODEL"
+        echo "ready: $$EMBED_MODEL"
+        wait $$pid
+    healthcheck:
+      # healthy only once the model is present, so `docker compose up -d --wait embeddings` blocks until usable
+      test: ["CMD-SHELL", "ollama list | grep -q \"$$EMBED_MODEL\""]
+      interval: 5s
+      timeout: 5s
+      retries: 120
+      start_period: 10s
+    restart: unless-stopped
+    # NVIDIA GPU (optional, needs the NVIDIA Container Toolkit): uncomment.
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+
+volumes:
+  ollama-models:

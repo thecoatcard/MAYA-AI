@@ -1,0 +1,73 @@
+// ONE tool-registry builder shared by the text agent, task agents and the voice session
+// (same set as apps/cli/src/main.ts: fs, office, gmail, github, notion, decide, ask_user, rag, spawn_agent).
+import { ToolRegistry, guardConfigDirs, type AgentManager, type MemoryStore, type ModeController, type ModelProvider, type Permissions, type SkillManager, type Tool } from "@coatcard/core";
+import { fsTools } from "@coatcard/tools-fs";
+import { officeTools } from "@coatcard/tools-office";
+import { gmailTools } from "@coatcard/tools-gmail";
+import { githubTools } from "@coatcard/tools-github";
+import { notionTools } from "@coatcard/tools-notion";
+import { webTools } from "@coatcard/tools-web";
+import { makeAgentTools, makeCreateAgentTool, makeAskUserTool, makeDecideTool, makeExitPlanModeTool, makeMemoryTools, makeSkillTools, makeSpawnAgentTool } from "@coatcard/tools-agent";
+import { ragTools } from "@coatcard/rag";
+import { ARTIFACT_TOOLS, recordArtifact } from "./artifacts.js";
+import type { McpManager } from "@coatcard/mcp";
+import { composioTools } from "./composio.js";
+
+export interface RegistryOptions {
+  cwd: string;
+  model: ModelProvider;
+  permissions: Permissions;
+  /** Test seam / override for the artifact recorder. */
+  record?: (cwd: string, path: string) => Promise<void>;
+  /** Extra/replacement base tools (tests). Defaults to the full production set. */
+  tools?: Tool[];
+  /** Current chat session id: scopes the codebase-search "already seen" state. */
+  scope?: () => string | undefined;
+  /** Environment (COATCARD_RAG=off removes the search_codebase tools). */
+  env?: NodeJS.ProcessEnv;
+  /** Permission mode controller: adds exit_plan_mode (advertised only while in plan mode). */
+  modes?: ModeController;
+  /** Persistent user memory: adds remember / forget / list_memories. */
+  memory?: MemoryStore;
+  /** Skills: adds use_skill / list_skills (read risk). Write tools are always wrapped to refuse editing .coatcard/{skills,agents,mcp.json,trust.json}. */
+  skills?: SkillManager;
+  /** Custom agents: adds list_agents and lets spawn_agent run `agent`. */
+  agents?: AgentManager;
+  /** MCP client: its tools (mcp__<server>__<tool>, risk external unless the user marked them read-only) are kept in sync in this registry. */
+  mcp?: McpManager;
+  /** Surfaces custom-agent child steps (work log). */
+  onAgentStep?: (s: import("@coatcard/tools-agent").ChildStep) => void;
+}
+
+const ragOff = (env: NodeJS.ProcessEnv) => /^(off|0|false|no)$/i.test(env.COATCARD_RAG ?? "on");
+
+/** Wrap file-producing tools so that, after a SUCCESSFUL run, the produced path lands in the artifact index. */
+export function trackArtifacts(tools: Tool[], record: (cwd: string, path: string) => Promise<void> = recordArtifact): Tool[] {
+  return tools.map((t) => {
+    const key = ARTIFACT_TOOLS[t.name];
+    if (!key) return t;
+    return {
+      ...t,
+      async run(args: any, ctx) {
+        const out = await t.run(args, ctx);
+        const p = args?.[key];
+        if (typeof p === "string" && p) await record(ctx.cwd, p); // recorder validates containment and never throws
+        return out;
+      },
+    };
+  });
+}
+
+export function buildRegistry(o: RegistryOptions): ToolRegistry {
+  const base = o.tools ?? [
+    ...fsTools, ...officeTools, ...gmailTools(), ...githubTools(), ...notionTools(), ...composioTools, ...webTools({ env: o.env }), makeDecideTool(), makeAskUserTool(),
+    ...(ragOff(o.env ?? process.env) ? [] : ragTools({ scope: o.scope })),
+    ...(o.memory ? makeMemoryTools(o.memory) : []),
+  ];
+  const registry = new ToolRegistry([...guardConfigDirs(trackArtifacts(base, o.record), { env: o.env }), ...(o.skills ? makeSkillTools(o.skills) : []), ...(o.agents ? makeAgentTools(o.agents) : [])]);
+  if (o.agents) registry.add(makeCreateAgentTool({ agents: o.agents, modes: o.modes, tools: () => registry.list().map((t) => ({ name: t.name, risk: t.risk, description: t.description })) }));
+  if (o.modes && !registry.get("exit_plan_mode")) registry.add(makeExitPlanModeTool({ modes: o.modes }));
+  o.mcp?.bind(registry);
+  registry.add(makeSpawnAgentTool({ model: o.model, registry, permissions: o.permissions, cwd: o.cwd, agents: o.agents, skills: o.skills, onStep: o.onAgentStep }));
+  return registry;
+}

@@ -1,0 +1,74 @@
+/* ============ Motion + polish layer (loaded last). Colours come from tokens in theme.css only. ============ */
+
+/* Entrances, pulses and presses are owned by GSAP (lib/motion.ts); the CSS keyframes they replaced are neutralised here. */
+.enter, .perm, .qcard, .qcard.attention, .revise, .empty-card, .notice, .wl-body { animation: none; }
+.typing-dots i, .bars i, .voice-pill.talking svg { animation: none; }
+.typing-dots i { opacity: .45; }
+.btn:active:not(:disabled), .send:active:not(:disabled), .chip:active, .act-btn:active, .q-opt:active:not(:disabled) { transform: none; }
+.chip:hover { transform: none; }
+.send:hover:not(:disabled) { transform: none; }
+
+/* Off / Reduced (Settings > Motion): no decorative loops, no travelling transitions */
+html[data-motion="reduced"] *, html[data-motion="reduced"] *::before, html[data-motion="reduced"] *::after,
+html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="off"] *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; scroll-behavior: auto !important; }
+html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="off"] *::after { transition: none !important; }
+html[data-motion="reduced"] .spin, html[data-motion="off"] .spin { animation: spin var(--spinner-slow) linear infinite !important; }
+html[data-motion="reduced"] .skeleton-lines i, html[data-motion="off"] .skeleton-lines i { animation: none; }
+
+/* Theme switch: cross-fade colour tokens for a moment (class added/removed by themeFade) */
+html.theme-fade *, html.theme-fade *::before, html.theme-fade *::after { transition: background-color var(--theme-fade, 350ms) ease, color var(--theme-fade, 350ms) ease, border-color var(--theme-fade, 350ms) ease, fill var(--theme-fade, 350ms) ease, stroke var(--theme-fade, 350ms) ease, box-shadow var(--theme-fade, 350ms) ease !important; }
+
+/* ---------- Depth: ambient wash, glass, hairline gradient borders ---------- */
+/* .editor background lives in workbench.css */
+.task.failed { border-color: var(--bad); background: var(--panel); }
+.bubble { box-shadow: var(--shadow-1), inset 0 1px 0 var(--user-border); }
+.msg.user .bubble { border-radius: 18px 18px 6px 18px; }
+
+/* Primary actions: richer gradient + animated sheen on hover */
+/* ---------- Typography hierarchy ---------- */
+.panel h2 { font-size: var(--fs-lg); font-weight: 650; letter-spacing: -.01em; color: var(--fg-strong); }
+.panel h3 { font-size: var(--fs-xs); font-weight: 650; letter-spacing: .07em; text-transform: uppercase; margin: var(--s-2) 0 0; }
+.subtitle { font-size: var(--fs-md); line-height: var(--lh-body); max-width: 62ch; }
+.card-title { font-size: var(--fs-md); font-weight: 650; color: var(--fg-strong); }
+.empty-copy h2 { font-size: 32px; background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
+.empty-card { border-radius: var(--r-lg); background: var(--panel); }
+.empty-card h3 { font-weight: 650; }
+
+/* ---------- Hover / focus micro-interactions ---------- */
+.session { transition: background var(--t-fast) var(--ease), box-shadow var(--t-base) var(--ease); }
+.session.active { box-shadow: inset 3px 0 0 var(--accent); background: var(--accent-soft); }
+.chip { box-shadow: var(--shadow-1); will-change: auto; }
+.chip:hover { box-shadow: var(--shadow-2), var(--glow-soft); }
+.act-btn:focus-visible, .icon-btn:focus-visible, .btn:focus-visible, .chip:focus-visible { box-shadow: 0 0 0 3px var(--ring); outline-offset: 1px; }
+.q-opt.on .q-mark { animation: mark-pop .35s var(--spring); }
+@keyframes mark-pop { 0% { transform: scale(.7); } 100% { transform: scale(1); } }
+
+/* ---------- Voice: pill ripples, glow, level-driven bars ---------- */
+.voice-pill, .icon-btn.wave { position: relative; }
+.vp-fx { position: absolute; inset: 0; pointer-events: none; border-radius: inherit; }
+.vp-ripple { position: absolute; inset: 0; border-radius: inherit; border: 1.5px solid var(--accent); opacity: 0; }
+.vp-glow { position: absolute; inset: -2px; border-radius: inherit; box-shadow: var(--glow-soft); opacity: 0; }
+.bars i { height: 4px; transform-origin: 50% 50%; will-change: transform; }
+.mute-slash { color: inherit; }
+
+/* ---------- Page ghost ---------- */
+.ghost-page { overflow: hidden; background: var(--bg); }
+.worklog .wl-chev { transition: transform var(--t-slow) var(--ease); }
+.wl-head[aria-expanded="true"] .wl-chev { transform: rotate(90deg); }
+.wl-body, .steps { will-change: auto; }
+
+/* ---------- Attention pulse (driven by useAttention via --attn) ---------- */
+.qcard, .perm { --attn: 0; }
+.qcard.attention, .qcard, .perm { box-shadow: var(--shadow-1), 0 0 0 calc(var(--attn) * 5px) color-mix(in srgb, var(--accent) calc(34% - var(--attn) * 30%), transparent); }
+.perm { box-shadow: var(--shadow-1), 0 0 0 calc(var(--attn) * 5px) color-mix(in srgb, var(--warn) calc(34% - var(--attn) * 30%), transparent); }
+.perm.destructive, .perm.external { box-shadow: var(--shadow-1), 0 0 0 calc(var(--attn) * 5px) color-mix(in srgb, var(--bad) calc(34% - var(--attn) * 30%), transparent); }
+
+/* Streaming caret: a soft glow so it reads as "live" */
+.md.streaming > :is(p, h2, h3, h4, h5):last-child::after { box-shadow: var(--glow-soft); }
+
+@media (prefers-reduced-motion: reduce) {
+  .q-opt.on .q-mark { animation: none; }
+}
+@media (prefers-contrast: more) {
+  .card, .panel { background: var(--panel); border-color: var(--border-strong); }
+}

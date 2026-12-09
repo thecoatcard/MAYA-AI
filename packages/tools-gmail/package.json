@@ -1,0 +1,1 @@
+{"name":"@coatcard/tools-gmail","version":"0.0.0","private":true,"type":"module","main":"src/index.ts","dependencies":{"@coatcard/core":"workspace:*","imapflow":"^2.12.1","mailparser":"^3.14.5","nodemailer":"^10.6.0","zod":"^4.0.0"},"devDependencies":{"@types/mailparser":"^3.9.0","@types/nodemailer":"^8.0.2"}}

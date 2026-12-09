@@ -1,0 +1,18 @@
+﻿{
+  "$schema": "coatcard-theme/1",
+  "id": "coatcard-light",
+  "name": "Coatcard Light",
+  "type": "light",
+  "tokens": {
+    "surface.base": "#f4f6fb", "surface.raised": "#ffffff", "surface.overlay": "#edf0f8", "surface.high": "#e3e8f4", "list.hover": "#e8ecf7",
+    "border.subtle": "#e8ebf5", "border.default": "#dde2ef", "border.strong": "#c3cade", "input.border": "#55607f",
+    "text.primary": "#161a2c", "text.strong": "#0a0d1a", "text.secondary": "#55607f", "text.onAccent": "#ffffff",
+    "accent.base": "#4f58e0", "accent.alt": "#6c48d8", "accent.gradFrom": "#4f58e0", "accent.gradTo": "#6f56e4",
+    "status.ok": "#15803d", "status.warn": "#955506", "status.bad": "#c62828", "status.info": "#1d6fd1", "status.dangerSolid": "#d32f3f", "text.onSolid": "#ffffff",
+    "scrim": "rgba(20, 26, 50, 0.38)", "shadow.color": "#1e285a",
+    "code.bg": "#f7f8fd", "code.head": "#eef0f9",
+    "chat.userBubbleFrom": "#e6e9ff", "chat.userBubbleTo": "#ece6ff", "chat.userFg": "#161a2c",
+    "kind.pptx": "#c2570c", "kind.docx": "#1d6fd1", "kind.xlsx": "#15803d", "kind.pdf": "#c62828", "kind.image": "#8b3fd0", "kind.code": "#0b6fa4", "kind.md": "#4f58e0",
+    "syntax.kw": "#7b3fe4", "syntax.str": "#17713f", "syntax.com": "#637090", "syntax.num": "#a4490a", "syntax.fn": "#1f5fb8", "syntax.type": "#8a5a08", "syntax.attr": "#0e6f86", "syntax.var": "#b1308a", "syntax.add": "#15803d", "syntax.del": "#c62828"
+  }
+}

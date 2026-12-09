@@ -1,0 +1,67 @@
+import { canReindex, useWorkspaceIndex } from "../../hooks/useWorkspaceIndex.js";
+import { Group } from "./ui.js";
+
+const stateLabel = {
+  idle: "Index idle",
+  indexing: "Indexing workspace…",
+  disabled: "Indexing is disabled",
+  refused: "This folder could not be indexed",
+  error: "Indexing failed",
+};
+
+export function WorkspaceIndex({ cwd, changing }: { cwd?: string; changing: boolean }) {
+  return (
+    <Group title="Workspace index" hint="The assistant uses this index to search files in the working folder.">
+      {changing ? <p role="status">Switching folders…</p> : cwd
+        ? <IndexDetails key={cwd} cwd={cwd} />
+        : <p className="set-hint">Waiting for a working folder.</p>}
+    </Group>
+  );
+}
+
+function IndexDetails({ cwd }: { cwd: string }) {
+  const view = useWorkspaceIndex(cwd);
+  const { status, loading, statusUnsupported, reindexing, reindexUnsupported } = view;
+  const label = loading ? "Checking index status…" : statusUnsupported ? "Index status is unavailable on this backend"
+    : !status ? "Could not read index status"
+      : status.state === "idle" && status.message && !status.mode ? "Index reported a problem"
+        : stateLabel[status.state] ?? "Index status is unavailable";
+  const details = [
+    ["Files", status?.files],
+    ["Chunks", status?.chunks],
+    ["Embedded chunks", status?.embedded],
+    ["Embedding provider", status?.provider],
+  ] as const;
+  const reported = details.filter(([, value]) => value != null);
+  const detailError = view.statusError && !statusUnsupported ? view.statusError : null;
+  const reindexError = reindexUnsupported ? "This backend does not support reindexing from Settings." : view.reindexError
+    ? `Could not request a reindex. ${view.reindexError}` : null;
+
+  return (
+    <>
+      <p role="status">
+        <strong>{label}</strong>
+        {status?.mode === "lexical" && <>. Using keyword search as a fallback.</>}
+        {status?.mode === "semantic" && <>. Semantic search.</>}
+      </p>
+      {status?.message && <p className="set-hint">{status.message}</p>}
+      {reported.length > 0 && (
+        <dl className="set-about" aria-label="Index details">
+          {reported.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
+        </dl>
+      )}
+      {detailError && <p className="inline-err" role="alert">{detailError}</p>}
+      {reindexError && <p className="inline-err" role="alert">{reindexError}</p>}
+      {detailError && (
+        <div className="set-actions"><button type="button" className="btn small" onClick={view.refresh}>Retry status check</button></div>
+      )}
+      {status && status.state !== "disabled" && !reindexUnsupported && (
+        <div className="set-actions">
+          <button type="button" className="btn small" disabled={!canReindex(view)} onClick={view.reindex}>
+            {reindexing ? "Requesting reindex…" : "Reindex workspace"}
+          </button>
+        </div>
+      )}
+    </>
+  );
+}

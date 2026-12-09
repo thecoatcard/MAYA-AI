@@ -1,0 +1,44 @@
+diff --git a/lib/windowsPtyAgent.js b/lib/windowsPtyAgent.js
+index a358ffb177357e177661033c1b092f9c9d0e5f5a..65c6085fbf6b4d363879a1cf5b3403b143aec672 100644
+--- a/lib/windowsPtyAgent.js
++++ b/lib/windowsPtyAgent.js
+@@ -151,12 +151,7 @@ var WindowsPtyAgent = /** @class */ (function () {
+                 this._conoutSocketWorker.dispose();
+             }
+             else {
+-                // Close the input write handle to signal the end of session.
+-                this._inSocket.destroy();
+-                this._ptyNative.kill(this._pty, this._useConptyDll);
+-                this._outSocket.on('data', function () {
+-                    _this._conoutSocketWorker.dispose();
+-                });
++                this._closeBundledConpty();
+             }
+         }
+         else {
+@@ -221,11 +216,24 @@ var WindowsPtyAgent = /** @class */ (function () {
+     WindowsPtyAgent.prototype._$onProcessExit = function (exitCode) {
+         var _this = this;
+         this._exitCode = exitCode;
+-        if (!this._useConptyDll) {
++        if (this._useConptyDll) {
++            this._closeBundledConpty();
++        }
++        else {
+             this._flushDataAndCleanUp();
+             this._outSocket.on('data', function () { return _this._flushDataAndCleanUp(); });
+         }
+     };
++    WindowsPtyAgent.prototype._closeBundledConpty = function () {
++        if (this._bundledConptyClosed) {
++            return;
++        }
++        this._bundledConptyClosed = true;
++        this._inSocket.destroy();
++        this._ptyNative.kill(this._pty, this._useConptyDll);
++        // Dispose also when the process exits without printing more output.
++        this._conoutSocketWorker.dispose();
++    };
+     WindowsPtyAgent.prototype._flushDataAndCleanUp = function () {
+         var _this = this;
+         if (this._useConptyDll) {

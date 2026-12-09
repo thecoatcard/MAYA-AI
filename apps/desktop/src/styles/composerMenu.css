@@ -1,0 +1,72 @@
+/* @ mention and / command popup, mention chips, argument-hint ghost text. Tokens only (see scripts/check-css.mjs). */
+.mm { --mm-w: 480px; --mm-max-h: 320px; --mm-room: 320px; position: fixed; left: 0; top: 0; z-index: var(--z-popover); display: flex; flex-direction: column; width: min(var(--mm-w), calc(100vw - var(--s-4))); max-height: min(var(--mm-max-h), var(--mm-room)); border: 1px solid var(--border-strong); border-radius: var(--r-sm); background: var(--panel-2); color: var(--fg); overflow: hidden; font-size: var(--fs-sm); animation: ui-pop var(--dur-fast) var(--ease-out); }
+.mm-list { flex: 1; min-height: 0; overflow-y: auto; padding: var(--s-1); overscroll-behavior: contain; transition: opacity var(--t-fast) var(--ease); }
+.mm.loading .mm-list { opacity: 0.72; }
+.mm-group + .mm-group { margin-top: var(--s-1); }
+.mm-head { padding: var(--s-1) var(--s-2); color: var(--dim); font-size: var(--fs-xs); font-weight: var(--fw-semibold); }
+.mm-row { display: flex; align-items: center; gap: var(--s-2); min-height: var(--row-h); padding: 0 var(--s-2); border-radius: var(--r-xs); color: var(--fg); cursor: pointer; }
+.mm-row.sel { background: var(--hover); }
+.mm-ic { flex: none; display: inline-grid; place-items: center; width: 18px; color: var(--dim); }
+.mm-name { flex: none; max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; }
+.mm-cmd { max-width: 70%; }
+.mm-dim { color: var(--dim); }
+.mm-dir, .mm-desc { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-xs); }
+.mm-row mark { background: none; color: var(--accent); font-weight: 700; }
+.mm-slash, .mm-ns { color: var(--dim); font-weight: 500; }
+.mm-arg { font-weight: 400; font-family: var(--mono); font-size: var(--fs-xs); }
+.mm-badge { flex: none; margin-left: auto; padding: 0 var(--s-2); border-radius: var(--r-2xs); border: 1px solid var(--border-strong); color: var(--dim); font-size: var(--fs-2xs); line-height: 18px; }
+.mm-badge.src-skill { color: var(--info); }
+.mm-badge.src-agent { color: var(--accent); }
+.mm-badge.src-project, .mm-badge.src-user { color: var(--ok); }
+.mm-empty, .mm-foot { padding: var(--s-2) var(--s-3); color: var(--dim); font-size: var(--fs-xs); }
+.mm-skel { display: flex; flex-direction: column; gap: var(--s-2); padding: var(--s-2); }
+.mm-skel-row { display: flex; align-items: center; gap: var(--s-2); }
+.mm-skel-row i { width: 16px; height: 16px; border-radius: var(--r-xs); background: var(--panel-2); }
+.mm-skel-row b { height: 10px; border-radius: var(--r-2xs); background: var(--panel-2); animation: ui-pulse var(--ui-pulse-dur, 1.4s) var(--ease-in-out) infinite; }
+.mm-keys { flex: none; display: flex; align-items: center; gap: var(--s-1); padding: var(--s-1) var(--s-3); border-top: 1px solid var(--border); color: var(--dim); font-size: var(--fs-2xs); }
+.mm[data-flipped="true"] { transform-origin: top left; }
+.mm-keys .ui-kbd { margin: 0 var(--s-0h); }
+
+/* chips above the composer / in the user bubble */
+.mention-chips, .msg-mentions { display: flex; flex-wrap: wrap; gap: var(--s-1); margin: 0; padding: 0; list-style: none; }
+.mention-chips { padding: 0 var(--s-1) var(--s-1); flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; }
+.mention-chips > li { flex: none; }
+.msg-mentions { justify-content: flex-end; margin-bottom: var(--s-1); }
+.mchip { display: inline-flex; align-items: center; gap: 6px; max-width: 280px; padding: 2px var(--s-1) 2px var(--s-2); border: 1px solid var(--border-strong); border-radius: var(--r-pill); background: var(--panel); color: var(--fg); font-size: var(--fs-xs); }
+.mchip .mm-ic { width: 14px; }
+.mchip-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; }
+.mchip-meta { flex: none; color: var(--dim); font-size: var(--fs-2xs); white-space: nowrap; }
+.mchip-x { display: inline-grid; place-items: center; width: 18px; height: 18px; padding: 0; border: 0; border-radius: var(--r-pill); background: none; color: var(--dim); transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease); }
+.mchip-x:hover { background: var(--accent-soft); color: var(--fg); }
+.mchip.sent { padding: 2px var(--s-2); }
+.mchip-btn { display: inline-flex; align-items: center; gap: 6px; min-width: 0; padding: 0; border: 0; background: none; color: inherit; font: inherit; }
+button.mchip-btn { cursor: pointer; }
+button.mchip-btn:hover .mchip-name { color: var(--accent); }
+.mchip.bad { border-color: var(--warn); color: var(--warn); background: color-mix(in srgb, var(--warn) 10%, var(--panel)); }
+.mchip.bad .mchip-meta { color: inherit; white-space: normal; }
+
+/* textarea wrapper + inline argument hint */
+.ta-wrap { position: relative; flex: 1; min-width: 0; display: flex; }
+.ta-wrap > textarea { flex: 1; }
+.ta-ghost { position: absolute; inset: 0; overflow: hidden; pointer-events: none; white-space: pre; color: var(--dim); border: 0; }
+.ta-ghost-pad { visibility: hidden; }
+.task-composer .ta-wrap > textarea { width: 100%; }
+.composer.drop-target, .task-composer.drop-target { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+
+@media (max-width: 800px) { .mm-desc { display: none; } .mm-keys { display: none; } }
+.undo-paths { margin: var(--s-2) 0 0; padding: 0; list-style: none; max-height: 160px; overflow: auto; }
+.tc-warnings { margin: var(--s-2) 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: var(--s-1); }
+.tc-warnings .notice { align-self: stretch; }
+
+/* ---- Overlay compat (Stage 4): components/Popover.tsx and StatusPopover.tsx keep their props and now render the Stage 2 ui-popover / ui-menu surface.
+   Two-class selectors so they win over ui.css, which loads later. */
+.ui-popover.pop-compat { display: flex; flex-direction: column; gap: var(--s-0h); padding: var(--s-1h); }
+.ui-popover.pop-compat > button { display: flex; align-items: center; gap: var(--s-2); padding: var(--s-2) var(--s-3); border: 0; border-radius: var(--r-xs); background: none; color: inherit; text-align: left; }
+.ui-popover.pop-compat > button:hover { background: var(--hover); }
+.ui-popover.mode-menu, .ui-popover.panel-menu { width: min(360px, 86vw); padding: var(--s-1h); }
+.ui-popover.panel-menu { width: min(420px, 90vw); max-width: min(420px, 90vw); max-height: min(420px, 60vh); }
+.ui-popover.wide { max-width: none; }
+.ui-menu.pop-compat > [role="menuitem"] { display: flex; align-items: center; gap: var(--s-2); flex: none; height: var(--row-h); padding: 0 var(--s-2); border: 0; border-radius: var(--r-xs); background: none; color: var(--fg); font-size: var(--fs-sm); text-align: left; cursor: pointer; }
+.ui-menu.pop-compat > [role="menuitem"]:hover, .ui-menu.pop-compat > [role="menuitem"]:focus { background: var(--hover); }
+.ui-menu.pop-compat > [role="menuitem"]:focus-visible { outline: 2px solid var(--focus-border); outline-offset: -2px; }
+.ui-popover.ui-status-pop { display: flex; flex-direction: column; width: min(360px, calc(100vw - var(--s-4))); max-height: min(420px, 60vh); padding: 0; overflow: hidden; }

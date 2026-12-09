@@ -1,0 +1,1 @@
+{"name":"@coatcard/tools-github","version":"0.0.0","private":true,"type":"module","main":"src/index.ts","dependencies":{"@coatcard/core":"workspace:*","@octokit/rest":"^22.0.1","zod":"^4.0.0"}}

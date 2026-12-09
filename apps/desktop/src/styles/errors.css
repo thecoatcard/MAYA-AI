@@ -1,0 +1,16 @@
+/* Error boundaries: a calm recovery card that fills the pane that crashed. Tokens only. */
+.crash { flex: 1; min-height: 0; min-width: 0; display: grid; place-items: center; padding: var(--s-5); overflow: auto; }
+.crash-card { display: flex; flex-direction: column; align-items: center; gap: var(--s-3); max-width: 420px; text-align: center; }
+.crash-icon { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 50%; color: var(--warn); background: color-mix(in srgb, var(--warn) 14%, var(--panel)); }
+.crash-title { margin: 0; font-size: var(--fs-lg); font-weight: 650; color: var(--fg-strong); }
+.crash-msg { margin: 0; color: var(--dim); font-size: var(--fs-md); line-height: var(--lh-body); }
+.crash-actions { display: flex; flex-wrap: wrap; gap: var(--s-2); justify-content: center; margin-top: var(--s-2); }
+.crash-actions .btn { display: inline-flex; align-items: center; gap: var(--s-2); }
+
+/* ErrorBoundary builds the scope class at render time. */
+.crash-zone { padding: var(--s-3); }
+.crash-zone .crash-card { gap: var(--s-2); }
+.crash-zone .crash-icon { width: 32px; height: 32px; }
+.crash-zone .crash-title { font-size: var(--fs-md); }
+.crash-zone .crash-msg { font-size: var(--fs-sm); }
+.crash-root { position: fixed; inset: 0; z-index: 1000; background: var(--bg); }

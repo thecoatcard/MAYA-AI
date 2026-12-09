@@ -1,0 +1,26 @@
+/* Settings > Appearance: theme picker. Card previews paint themselves from each theme's own tokens (inline style);
+   all chrome here uses the active theme's tokens. */
+.theme-picker { display: flex; flex-direction: column; gap: var(--s-3); }
+.tp-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); gap: var(--s-3); }
+.tp-card { display: flex; flex-direction: column; align-items: stretch; gap: 4px; padding: var(--s-2); text-align: left; background: var(--panel-2); border: 1px solid var(--border); border-radius: var(--r-md); color: var(--fg); transition: border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease); }
+.tp-card:hover { border-color: var(--border-strong); transform: translateY(-1px); }
+.tp-card.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); background: var(--accent-soft); }
+.tp-name { font-weight: 600; padding: 0 var(--s-1); }
+.tp-sub { padding: 0 var(--s-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tp-mini { display: flex; height: 76px; border: 1px solid; border-radius: var(--r-xs); overflow: hidden; }
+.tp-side { flex: none; width: 26%; display: flex; flex-direction: column; gap: 4px; padding: 6px 5px; border-right: 1px solid; }
+.tp-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; padding: 6px; position: relative; }
+.tp-mini i { display: block; height: 3px; border-radius: 2px; }
+.tp-msg { display: flex; flex-direction: column; gap: 3px; padding: 4px 5px; border-radius: 4px; width: 62%; align-self: flex-end; }
+.tp-ai { align-self: flex-start; width: 80%; border: 1px solid; }
+.tp-code { display: flex; gap: 3px; padding: 4px 5px; border-radius: 4px; }
+.tp-btn { position: absolute; right: 6px; bottom: 6px; width: 26%; padding: 3px 4px; border-radius: 4px; }
+.tp-system { display: flex; height: 76px; border-radius: var(--r-xs); overflow: hidden; }
+.tp-half { flex: 1; min-width: 0; overflow: hidden; display: flex; }
+.tp-half .tp-mini { flex: none; width: 200%; height: 100%; border-radius: 0; border: 0; }
+.tp-half:last-child .tp-mini { margin-left: -100%; }
+.tp-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); }
+.tp-remove { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--s-1); }
+.tp-errors { margin: 0; padding-left: var(--s-4); display: flex; flex-direction: column; gap: 2px; }
+@media (forced-colors: active) { .tp-card.selected { border-color: Highlight; box-shadow: 0 0 0 1px Highlight; } }
+@media (prefers-reduced-motion: reduce) { .tp-card { transition: none; } }
