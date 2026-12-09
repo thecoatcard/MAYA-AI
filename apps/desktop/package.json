@@ -34,6 +34,7 @@
       "signAndEditExecutable": false
     },
     "nsis": {
+      "artifactName": "Maya-AI-Setup-${version}-${arch}.${ext}",
       "oneClick": false,
       "perMachine": false,
       "allowToChangeInstallationDirectory": true,
