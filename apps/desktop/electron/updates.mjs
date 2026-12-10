@@ -10,10 +10,12 @@ export function startUpdates(app, ipcMain, guard, send, options = {}) {
   };
   const info = (value) => ({
     latest: value.version,
-    releaseDate: value.releaseDate ?? null,
-    size: value.files?.[0]?.size ?? null,
-    notes: (Array.isArray(value.releaseNotes) ? value.releaseNotes.map((n) => n.note ?? "").join("\n") : value.releaseNotes ?? "")
-      .replace(/<[^>]*>/g, " ").slice(0, 4000),
+    ...(value.releaseDate && { releaseDate: value.releaseDate }),
+    ...(value.files?.[0]?.size && { size: value.files[0].size }),
+    ...(value.releaseNotes != null && {
+      notes: (Array.isArray(value.releaseNotes) ? value.releaseNotes.map((n) => n.note ?? "").join("\n") : String(value.releaseNotes))
+        .replace(/<[^>]*>/g, " ").slice(0, 4000),
+    }),
   });
   async function check() {
     if (!autoUpdater || ["checking", "downloading", "ready"].includes(status.state)) return status;
