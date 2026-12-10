@@ -402,7 +402,7 @@ app.whenReady().then(() => {
   spawnSidecar();
   createWindow();
   if (smoke) runSmoke();
-  else startUpdates(app);
+  else startUpdates(app, ipcMain, guard, (status) => win?.webContents.send("update_status", status));
 });
 
 app.on("window-all-closed", () => app.quit());

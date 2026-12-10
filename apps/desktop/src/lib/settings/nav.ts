@@ -13,6 +13,7 @@ export const SETTINGS_SECTIONS = [
   { id: "data", label: "Memory and data", blurb: "Memory, conversations and project notes." },
   { id: "privacy", label: "Privacy and security", blurb: "What leaves this computer and how keys are kept." },
   { id: "shortcuts", label: "Shortcuts", blurb: "Keyboard shortcuts." },
+  { id: "updates", label: "Updates", blurb: "Version, downloads and release notes." },
   { id: "about", label: "About", blurb: "Version and links." },
 ] as const;
 export type SettingsSectionId = (typeof SETTINGS_SECTIONS)[number]["id"];
