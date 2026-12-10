@@ -46,7 +46,7 @@ try {
     timeout: 90_000,
     windowsHide: true,
   });
-  if (smoke.error || smoke.status !== 0 || !smoke.stdout?.includes("SMOKE composio: bridge checked")) {
+  if (smoke.error || smoke.status !== 0 || (!smoke.stdout?.includes("SMOKE composio: bridge checked") || !smoke.stdout?.includes("SMOKE updates: bridge checked"))) {
     throw new Error(`Packaged smoke check failed (${smoke.error?.message ?? smoke.status}).`);
   }
 
@@ -65,7 +65,7 @@ try {
     timeout: 90_000,
     windowsHide: true,
   });
-  if (installedSmoke.error || installedSmoke.status !== 0 || !installedSmoke.stdout?.includes("SMOKE composio: bridge checked")) {
+  if (installedSmoke.error || installedSmoke.status !== 0 || (!installedSmoke.stdout?.includes("SMOKE composio: bridge checked") || !installedSmoke.stdout?.includes("SMOKE updates: bridge checked"))) {
     throw new Error(`Installed app smoke check failed (${installedSmoke.error?.message ?? installedSmoke.status}).`);
   }
   const uninstall = readdirSync(installDir).find((name) => /^uninstall.*\.exe$/i.test(name));

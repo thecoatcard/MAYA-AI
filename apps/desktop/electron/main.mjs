@@ -289,6 +289,9 @@ async function runSmoke() {
       `({ pick: typeof window.coatcard.pickFolder, open: typeof window.coatcard.openPath, ext: typeof window.coatcard.openExternal, win: ["minimize","toggleMaximize","close","isMaximized","onMaximizeChange"].map((k) => typeof window.coatcard.win?.[k]).join(","), versions: ["electron","chrome","node"].map((k) => typeof window.coatcard.versions?.[k]).join(",") })`);
     console.log("SMOKE api:", JSON.stringify(api));
     if (api.pick !== "function" || api.open !== "function" || api.ext !== "function" || api.win !== "function,function,function,function,function" || api.versions !== "string,string,string") return fail("preload API shape");
+    const updateStatus = await win.webContents.executeJavaScript("window.coatcard.updates.get()");
+    if (!updateStatus || typeof updateStatus.version !== "string" || typeof updateStatus.state !== "string") return fail("update status bridge");
+    console.log("SMOKE updates: bridge checked");
     if (app.isPackaged && typeof createRequire(import.meta.url)("node-pty").spawn !== "function") return fail("packaged terminal module");
     // Frameless + no menu: content area equals the window bounds, and no application/window menu exists.
     const b = win.getBounds(), c = win.getContentBounds();
@@ -401,8 +404,8 @@ app.whenReady().then(() => {
   hardenSession(session.defaultSession);
   spawnSidecar();
   createWindow();
+  startUpdates(app, ipcMain, guard, (status) => win?.webContents.send("update_status", status));
   if (smoke) runSmoke();
-  else startUpdates(app, ipcMain, guard, (status) => win?.webContents.send("update_status", status));
 });
 
 app.on("window-all-closed", () => app.quit());
