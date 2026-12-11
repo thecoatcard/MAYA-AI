@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import ExcelJS from "exceljs";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
@@ -12,6 +13,13 @@ const JSZip = req("jszip");
 const { DOMParser } = req("@xmldom/xmldom");
 
 const sha256 = (buf: Buffer) => createHash("sha256").update(buf).digest("hex");
+
+async function loadWithExcelJs(filePath: string): Promise<ExcelJS.Workbook> {
+  const wb = new ExcelJS.Workbook();
+  const buf = await readFile(filePath);
+  await wb.xlsx.load(buf as unknown as ArrayBuffer);
+  return wb;
+}
 
 const SS_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -309,6 +317,15 @@ describe("edit_xlsx", () => {
     );
     expect(res3).toContain("report.v3.xlsx");
     expect((await stat(join(cwd, "report.v3.xlsx"))).isFile()).toBe(true);
+
+    // Independent second reader (exceljs) validation
+    const wbV2 = await loadWithExcelJs(join(cwd, "report.v2.xlsx"));
+    const dataV2 = wbV2.getWorksheet("Data")!;
+    expect(dataV2.getCell("A1").value).toBe("Item");
+    expect(dataV2.getCell("B2").value).toBe(42);
+    expect(dataV2.getCell("B3").value).toBeNull();
+    const wbV3 = await loadWithExcelJs(join(cwd, "report.v3.xlsx"));
+    expect(wbV3.getWorksheet("Data")!.getCell("B2").value).toBe(99);
   });
 
   it("handles sharedStrings deduplication/creation, inlineStr updates/conversions, booleans, and ISO date serials", async () => {
@@ -363,9 +380,18 @@ describe("edit_xlsx", () => {
     expect(byRef.get("E3").getElementsByTagNameNS(SS_NS, "v").item(0).textContent).toBe("45731");
     expect(byRef.get("E3").hasAttribute("s")).toBe(true);
 
-    // Validate output with validateDocument
+    // Validate output with validateDocument and exceljs
     const val = JSON.parse(await validateDocument.run(validateDocument.schema.parse({ path: "types.out.xlsx" }), { cwd }));
     expect(val.valid, val.errors.join("; ")).toBe(true);
+
+    const wbTypes = await loadWithExcelJs(join(cwd, "types.out.xlsx"));
+    const wsTypes = wbTypes.getWorksheet("Data")!;
+    expect(wsTypes.getCell("A3").value).toBe("Item");
+    expect(wsTypes.getCell("A4").value).toBe("  New Label  ");
+    expect(wsTypes.getCell("A2").value).toBe("Updated Inline");
+    expect(wsTypes.getCell("C1").value).toBe(123);
+    expect(wsTypes.getCell("E2").value).toBe(true);
+    expect((wsTypes.getCell("E3").value as Date).toISOString().slice(0, 10)).toBe("2025-03-15");
   });
 
   it("creates xl/sharedStrings.xml when absent in minimal workbook", async () => {
@@ -435,7 +461,11 @@ describe("edit_xlsx", () => {
       }),
       { cwd },
     );
-    expect(res).toContain('fullCalcOnLoad="1"');
+    expect(JSON.parse(res).summary).toContain('fullCalcOnLoad="1"');
+    expect(JSON.parse(res).uncachedFormulas).toEqual(["Data!C2"]);
+    expect(JSON.parse(res).warning).toBe(
+      "Do not quote computed numbers from uncachedFormulas until recalculated in Excel or LibreOffice.",
+    );
 
     const outZip = await JSZip.loadAsync(await readFile(join(cwd, "sf.v2.xlsx")));
     // calcChain.xml removed everywhere
@@ -468,6 +498,12 @@ describe("edit_xlsx", () => {
     expect(d2f.getAttribute("si")).toBe("1");
     expect(d3f.getAttribute("t")).toBe("shared");
     expect(d3f.getAttribute("si")).toBe("1");
+
+    // Independent second reader (exceljs) validation of formulas
+    const wbSf = await loadWithExcelJs(join(cwd, "sf.v2.xlsx"));
+    const wsSf = wbSf.getWorksheet("Data")!;
+    expect((wsSf.getCell("C2").value as ExcelJS.CellFormulaValue).formula).toBe("SUM(B2:B4)");
+    expect((wsSf.getCell("C3").value as ExcelJS.CellFormulaValue).formula).toBe("B3*2");
   });
 
   it("supports add_rows (mid-sheet shifting merges & formulas), add_sheet, and set_number_format", async () => {
@@ -507,6 +543,17 @@ describe("edit_xlsx", () => {
 
     const val = JSON.parse(await validateDocument.run(validateDocument.schema.parse({ path: "ops.v2.xlsx" }), { cwd }));
     expect(val.valid, val.errors.join("; ")).toBe(true);
+
+    const wbOps = await loadWithExcelJs(join(cwd, "ops.v2.xlsx"));
+    const wsOpsData = wbOps.getWorksheet("Data")!;
+    expect(wsOpsData.getCell("A2").value).toBe("Inserted");
+    expect(wsOpsData.getCell("B2").value).toBe(50);
+    expect(wsOpsData.getCell("B2").numFmt).toBe("0.0%");
+    expect(wsOpsData.getCell("B3").value).toBe(10);
+    expect(wsOpsData.getCell("B3").numFmt).toBe("0.0%");
+    const wsOpsSummary = wbOps.getWorksheet("Summary")!;
+    expect(wsOpsSummary.getCell("A1").value).toBe("Metric");
+    expect((wsOpsSummary.getCell("B2").value as ExcelJS.CellFormulaValue).formula).toBe("SUM(Data!B2:B5)");
   });
 
   it("refuses .xlsm, vbaProject.bin, externalLinks, charts, pivots, dataValidations, and unsafe paths", async () => {
@@ -562,5 +609,722 @@ describe("edit_xlsx", () => {
     await expect(
       editXlsx.run(editXlsx.schema.parse({ path: "../escape.xlsx", operations: [{ op: "set_cell", sheet: "Data", cell: "B2", value: 1 }] }), { cwd }),
     ).rejects.toThrow(/escapes/i);
+  });
+
+  it("updates cross-sheet formulas, definedNames, _xlnm.Print_Area, table refs/autoFilter, sheet autoFilter, conditionalFormatting, hyperlinks, and preserves full-column refs on add_rows", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "xlsx-edit-addrows-all-"));
+    const zip = new JSZip();
+    zip.file(
+      "[Content_Types].xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.workbook.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/tables/table1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/>
+</Types>`,
+    );
+    zip.file(
+      "_rels/.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>`,
+    );
+    zip.file(
+      "xl/_rels/workbook.xml.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+</Relationships>`,
+    );
+    zip.file(
+      "xl/workbook.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="${SS_NS}" xmlns:r="${R_NS}">
+  <sheets>
+    <sheet name="Data" sheetId="1" r:id="rId1"/>
+    <sheet name="Summary" sheetId="2" r:id="rId2"/>
+  </sheets>
+  <definedNames>
+    <definedName name="SalesRange">Data!$B$2:$B$3</definedName>
+    <definedName name="_xlnm.Print_Area" localSheetId="0">Data!$A$1:$C$4</definedName>
+    <definedName name="FullCol">Data!$A:$A</definedName>
+  </definedNames>
+</workbook>`,
+    );
+    zip.file(
+      "xl/tables/table1.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<table xmlns="${SS_NS}" id="1" name="Table1" displayName="Table1" ref="A1:B3">
+  <autoFilter ref="A1:B3"/>
+  <tableColumns count="2"><tableColumn id="1" name="Item"/><tableColumn id="2" name="Amount"/></tableColumns>
+</table>`,
+    );
+    zip.file(
+      "xl/worksheets/_rels/sheet1.xml.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com" TargetMode="External"/>
+</Relationships>`,
+    );
+    zip.file(
+      "xl/worksheets/sheet1.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="${SS_NS}" xmlns:r="${R_NS}">
+  <dimension ref="A1:D4"/>
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>Item</t></is></c><c r="B1" t="inlineStr"><is><t>Amount</t></is></c><c r="C1"><f>SUM(B2:B3)+SUM(B:B)</f><v>30</v></c></row>
+    <row r="2"><c r="A2" t="inlineStr"><is><t>A</t></is></c><c r="B2"><v>10</v></c></row>
+    <row r="3"><c r="A3" t="inlineStr"><is><t>B</t></is></c><c r="B3"><v>20</v></c><c r="C3"><f>Summary!A2+B3</f><v>25</v></c></row>
+    <row r="4"><c r="A4" t="inlineStr"><is><t>Link</t></is></c></row>
+  </sheetData>
+  <autoFilter ref="A1:B3"/>
+  <mergeCells count="1"><mergeCell ref="D2:D3"/></mergeCells>
+  <conditionalFormatting sqref="B2:B3 C:C">
+    <cfRule type="expression" priority="1"><formula>B2&gt;10</formula></cfRule>
+  </conditionalFormatting>
+  <hyperlinks>
+    <hyperlink ref="A4" r:id="rId2" location="Data!B3"/>
+  </hyperlinks>
+  <tableParts count="1"><tablePart r:id="rId1"/></tableParts>
+</worksheet>`,
+    );
+    zip.file(
+      "xl/worksheets/sheet2.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="${SS_NS}" xmlns:r="${R_NS}">
+  <dimension ref="A1:B2"/>
+  <sheetData>
+    <row r="1"><c r="A1"><f>SUM(Data!B2:B3)+SUM(Data!B:D)</f><v>30</v></c></row>
+    <row r="2"><c r="A2"><v>5</v></c><c r="B2"><f>A2+Data!B3</f><v>25</v></c></row>
+  </sheetData>
+</worksheet>`,
+    );
+    await writeFile(join(cwd, "ar.xlsx"), await zip.generateAsync({ type: "nodebuffer" }));
+
+    const resRaw = await editXlsx.run(
+      editXlsx.schema.parse({
+        path: "ar.xlsx",
+        operations: [{ op: "add_rows", sheet: "Data", afterRow: 1, rows: [["Inserted1", 99], ["Inserted2", 88]] }],
+      }),
+      { cwd },
+    );
+    const res = JSON.parse(resRaw);
+    expect(res.uncachedFormulas).toEqual(["Data!C1", "Data!C5", "Summary!A1", "Summary!B2"]);
+    expect(res.warning).toBe("Do not quote computed numbers from uncachedFormulas until recalculated in Excel or LibreOffice.");
+
+    const outZip = await JSZip.loadAsync(await readFile(join(cwd, "ar.v2.xlsx")));
+    const wbXml = await outZip.files["xl/workbook.xml"]!.async("string");
+    expect(wbXml).toContain('<definedName name="SalesRange">Data!$B$4:$B$5</definedName>');
+    expect(wbXml).toContain('<definedName name="_xlnm.Print_Area" localSheetId="0">Data!$A$1:$C$6</definedName>');
+    expect(wbXml).toContain('<definedName name="FullCol">Data!$A:$A</definedName>');
+
+    const tblXml = await outZip.files["xl/tables/table1.xml"]!.async("string");
+    expect(tblXml).toContain('ref="A1:B5"');
+    expect(tblXml).toContain('<autoFilter ref="A1:B5"');
+
+    const s1Xml = await outZip.files["xl/worksheets/sheet1.xml"]!.async("string");
+    expect(s1Xml).toContain('<autoFilter ref="A1:B5"');
+    expect(s1Xml).toContain('mergeCell ref="D4:D5"');
+    expect(s1Xml).toContain('sqref="B4:B5 C:C"');
+    expect(s1Xml).toContain("<formula>B4&gt;10</formula>");
+    expect(s1Xml).toContain('<hyperlink ref="A6" r:id="rId2" location="Data!B5"');
+    expect(s1Xml).toContain("SUM(B4:B5)+SUM(B:B)");
+    expect(s1Xml).toContain("Summary!A2+B5");
+
+    const s2Xml = await outZip.files["xl/worksheets/sheet2.xml"]!.async("string");
+    expect(s2Xml).toContain("SUM(Data!B4:B5)+SUM(Data!B:D)");
+    expect(s2Xml).toContain("A2+Data!B5");
+
+    const val = JSON.parse(await validateDocument.run(validateDocument.schema.parse({ path: "ar.v2.xlsx" }), { cwd }));
+    expect(val.valid, val.errors.join("; ")).toBe(true);
+
+    // Independent second reader (exceljs) validation
+    const wbAr = await loadWithExcelJs(join(cwd, "ar.v2.xlsx"));
+    const wsArData = wbAr.getWorksheet("Data")!;
+    expect(wsArData.getCell("A2").value).toBe("Inserted1");
+    expect(wsArData.getCell("B2").value).toBe(99);
+    expect(wsArData.getCell("A3").value).toBe("Inserted2");
+    expect(wsArData.getCell("B3").value).toBe(88);
+    expect(wsArData.getCell("A4").value).toBe("A");
+    expect(wsArData.getCell("B4").value).toBe(10);
+    expect((wsArData.getCell("C1").value as ExcelJS.CellFormulaValue).formula).toBe("SUM(B4:B5)+SUM(B:B)");
+    expect((wsArData.getCell("C5").value as ExcelJS.CellFormulaValue).formula).toBe("Summary!A2+B5");
+    const wsArSummary = wbAr.getWorksheet("Summary")!;
+    expect((wsArSummary.getCell("A1").value as ExcelJS.CellFormulaValue).formula).toBe("SUM(Data!B4:B5)+SUM(Data!B:D)");
+    expect((wsArSummary.getCell("B2").value as ExcelJS.CellFormulaValue).formula).toBe("A2+Data!B5");
+  });
+
+  it("handles 1904 dates, set_cell text safety (=, +, -, @), rich text preservation/refusal, array/dynamic-array refusal, and comments refusal", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "xlsx-edit-edge-"));
+    const zip = new JSZip();
+    zip.file(
+      "[Content_Types].xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.workbook.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/worksheets/sheet3.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>
+  <Override PartName="/xl/metadata.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml"/>
+</Types>`,
+    );
+    zip.file(
+      "_rels/.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>`,
+    );
+    zip.file(
+      "xl/_rels/workbook.xml.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet3.xml"/>
+  <Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>
+  <Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sheetMetadata" Target="metadata.xml"/>
+</Relationships>`,
+    );
+    zip.file(
+      "xl/workbook.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="${SS_NS}" xmlns:r="${R_NS}">
+  <workbookPr date1904="1"/>
+  <sheets>
+    <sheet name="Main" sheetId="1" r:id="rId1"/>
+    <sheet name="Commented" sheetId="2" r:id="rId2"/>
+    <sheet name="Threaded" sheetId="3" r:id="rId3"/>
+  </sheets>
+</workbook>`,
+    );
+    zip.file(
+      "xl/metadata.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<metadata xmlns="${SS_NS}"><metadataTypes count="1"><metadataType name="XLDAPR" minSupportedVersion="120000" copy="1" pasteAll="1" pasteValues="1" merge="1" splitFirst="1" rowColShift="1" clearFormats="1" clearComments="1" assign="1" coerce="1"/></metadataTypes></metadata>`,
+    );
+    zip.file(
+      "xl/sharedStrings.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<sst xmlns="${SS_NS}" count="1" uniqueCount="1">
+  <si><r><rPr><b/></rPr><t>Bold</t></r><r><t> Text</t></r></si>
+</sst>`,
+    );
+    zip.file(
+      "xl/worksheets/sheet1.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="${SS_NS}" xmlns:r="${R_NS}">
+  <dimension ref="A1:E4"/>
+  <sheetData>
+    <row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="inlineStr"><is><r><t>InlineRich</t></r></is></c></row>
+    <row r="2"><c r="C2"><f t="array" ref="C2:C3">B2:B3*2</f><v>10</v></c><c r="D2" cm="1"><f>UNIQUE(A1:A1)</f><v>1</v></c></row>
+  </sheetData>
+</worksheet>`,
+    );
+    zip.file(
+      "xl/worksheets/_rels/sheet2.xml.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="../comments1.xml"/>
+</Relationships>`,
+    );
+    zip.file(
+      "xl/worksheets/sheet2.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="${SS_NS}"><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData></worksheet>`,
+    );
+    zip.file(
+      "xl/worksheets/_rels/sheet3.xml.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.microsoft.com/office/2017/10/relationships/threadedComment" Target="../threadedComments/threadedComment1.xml"/>
+</Relationships>`,
+    );
+    zip.file(
+      "xl/worksheets/sheet3.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="${SS_NS}"><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData></worksheet>`,
+    );
+    zip.file(
+      "xl/comments1.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<comments xmlns="${SS_NS}"><authors><author>Author</author></authors><commentList><comment ref="A1" authorId="0"><text><t>Note</t></text></comment></commentList></comments>`,
+    );
+    zip.file(
+      "xl/threadedComments/threadedComment1.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<ThreadedComments xmlns="http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments"><threadedComment ref="A1" id="{1}"/></ThreadedComments>`,
+    );
+    await writeFile(join(cwd, "edge.xlsx"), await zip.generateAsync({ type: "nodebuffer" }));
+
+    // 1. 1904 dates + set_cell text safety (=, +, -, @) + untouched rich text preservation
+    const okRes = JSON.parse(
+      await editXlsx.run(
+        editXlsx.schema.parse({
+          path: "edge.xlsx",
+          operations: [
+            { op: "set_cell", sheet: "Main", cell: "E1", value: "1904-01-01" },
+            { op: "set_cell", sheet: "Main", cell: "E2", value: "2025-03-15" },
+            { op: "set_cell", sheet: "Main", cell: "A4", value: "=1+1" },
+            { op: "set_cell", sheet: "Main", cell: "B4", value: "+SUM(A1:A2)" },
+            { op: "set_cell", sheet: "Main", cell: "C4", value: "-100" },
+            { op: "set_cell", sheet: "Main", cell: "D4", value: "@SUM(A1)" },
+          ],
+        }),
+        { cwd },
+      ),
+    );
+    expect(okRes.uncachedFormulas).toEqual([]);
+    expect(okRes.warning).toBeUndefined();
+
+    const outZip = await JSZip.loadAsync(await readFile(join(cwd, "edge.v2.xlsx")));
+    const ssXml = await outZip.files["xl/sharedStrings.xml"]!.async("string");
+    expect(ssXml).toContain("<r><rPr><b/></rPr><t>Bold</t></r>");
+    const s1Doc = new DOMParser().parseFromString(await outZip.files["xl/worksheets/sheet1.xml"]!.async("string"), "text/xml");
+    const byRef = new Map<string, any>();
+    const cells = s1Doc.getElementsByTagNameNS(SS_NS, "c");
+    for (let i = 0; i < cells.length; i++) byRef.set(cells.item(i).getAttribute("r"), cells.item(i));
+    expect(byRef.get("E1").getElementsByTagNameNS(SS_NS, "v").item(0).textContent).toBe("0");
+    expect(byRef.get("E2").getElementsByTagNameNS(SS_NS, "v").item(0).textContent).toBe("44269");
+    for (const ref of ["A4", "B4", "C4", "D4"]) {
+      expect(byRef.get(ref).getAttribute("t")).toBe("s");
+      expect(byRef.get(ref).getElementsByTagNameNS(SS_NS, "f").length).toBe(0);
+    }
+
+    // Independent second reader (exceljs) validation of 1904 dates & text safety
+    const wbEdge = await loadWithExcelJs(join(cwd, "edge.v2.xlsx"));
+    const wsEdge = wbEdge.getWorksheet("Main")!;
+    expect((wsEdge.getCell("E1").value as Date).toISOString().slice(0, 10)).toBe("1904-01-01");
+    expect((wsEdge.getCell("E2").value as Date).toISOString().slice(0, 10)).toBe("2025-03-15");
+    expect(wsEdge.getCell("A4").value).toBe("=1+1");
+    expect(wsEdge.getCell("B4").value).toBe("+SUM(A1:A2)");
+    expect(wsEdge.getCell("C4").value).toBe("-100");
+    expect(wsEdge.getCell("D4").value).toBe("@SUM(A1)");
+
+    // 2. Rich text cell overwrite refused (sharedStrings rich & inlineStr rich)
+    await expect(
+      editXlsx.run(editXlsx.schema.parse({ path: "edge.xlsx", operations: [{ op: "set_cell", sheet: "Main", cell: "A1", value: "plain" }] }), { cwd }),
+    ).rejects.toThrow(/rich text/i);
+    await expect(
+      editXlsx.run(editXlsx.schema.parse({ path: "edge.xlsx", operations: [{ op: "set_cell", sheet: "Main", cell: "B1", value: "plain" }] }), { cwd }),
+    ).rejects.toThrow(/rich text/i);
+
+    // 3. Array & dynamic-array formula overlap/shift refused
+    await expect(
+      editXlsx.run(editXlsx.schema.parse({ path: "edge.xlsx", operations: [{ op: "set_cell", sheet: "Main", cell: "C3", value: 1 }] }), { cwd }),
+    ).rejects.toThrow(/array/i);
+    await expect(
+      editXlsx.run(editXlsx.schema.parse({ path: "edge.xlsx", operations: [{ op: "set_cell", sheet: "Main", cell: "D2", value: 1 }] }), { cwd }),
+    ).rejects.toThrow(/array/i);
+    await expect(
+      editXlsx.run(editXlsx.schema.parse({ path: "edge.xlsx", operations: [{ op: "add_rows", sheet: "Main", afterRow: 1, rows: [["x"]] }] }), { cwd }),
+    ).rejects.toThrow(/array/i);
+
+    // 4. Comments & threaded comments refused
+    await expect(
+      editXlsx.run(editXlsx.schema.parse({ path: "edge.xlsx", operations: [{ op: "set_cell", sheet: "Commented", cell: "A1", value: 2 }] }), { cwd }),
+    ).rejects.toThrow(/comments/i);
+    await expect(
+      editXlsx.run(editXlsx.schema.parse({ path: "edge.xlsx", operations: [{ op: "add_rows", sheet: "Threaded", rows: [["x"]] }] }), { cwd }),
+    ).rejects.toThrow(/threaded comments/i);
+  });
+
+  it("enforces set_cell text safety (=SUM(A1:A2), +1+1, -1+1, @SUM(A1)) in both sharedStrings and inlineStr", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "xlsx-edit-textsafe-"));
+    const zip = new JSZip();
+    zip.file(
+      "[Content_Types].xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.workbook.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>`,
+    );
+    zip.file(
+      "_rels/.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>`,
+    );
+    zip.file(
+      "xl/_rels/workbook.xml.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>`,
+    );
+    zip.file(
+      "xl/workbook.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="${SS_NS}" xmlns:r="${R_NS}"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>`,
+    );
+    zip.file(
+      "xl/worksheets/sheet1.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="${SS_NS}">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="inlineStr"><is><t>orig1</t></is></c>
+      <c r="B1" t="inlineStr"><is><t>orig2</t></is></c>
+      <c r="C1" t="inlineStr"><is><t>orig3</t></is></c>
+      <c r="D1" t="inlineStr"><is><t>orig4</t></is></c>
+    </row>
+  </sheetData>
+</worksheet>`,
+    );
+    await writeFile(join(cwd, "safe.xlsx"), await zip.generateAsync({ type: "nodebuffer" }));
+
+    const payloads = ["=SUM(A1:A2)", "+1+1", "-1+1", "@SUM(A1)"];
+    const res = JSON.parse(
+      await editXlsx.run(
+        editXlsx.schema.parse({
+          path: "safe.xlsx",
+          operations: [
+            // Overwrite inlineStr cells -> stay t="inlineStr"
+            { op: "set_cell", sheet: "Sheet1", cell: "A1", value: payloads[0]! },
+            { op: "set_cell", sheet: "Sheet1", cell: "B1", value: payloads[1]! },
+            { op: "set_cell", sheet: "Sheet1", cell: "C1", value: payloads[2]! },
+            { op: "set_cell", sheet: "Sheet1", cell: "D1", value: payloads[3]! },
+            // New cells -> stored in sharedStrings with t="s"
+            { op: "set_cell", sheet: "Sheet1", cell: "A2", value: payloads[0]! },
+            { op: "set_cell", sheet: "Sheet1", cell: "B2", value: payloads[1]! },
+            { op: "set_cell", sheet: "Sheet1", cell: "C2", value: payloads[2]! },
+            { op: "set_cell", sheet: "Sheet1", cell: "D2", value: payloads[3]! },
+          ],
+        }),
+        { cwd },
+      ),
+    );
+    expect(res.uncachedFormulas).toEqual([]);
+    expect(res.warning).toBeUndefined();
+
+    const outZip = await JSZip.loadAsync(await readFile(join(cwd, "safe.v2.xlsx")));
+    const s1Doc = new DOMParser().parseFromString(await outZip.files["xl/worksheets/sheet1.xml"]!.async("string"), "text/xml");
+    const byRef = new Map<string, any>();
+    const list = s1Doc.getElementsByTagNameNS(SS_NS, "c");
+    for (let i = 0; i < list.length; i++) byRef.set(list.item(i).getAttribute("r"), list.item(i));
+
+    for (const ref of ["A1", "B1", "C1", "D1"]) {
+      expect(byRef.get(ref).getAttribute("t")).toBe("inlineStr");
+      expect(byRef.get(ref).getElementsByTagNameNS(SS_NS, "f").length).toBe(0);
+    }
+    for (const ref of ["A2", "B2", "C2", "D2"]) {
+      expect(byRef.get(ref).getAttribute("t")).toBe("s");
+      expect(byRef.get(ref).getElementsByTagNameNS(SS_NS, "f").length).toBe(0);
+    }
+
+    const wb = await loadWithExcelJs(join(cwd, "safe.v2.xlsx"));
+    const ws = wb.getWorksheet("Sheet1")!;
+    payloads.forEach((expected, idx) => {
+      const col = String.fromCharCode(65 + idx);
+      expect(ws.getCell(`${col}1`).value).toBe(expected);
+      expect(ws.getCell(`${col}2`).value).toBe(expected);
+    });
+  });
+
+  it("keeps unrelated sheet2.xml byte-identical (SHA-256) when editing Sheet1 and reports uncachedFormulas", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "xlsx-edit-hash-"));
+    const zip = new JSZip();
+    zip.file(
+      "[Content_Types].xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.workbook.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>`,
+    );
+    zip.file(
+      "_rels/.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>`,
+    );
+    zip.file(
+      "xl/_rels/workbook.xml.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+</Relationships>`,
+    );
+    zip.file(
+      "xl/workbook.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="${SS_NS}" xmlns:r="${R_NS}"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/><sheet name="Sheet2" sheetId="2" r:id="rId2"/></sheets></workbook>`,
+    );
+    zip.file(
+      "xl/worksheets/sheet1.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="${SS_NS}"><sheetData><row r="1"><c r="A1"><v>10</v></c><c r="B1"><v>20</v></c></row></sheetData></worksheet>`,
+    );
+    zip.file(
+      "xl/worksheets/sheet2.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="${SS_NS}"><sheetData><row r="1"><c r="A1"><v>999</v></c></row></sheetData></worksheet>`,
+    );
+    await writeFile(join(cwd, "two.xlsx"), await zip.generateAsync({ type: "nodebuffer" }));
+
+    const origZip = await JSZip.loadAsync(await readFile(join(cwd, "two.xlsx")));
+    const sheet2Before = sha256(await origZip.files["xl/worksheets/sheet2.xml"]!.async("nodebuffer"));
+
+    const res = JSON.parse(
+      await editXlsx.run(
+        editXlsx.schema.parse({
+          path: "two.xlsx",
+          operations: [{ op: "set_formula", sheet: "Sheet1", cell: "C2", formula: "A1+B1" }],
+        }),
+        { cwd },
+      ),
+    );
+    expect(res.uncachedFormulas).toEqual(["Sheet1!C2"]);
+    expect(res.warning).toContain("Do not quote computed numbers from uncachedFormulas");
+
+    const outZip = await JSZip.loadAsync(await readFile(join(cwd, "two.v2.xlsx")));
+    const sheet2After = sha256(await outZip.files["xl/worksheets/sheet2.xml"]!.async("nodebuffer"));
+    expect(sheet2After).toBe(sheet2Before);
+
+    const wb = await loadWithExcelJs(join(cwd, "two.v2.xlsx"));
+    expect((wb.getWorksheet("Sheet1")!.getCell("C2").value as ExcelJS.CellFormulaValue).formula).toBe("A1+B1");
+    expect(wb.getWorksheet("Sheet2")!.getCell("A1").value).toBe(999);
+  });
+});
+
+describe("add_rows 9-item hardening suite", () => {
+  async function buildTwoSheetAddRowsFixture(
+    dir: string,
+    opts?: {
+      definedNamesXml?: string;
+      tableXml?: string;
+      sheet1ExtraXml?: string;
+      sheet1RelsXml?: string;
+      sheet2RowsXml?: string;
+    },
+  ): Promise<string> {
+    const zip = new JSZip();
+    const hasTable = Boolean(opts?.tableXml);
+    zip.file(
+      "[Content_Types].xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.workbook.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>${
+    hasTable
+      ? `\n  <Override PartName="/xl/tables/table1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/>`
+      : ""
+  }
+</Types>`,
+    );
+    zip.file(
+      "_rels/.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>`,
+    );
+    zip.file(
+      "xl/_rels/workbook.xml.rels",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+</Relationships>`,
+    );
+    zip.file(
+      "xl/workbook.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="${SS_NS}" xmlns:r="${R_NS}">
+  <sheets>
+    <sheet name="Sheet1" sheetId="1" r:id="rId1"/>
+    <sheet name="Sheet2" sheetId="2" r:id="rId2"/>
+  </sheets>${opts?.definedNamesXml ? `\n  ${opts.definedNamesXml}` : ""}
+</workbook>`,
+    );
+    if (opts?.tableXml) {
+      zip.file("xl/tables/table1.xml", opts.tableXml);
+    }
+    if (opts?.sheet1RelsXml) {
+      zip.file("xl/worksheets/_rels/sheet1.xml.rels", opts.sheet1RelsXml);
+    }
+    zip.file(
+      "xl/worksheets/sheet1.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="${SS_NS}" xmlns:r="${R_NS}">
+  <dimension ref="A1:D4"/>
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>Item</t></is></c><c r="B1" t="inlineStr"><is><t>Val</t></is></c></row>
+    <row r="2"><c r="A2" t="inlineStr"><is><t>Row2</t></is></c><c r="B2"><v>10</v></c></row>
+    <row r="3"><c r="A3" t="inlineStr"><is><t>Row3</t></is></c><c r="B3"><v>20</v></c></row>
+    <row r="4"><c r="A4" t="inlineStr"><is><t>Row4</t></is></c><c r="B4"><v>30</v></c></row>
+  </sheetData>${opts?.sheet1ExtraXml ? `\n  ${opts.sheet1ExtraXml}` : ""}
+</worksheet>`,
+    );
+    zip.file(
+      "xl/worksheets/sheet2.xml",
+      `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="${SS_NS}" xmlns:r="${R_NS}">
+  <dimension ref="A1:B2"/>
+  <sheetData>${
+    opts?.sheet2RowsXml ??
+    `<row r="1"><c r="A1"><v>1</v></c></row>`
+  }</sheetData>
+</worksheet>`,
+    );
+    const outPath = join(dir, "fixture.xlsx");
+    await writeFile(outPath, await zip.generateAsync({ type: "nodebuffer" }));
+    return outPath;
+  }
+
+  it("1. updates cross-sheet formulas on Sheet2 referencing Sheet1!A3 when rows inserted on Sheet1", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "xlsx-9-xsheet-"));
+    await buildTwoSheetAddRowsFixture(cwd, {
+      sheet2RowsXml: `<row r="1"><c r="A1"><f>Sheet1!B3+1</f><v>21</v></c><c r="B1"><f>SUM(Sheet1!B2:B4)</f><v>60</v></c></row>`,
+    });
+    const res = JSON.parse(
+      await editXlsx.run(
+        editXlsx.schema.parse({ path: "fixture.xlsx", operations: [{ op: "add_rows", sheet: "Sheet1", afterRow: 1, rows: [["New", 5]] }] }),
+        { cwd },
+      ),
+    );
+    expect(res.uncachedFormulas).toEqual(["Sheet2!A1", "Sheet2!B1"]);
+    const wb = await loadWithExcelJs(join(cwd, "fixture.v2.xlsx"));
+    const s2 = wb.getWorksheet("Sheet2")!;
+    expect((s2.getCell("A1").value as ExcelJS.CellFormulaValue).formula).toBe("Sheet1!B4+1");
+    expect((s2.getCell("B1").value as ExcelJS.CellFormulaValue).formula).toBe("SUM(Sheet1!B3:B5)");
+  });
+
+  it("2. updates definedNames in xl/workbook.xml when rows inserted on target sheet", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "xlsx-9-defnames-"));
+    await buildTwoSheetAddRowsFixture(cwd, {
+      definedNamesXml: `<definedNames><definedName name="TargetRange">Sheet1!$B$2:$B$4</definedName><definedName name="OtherSheet">Sheet2!$A$1</definedName></definedNames>`,
+    });
+    await editXlsx.run(
+      editXlsx.schema.parse({ path: "fixture.xlsx", operations: [{ op: "add_rows", sheet: "Sheet1", afterRow: 1, rows: [["New1", 5], ["New2", 6]] }] }),
+      { cwd },
+    );
+    const outZip = await JSZip.loadAsync(await readFile(join(cwd, "fixture.v2.xlsx")));
+    const wbXml = await outZip.files["xl/workbook.xml"]!.async("string");
+    expect(wbXml).toContain('<definedName name="TargetRange">Sheet1!$B$4:$B$6</definedName>');
+    expect(wbXml).toContain('<definedName name="OtherSheet">Sheet2!$A$1</definedName>');
+  });
+
+  it("3. updates table refs and table autoFilter in xl/tables/table1.xml", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "xlsx-9-table-"));
+    await buildTwoSheetAddRowsFixture(cwd, {
+      tableXml: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><table xmlns="${SS_NS}" id="1" name="Table1" displayName="Table1" ref="A1:B4"><autoFilter ref="A1:B4"/><tableColumns count="2"><tableColumn id="1" name="Item"/><tableColumn id="2" name="Val"/></tableColumns></table>`,
+      sheet1RelsXml: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/></Relationships>`,
+      sheet1ExtraXml: `<tableParts count="1"><tablePart r:id="rId1"/></tableParts>`,
+    });
+    await editXlsx.run(
+      editXlsx.schema.parse({ path: "fixture.xlsx", operations: [{ op: "add_rows", sheet: "Sheet1", afterRow: 2, rows: [["Mid", 15]] }] }),
+      { cwd },
+    );
+    const outZip = await JSZip.loadAsync(await readFile(join(cwd, "fixture.v2.xlsx")));
+    const tblXml = await outZip.files["xl/tables/table1.xml"]!.async("string");
+    expect(tblXml).toContain('ref="A1:B5"');
+    expect(tblXml).toContain('<autoFilter ref="A1:B5"');
+  });
+
+  it("4. updates sheet <autoFilter ref='...'> on add_rows", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "xlsx-9-autofilter-"));
+    await buildTwoSheetAddRowsFixture(cwd, {
+      sheet1ExtraXml: `<autoFilter ref="A1:B4"/>`,
+    });
+    await editXlsx.run(
+      editXlsx.schema.parse({ path: "fixture.xlsx", operations: [{ op: "add_rows", sheet: "Sheet1", afterRow: 1, rows: [["A", 1], ["B", 2]] }] }),
+      { cwd },
+    );
+    const outZip = await JSZip.loadAsync(await readFile(join(cwd, "fixture.v2.xlsx")));
+    const s1Xml = await outZip.files["xl/worksheets/sheet1.xml"]!.async("string");
+    expect(s1Xml).toContain('<autoFilter ref="A1:B6"');
+  });
+
+  it("5. updates conditionalFormatting sqref and formula on add_rows", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "xlsx-9-cf-"));
+    await buildTwoSheetAddRowsFixture(cwd, {
+      sheet1ExtraXml: `<conditionalFormatting sqref="B2:B4"><cfRule type="expression" priority="1"><formula>B2&gt;10</formula></cfRule></conditionalFormatting>`,
+    });
+    await editXlsx.run(
+      editXlsx.schema.parse({ path: "fixture.xlsx", operations: [{ op: "add_rows", sheet: "Sheet1", afterRow: 1, rows: [["X", 9]] }] }),
+      { cwd },
+    );
+    const outZip = await JSZip.loadAsync(await readFile(join(cwd, "fixture.v2.xlsx")));
+    const s1Xml = await outZip.files["xl/worksheets/sheet1.xml"]!.async("string");
+    expect(s1Xml).toContain('sqref="B3:B5"');
+    expect(s1Xml).toContain("<formula>B3&gt;10</formula>");
+  });
+
+  it("6. refuses add_rows clearly when dataValidation sqref would be shifted", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "xlsx-9-dv-"));
+    await buildTwoSheetAddRowsFixture(cwd, {
+      sheet1ExtraXml: `<dataValidations count="1"><dataValidation type="list" sqref="C2:C4"><formula1>"A,B"</formula1></dataValidation></dataValidations>`,
+    });
+    await expect(
+      editXlsx.run(
+        editXlsx.schema.parse({ path: "fixture.xlsx", operations: [{ op: "add_rows", sheet: "Sheet1", afterRow: 1, rows: [["X", 1]] }] }),
+        { cwd },
+      ),
+    ).rejects.toThrow(/dataValidation/i);
+  });
+
+  it("7. updates hyperlinks ref and location on add_rows", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "xlsx-9-link-"));
+    await buildTwoSheetAddRowsFixture(cwd, {
+      sheet1RelsXml: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com" TargetMode="External"/></Relationships>`,
+      sheet1ExtraXml: `<hyperlinks><hyperlink ref="A4" r:id="rId1" location="Sheet1!B3"/></hyperlinks>`,
+    });
+    await editXlsx.run(
+      editXlsx.schema.parse({ path: "fixture.xlsx", operations: [{ op: "add_rows", sheet: "Sheet1", afterRow: 1, rows: [["X", 1]] }] }),
+      { cwd },
+    );
+    const outZip = await JSZip.loadAsync(await readFile(join(cwd, "fixture.v2.xlsx")));
+    const s1Xml = await outZip.files["xl/worksheets/sheet1.xml"]!.async("string");
+    expect(s1Xml).toContain('<hyperlink ref="A5" r:id="rId1" location="Sheet1!B4"');
+  });
+
+  it("8. updates _xlnm.Print_Area in definedNames on add_rows", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "xlsx-9-print-"));
+    await buildTwoSheetAddRowsFixture(cwd, {
+      definedNamesXml: `<definedNames><definedName name="_xlnm.Print_Area" localSheetId="0">Sheet1!$A$1:$B$4</definedName></definedNames>`,
+    });
+    await editXlsx.run(
+      editXlsx.schema.parse({ path: "fixture.xlsx", operations: [{ op: "add_rows", sheet: "Sheet1", afterRow: 1, rows: [["X", 1], ["Y", 2]] }] }),
+      { cwd },
+    );
+    const outZip = await JSZip.loadAsync(await readFile(join(cwd, "fixture.v2.xlsx")));
+    const wbXml = await outZip.files["xl/workbook.xml"]!.async("string");
+    expect(wbXml).toContain('<definedName name="_xlnm.Print_Area" localSheetId="0">Sheet1!$A$1:$B$6</definedName>');
+  });
+
+  it("9. updates merged cells (<mergeCell ref='...'>) on add_rows", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "xlsx-9-merge-"));
+    await buildTwoSheetAddRowsFixture(cwd, {
+      sheet1ExtraXml: `<mergeCells count="1"><mergeCell ref="C2:D3"/></mergeCells>`,
+    });
+    await editXlsx.run(
+      editXlsx.schema.parse({ path: "fixture.xlsx", operations: [{ op: "add_rows", sheet: "Sheet1", afterRow: 1, rows: [["X", 1]] }] }),
+      { cwd },
+    );
+    const outZip = await JSZip.loadAsync(await readFile(join(cwd, "fixture.v2.xlsx")));
+    const s1Xml = await outZip.files["xl/worksheets/sheet1.xml"]!.async("string");
+    expect(s1Xml).toContain('<mergeCell ref="C3:D4"/>');
   });
 });

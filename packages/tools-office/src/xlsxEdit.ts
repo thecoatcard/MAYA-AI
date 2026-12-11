@@ -138,7 +138,26 @@ function formatCellRef(col: number, row: number): string {
 }
 
 function parseRangeRef(range: string): RangeCoords {
-  const parts = range.trim().split(":");
+  const trimmed = range.trim();
+  const fullCol = /^(\$?)([A-Za-z]{1,3}):(\$?)([A-Za-z]{1,3})$/.exec(trimmed);
+  if (fullCol) {
+    const c1 = colToNum(fullCol[2]!.toUpperCase());
+    const c2 = colToNum(fullCol[4]!.toUpperCase());
+    if (c1 < 1 || c1 > 16384 || c2 < 1 || c2 > 16384) {
+      throw new Error(`Column reference out of Excel bounds: ${range}`);
+    }
+    return { startCol: Math.min(c1, c2), startRow: 1, endCol: Math.max(c1, c2), endRow: 1048576 };
+  }
+  const fullRow = /^(\$?)(\d+):(\$?)(\d+)$/.exec(trimmed);
+  if (fullRow) {
+    const r1 = parseInt(fullRow[2]!, 10);
+    const r2 = parseInt(fullRow[4]!, 10);
+    if (r1 < 1 || r1 > 1048576 || r2 < 1 || r2 > 1048576) {
+      throw new Error(`Row reference out of Excel bounds: ${range}`);
+    }
+    return { startCol: 1, startRow: Math.min(r1, r2), endCol: 16384, endRow: Math.max(r1, r2) };
+  }
+  const parts = trimmed.split(":");
   if (parts.length === 1) {
     const c = parseCellRef(parts[0]!);
     return { startCol: c.col, startRow: c.row, endCol: c.col, endRow: c.row };
@@ -154,6 +173,44 @@ function parseRangeRef(range: string): RangeCoords {
     };
   }
   throw new Error(`Invalid range reference: ${range}`);
+}
+
+/** Shift row numbers > `afterRow` by `delta` in a cell or range token (preserving `$` anchors and full-column refs). */
+function shiftRangeToken(token: string, afterRow: number, delta: number): string {
+  if (delta === 0) return token;
+  const trimmed = token.trim();
+  if (/^(\$?)([A-Za-z]{1,3}):(\$?)([A-Za-z]{1,3})$/.test(trimmed)) {
+    return trimmed;
+  }
+  const fullRow = /^(\$?)(\d+):(\$?)(\d+)$/.exec(trimmed);
+  if (fullRow) {
+    const r1 = parseInt(fullRow[2]!, 10);
+    const r2 = parseInt(fullRow[4]!, 10);
+    const nr1 = r1 > afterRow ? r1 + delta : r1;
+    const nr2 = r2 > afterRow ? r2 + delta : r2;
+    return `${fullRow[1]}${nr1}:${fullRow[3]}${nr2}`;
+  }
+  const cellRange = /^(\$?)([A-Za-z]{1,3})(\$?)(\d+)(?::(\$?)([A-Za-z]{1,3})(\$?)(\d+))?$/.exec(trimmed);
+  if (!cellRange) return token;
+  const c1 = cellRange[2]!.toUpperCase();
+  const r1 = parseInt(cellRange[4]!, 10);
+  const nr1 = r1 > afterRow ? r1 + delta : r1;
+  if (!cellRange[6]) {
+    return `${cellRange[1]}${c1}${cellRange[3]}${nr1}`;
+  }
+  const c2 = cellRange[6].toUpperCase();
+  const r2 = parseInt(cellRange[8]!, 10);
+  const nr2 = r2 > afterRow ? r2 + delta : r2;
+  return `${cellRange[1]}${c1}${cellRange[3]}${nr1}:${cellRange[5]}${c2}${cellRange[7]}${nr2}`;
+}
+
+/** Shift all space-separated range tokens in an `sqref` attribute for `add_rows`. */
+function shiftSqref(sqref: string, afterRow: number, delta: number): string {
+  return sqref
+    .trim()
+    .split(/\s+/)
+    .map((tok) => shiftRangeToken(tok, afterRow, delta))
+    .join(" ");
 }
 
 function rangesOverlap(a: RangeCoords, b: RangeCoords): boolean {
@@ -218,16 +275,100 @@ function parseIsoDateToExcelSerial(value: string, date1904: boolean): { serial: 
 
 /** Shift A1-style references in a formula by (dCol, dRow) respecting `$` anchors and skipping string literals/sheet names. */
 function shiftFormulaRefs(formula: string, dCol: number, dRow: number, minRowToShift = 1): string {
+  return shiftFormulaRefsForSheet(formula, "", "", dCol, dRow, minRowToShift, true, true);
+}
+
+/**
+ * Shift A1-style references in `formula` that target `targetSheetName`.
+ * - Unqualified refs are shifted iff `currentSheetName` matches `targetSheetName` (case-insensitive), or if `shiftAllUnqualified` is true.
+ * - Sheet-qualified refs (`Sheet1!A10`, `'My Sheet'!A10:B20`) are shifted iff the sheet name matches `targetSheetName`.
+ * - Full-column refs (`A:A`, `B:D`) are preserved verbatim without corrupting row numbers.
+ * - 3D sheet refs (`Sheet1:Sheet3!A1`) are refused clearly if `dRow !== 0`.
+ */
+function shiftFormulaRefsForSheet(
+  formula: string,
+  currentSheetName: string,
+  targetSheetName: string,
+  dCol: number,
+  dRow: number,
+  minRowToShift = 1,
+  respectAbs = true,
+  shiftAllUnqualified = false,
+): string {
   if (dCol === 0 && dRow === 0) return formula;
+  const targetLower = targetSheetName.toLowerCase();
+  const unqualifiedMatches = shiftAllUnqualified || (currentSheetName !== "" && currentSheetName.toLowerCase() === targetLower);
+
+  const shiftCell = (colAbs: string, colStr: string, rowAbs: string, rowStr: string): string | null => {
+    const colNum = colToNum(colStr);
+    const rowNum = parseInt(rowStr, 10);
+    if (colNum < 1 || colNum > 16384 || rowNum < 1 || rowNum > 1048576) return null;
+    const newCol = respectAbs && colAbs === "$" ? colNum : Math.max(1, colNum + dCol);
+    const newRow = (respectAbs && rowAbs === "$") || rowNum < minRowToShift ? rowNum : Math.max(1, rowNum + dRow);
+    return `${colAbs}${numToCol(newCol)}${rowAbs}${newRow}`;
+  };
+
+  const consumeRefAt = (pos: number, shouldShift: boolean): { text: string; nextPos: number } | null => {
+    const rest = formula.slice(pos);
+    // Preserve full-column references (e.g. A:A, $B:$D) verbatim.
+    const fullCol = /^(\$?)([A-Z]{1,3}):(\$?)([A-Z]{1,3})(?![A-Z0-9_(])/.exec(rest);
+    if (fullCol) {
+      return { text: fullCol[0], nextPos: pos + fullCol[0].length };
+    }
+    // Cell or cell-range reference (e.g. A10, $A$10, A10:B20).
+    const cellOrRange = /^(\$?)([A-Z]{1,3})(\$?)(\d+)(?::(\$?)([A-Z]{1,3})(\$?)(\d+))?(?![A-Z0-9_(])/.exec(rest);
+    if (cellOrRange) {
+      const first = shiftCell(cellOrRange[1]!, cellOrRange[2]!, cellOrRange[3]!, cellOrRange[4]!);
+      if (first !== null) {
+        if (cellOrRange[6]) {
+          const second = shiftCell(cellOrRange[5]!, cellOrRange[6], cellOrRange[7]!, cellOrRange[8]!);
+          if (second !== null) {
+            return {
+              text: shouldShift ? `${first}:${second}` : cellOrRange[0],
+              nextPos: pos + cellOrRange[0].length,
+            };
+          }
+        } else {
+          return {
+            text: shouldShift ? first : cellOrRange[0],
+            nextPos: pos + cellOrRange[0].length,
+          };
+        }
+      }
+    }
+    // Full-row reference (e.g. 1:5, $2:$10).
+    const fullRow = /^(\$?)(\d+):(\$?)(\d+)(?![A-Z0-9_.])/.exec(rest);
+    if (fullRow) {
+      const r1 = parseInt(fullRow[2]!, 10);
+      const r2 = parseInt(fullRow[4]!, 10);
+      if (r1 >= 1 && r1 <= 1048576 && r2 >= 1 && r2 <= 1048576) {
+        if (!shouldShift) return { text: fullRow[0], nextPos: pos + fullRow[0].length };
+        const nr1 = (respectAbs && fullRow[1] === "$") || r1 < minRowToShift ? r1 : Math.max(1, r1 + dRow);
+        const nr2 = (respectAbs && fullRow[3] === "$") || r2 < minRowToShift ? r2 : Math.max(1, r2 + dRow);
+        return { text: `${fullRow[1]}${nr1}:${fullRow[3]}${nr2}`, nextPos: pos + fullRow[0].length };
+      }
+    }
+    return null;
+  };
+
   let out = "";
   let i = 0;
   while (i < formula.length) {
     const ch = formula[i]!;
     if (ch === '"') {
-      const end = formula.indexOf('"', i + 1);
-      const next = end === -1 ? formula.length : end + 1;
-      out += formula.slice(i, next);
-      i = next;
+      let j = i + 1;
+      while (j < formula.length) {
+        if (formula[j] === '"' && formula[j + 1] === '"') {
+          j += 2;
+        } else if (formula[j] === '"') {
+          j++;
+          break;
+        } else {
+          j++;
+        }
+      }
+      out += formula.slice(i, j);
+      i = j;
       continue;
     }
     if (ch === "'") {
@@ -242,29 +383,52 @@ function shiftFormulaRefs(formula: string, dCol: number, dRow: number, minRowToS
           j++;
         }
       }
-      out += formula.slice(i, j);
+      const quotedToken = formula.slice(i, j);
+      if (formula[j] === "!") {
+        const unquoted = quotedToken.slice(1, -1).replace(/''/g, "'");
+        if (unquoted.includes(":") && !shiftAllUnqualified) {
+          throw new Error(`Refused: add_rows cannot safely shift 3D sheet reference (${quotedToken}!).`);
+        }
+        out += quotedToken + "!";
+        i = j + 1;
+        const consumed = consumeRefAt(i, unquoted.toLowerCase() === targetLower);
+        if (consumed) {
+          out += consumed.text;
+          i = consumed.nextPos;
+        }
+        continue;
+      }
+      out += quotedToken;
       i = j;
       continue;
     }
-    const rest = formula.slice(i);
-    const m = /^(\$?)([A-Z]{1,3})(\$?)(\d+)(?![A-Z0-9_(])/.exec(rest);
-    if (m) {
-      const prev = i > 0 ? formula[i - 1]! : "";
-      if (!/[A-Z0-9_.]/i.test(prev)) {
-        const colAbs = m[1] === "$";
-        const colStr = m[2]!;
-        const rowAbs = m[3] === "$";
-        const rowNum = parseInt(m[4]!, 10);
-        const colNum = colToNum(colStr);
-        if (colNum >= 1 && colNum <= 16384 && rowNum >= 1 && rowNum <= 1048576) {
-          const newCol = colAbs ? colNum : Math.max(1, colNum + dCol);
-          const newRow = rowAbs || rowNum < minRowToShift ? rowNum : Math.max(1, rowNum + dRow);
-          out += `${m[1]}${numToCol(newCol)}${m[3]}${newRow}`;
-          i += m[0].length;
-          continue;
+
+    const prev = i > 0 ? formula[i - 1]! : "";
+    if (!/[A-Z0-9_.]/i.test(prev)) {
+      const rest = formula.slice(i);
+      const sheet3d = /^([A-Za-z0-9_.]+:[A-Za-z0-9_.]+)!/.exec(rest);
+      if (sheet3d && !shiftAllUnqualified) {
+        throw new Error(`Refused: add_rows cannot safely shift 3D sheet reference (${sheet3d[0]}).`);
+      }
+      const sheetPrefix = /^([A-Za-z0-9_.]+)!/.exec(rest);
+      if (sheetPrefix) {
+        out += sheetPrefix[0];
+        i += sheetPrefix[0].length;
+        const consumed = consumeRefAt(i, sheetPrefix[1]!.toLowerCase() === targetLower);
+        if (consumed) {
+          out += consumed.text;
+          i = consumed.nextPos;
         }
+        continue;
+      }
+      const consumed = consumeRefAt(i, unqualifiedMatches);
+      if (consumed) {
+        out += consumed.text;
+        i = consumed.nextPos;
+        continue;
       }
     }
+
     out += ch;
     i++;
   }
@@ -351,6 +515,7 @@ class SharedStringsTable {
   doc: any;
   entries: string[] = [];
   plainIndex = new Map<string, number>();
+  richIndices = new Set<number>();
   totalCount = 0;
   dirty = false;
   existed: boolean;
@@ -371,6 +536,7 @@ class SharedStringsTable {
           this.entries.push(text);
           if (!this.plainIndex.has(text)) this.plainIndex.set(text, idx);
         } else {
+          if (r) this.richIndices.add(idx);
           const text = directChildren(si, "r")
             .map((run) => firstChild(run, "t")?.textContent ?? "")
             .join("");
@@ -383,6 +549,10 @@ class SharedStringsTable {
         "xl/sharedStrings.xml",
       );
     }
+  }
+
+  isRichText(idx: number): boolean {
+    return this.richIndices.has(idx);
   }
 
   intern(text: string): number {
@@ -532,7 +702,11 @@ interface SheetEntry {
   dirty: boolean;
   hasChart: boolean;
   hasPivot: boolean;
+  hasComments: boolean;
+  hasThreadedComments: boolean;
+  tablePaths: string[];
   dataValidations: { sqref: string; ranges: RangeCoords[] }[];
+  arrayFormulaRanges: { ref: string; range: RangeCoords }[];
 }
 
 function getOrCreateRow(wsDoc: any, sheetData: any, rowNum: number): any {
@@ -753,6 +927,25 @@ function sanitizeNewSheetName(raw: string): string {
   return cleaned;
 }
 
+function assertCellNotRichText(cellEl: any, sheetName: string, sharedStrings: SharedStringsTable): void {
+  const t = cellEl.getAttribute("t");
+  const ref = cellEl.getAttribute("r") ?? "";
+  if (t === "s") {
+    const v = firstChild(cellEl, "v");
+    if (v) {
+      const idx = parseInt((v.textContent ?? "").trim(), 10);
+      if (Number.isFinite(idx) && sharedStrings.isRichText(idx)) {
+        throw new Error(`Refused: cell ${ref} on sheet "${sheetName}" contains rich text formatting and cannot be safely overwritten.`);
+      }
+    }
+  } else if (t === "inlineStr") {
+    const isEl = firstChild(cellEl, "is");
+    if (isEl && firstChild(isEl, "r") !== null) {
+      throw new Error(`Refused: cell ${ref} on sheet "${sheetName}" contains rich text formatting and cannot be safely overwritten.`);
+    }
+  }
+}
+
 function assertSheetEditable(entry: SheetEntry, targetRange?: RangeCoords, insertingAtRow?: number): void {
   if (entry.hasChart) {
     throw new Error(`Refused: sheet "${entry.name}" contains a chart and cannot be safely edited.`);
@@ -760,10 +953,21 @@ function assertSheetEditable(entry: SheetEntry, targetRange?: RangeCoords, inser
   if (entry.hasPivot) {
     throw new Error(`Refused: sheet "${entry.name}" contains a pivot table and cannot be safely edited.`);
   }
+  if (entry.hasComments) {
+    throw new Error(`Refused: sheet "${entry.name}" contains comments and cannot be safely edited.`);
+  }
+  if (entry.hasThreadedComments) {
+    throw new Error(`Refused: sheet "${entry.name}" contains threaded comments and cannot be safely edited.`);
+  }
   if (targetRange) {
     for (const dv of entry.dataValidations) {
       if (dv.ranges.some((r) => rangesOverlap(r, targetRange))) {
         throw new Error(`Refused: target range on sheet "${entry.name}" overlaps dataValidation (${dv.sqref}).`);
+      }
+    }
+    for (const af of entry.arrayFormulaRanges) {
+      if (rangesOverlap(af.range, targetRange)) {
+        throw new Error(`Refused: target range on sheet "${entry.name}" overlaps array/dynamic-array formula (${af.ref}).`);
       }
     }
   }
@@ -771,6 +975,11 @@ function assertSheetEditable(entry: SheetEntry, targetRange?: RangeCoords, inser
     for (const dv of entry.dataValidations) {
       if (dv.ranges.some((r) => r.endRow > insertingAtRow)) {
         throw new Error(`Refused: add_rows on sheet "${entry.name}" would shift dataValidation (${dv.sqref}).`);
+      }
+    }
+    for (const af of entry.arrayFormulaRanges) {
+      if (af.range.endRow > insertingAtRow) {
+        throw new Error(`Refused: add_rows on sheet "${entry.name}" would shift array/dynamic-array formula (${af.ref}).`);
       }
     }
   }
@@ -862,6 +1071,14 @@ export const editXlsx: Tool = {
     const wbPr = firstChild(wbDoc.documentElement, "workbookPr");
     const date1904 = wbPr ? wbPr.getAttribute("date1904") === "1" || wbPr.getAttribute("date1904") === "true" : false;
 
+    let hasDynamicArrayMetadata = false;
+    if (zip.files["xl/metadata.xml"] && !zip.files["xl/metadata.xml"].dir) {
+      const metaText = await readPartText("xl/metadata.xml");
+      if (/XLDAPR/i.test(metaText)) {
+        hasDynamicArrayMetadata = true;
+      }
+    }
+
     const ssEntry = zip.files["xl/sharedStrings.xml"];
     const sharedStrings = new SharedStringsTable(
       ssEntry && !ssEntry.dir ? parseXmlStrict(await readPartText("xl/sharedStrings.xml"), "xl/sharedStrings.xml") : null,
@@ -895,6 +1112,9 @@ export const editXlsx: Tool = {
 
       let hasChart = false;
       let hasPivot = false;
+      let hasComments = false;
+      let hasThreadedComments = false;
+      const tablePaths: string[] = [];
       const wsRelsPath = `${dirname(partPath).replace(/\\/g, "/")}/_rels/${basename(partPath)}.rels`;
       const wsRelsEntry = zip.files[wsRelsPath];
       if (wsRelsEntry && !wsRelsEntry.dir) {
@@ -904,6 +1124,11 @@ export const editXlsx: Tool = {
           const target = normalizeZipTarget(dirname(partPath).replace(/\\/g, "/"), rel.getAttribute("Target") ?? "");
           if (/pivotTable/i.test(type) || /pivotTables\//i.test(target)) hasPivot = true;
           if (/chart/i.test(type) || /charts\//i.test(target)) hasChart = true;
+          if (/\/threadedComment$/i.test(type) || /threadedComments\//i.test(target)) hasThreadedComments = true;
+          else if (/\/comments$/i.test(type) || /(?:^|\/)comments\d*\.xml$/i.test(target)) hasComments = true;
+          if (/\/table$/i.test(type) || /tables\/table\d+\.xml$/i.test(target)) {
+            if (zip.files[target] && !zip.files[target].dir) tablePaths.push(target);
+          }
           if (/drawing/i.test(type) && zip.files[target] && !zip.files[target].dir) {
             const drRelsPath = `${dirname(target).replace(/\\/g, "/")}/_rels/${basename(target)}.rels`;
             if (zip.files[drRelsPath] && !zip.files[drRelsPath].dir) {
@@ -930,7 +1155,39 @@ export const editXlsx: Tool = {
         }
       }
 
-      sheetsByName.set(name, { name, sheetId, rId, partPath, doc: wsDoc, dirty: false, hasChart, hasPivot, dataValidations });
+      const arrayFormulaRanges: { ref: string; range: RangeCoords }[] = [];
+      const sheetDataEl = firstChild(wsDoc.documentElement, "sheetData");
+      if (sheetDataEl) {
+        for (const rowEl of directChildren(sheetDataEl, "row")) {
+          for (const c of directChildren(rowEl, "c")) {
+            const f = firstChild(c, "f");
+            if (!f) continue;
+            const fType = f.getAttribute("t");
+            if (fType === "array" || (hasDynamicArrayMetadata && c.hasAttribute("cm"))) {
+              const ref = (f.getAttribute("ref") || c.getAttribute("r") || "").trim();
+              if (ref) {
+                arrayFormulaRanges.push({ ref, range: parseRangeRef(ref) });
+              }
+            }
+          }
+        }
+      }
+
+      sheetsByName.set(name, {
+        name,
+        sheetId,
+        rId,
+        partPath,
+        doc: wsDoc,
+        dirty: false,
+        hasChart,
+        hasPivot,
+        hasComments,
+        hasThreadedComments,
+        tablePaths,
+        dataValidations,
+        arrayFormulaRanges,
+      });
     }
 
     const getSheet = (name: string): SheetEntry => {
@@ -951,6 +1208,7 @@ export const editXlsx: Tool = {
         if (!sheetData) throw new Error(`Invalid worksheet ${entry.partPath}: missing <sheetData>`);
         const rowEl = getOrCreateRow(entry.doc, sheetData, coords.row);
         const cellEl = getOrCreateCell(entry.doc, rowEl, coords.col, coords.row);
+        assertCellNotRichText(cellEl, entry.name, sharedStrings);
         const { formulaTouched } = writeCellValue(
           entry.doc,
           sheetData,
@@ -972,6 +1230,7 @@ export const editXlsx: Tool = {
         if (!sheetData) throw new Error(`Invalid worksheet ${entry.partPath}: missing <sheetData>`);
         const rowEl = getOrCreateRow(entry.doc, sheetData, coords.row);
         const cellEl = getOrCreateCell(entry.doc, rowEl, coords.col, coords.row);
+        assertCellNotRichText(cellEl, entry.name, sharedStrings);
         writeCellFormula(entry.doc, sheetData, cellEl, op.formula);
         formulasChanged = true;
         updateWorksheetDimension(entry.doc, sheetData);
@@ -1007,26 +1266,170 @@ export const editXlsx: Tool = {
                   const cc = parseCellRef(oldRef);
                   c.setAttribute("r", formatCellRef(cc.col, newRn));
                 }
-                const f = firstChild(c, "f");
-                if (f && (f.textContent ?? "").trim()) {
-                  const shifted = shiftFormulaRefs(f.textContent ?? "", 0, delta, afterRow + 1);
-                  while (f.firstChild) f.removeChild(f.firstChild);
-                  f.appendChild(entry.doc.createTextNode(shifted));
-                  for (const v of directChildren(c, "v")) c.removeChild(v);
-                  formulasChanged = true;
+              }
+            }
+          }
+        }
+
+        // Shift formulas on the edited sheet (both above and below afterRow) that reference rows > afterRow.
+        for (const rowEl of directChildren(sheetData, "row")) {
+          const rn = parseInt(rowEl.getAttribute("r") ?? "0", 10);
+          for (const c of directChildren(rowEl, "c")) {
+            const f = firstChild(c, "f");
+            if (!f) continue;
+            const fText = f.textContent ?? "";
+            if (!fText.trim()) continue;
+            const shifted = shiftFormulaRefsForSheet(fText, entry.name, entry.name, 0, delta, afterRow + 1, false);
+            if (shifted !== fText || rn > afterRow + delta) {
+              detachSharedFormulaIfNeeded(entry.doc, sheetData, c);
+              const updatedF = firstChild(c, "f");
+              if (updatedF && (updatedF.textContent ?? "").trim()) {
+                const curText = updatedF.textContent ?? "";
+                const curShifted = shiftFormulaRefsForSheet(curText, entry.name, entry.name, 0, delta, afterRow + 1, false);
+                if (curShifted !== curText) {
+                  while (updatedF.firstChild) updatedF.removeChild(updatedF.firstChild);
+                  updatedF.appendChild(entry.doc.createTextNode(curShifted));
+                }
+                for (const v of directChildren(c, "v")) c.removeChild(v);
+                formulasChanged = true;
+              }
+            }
+          }
+        }
+
+        // Shift cross-sheet formulas on all other sheets referencing `entry.name`.
+        for (const other of sheetsByName.values()) {
+          if (other.name === entry.name) continue;
+          const otherSheetData = firstChild(other.doc.documentElement, "sheetData");
+          if (!otherSheetData) continue;
+          for (const rowEl of directChildren(otherSheetData, "row")) {
+            for (const c of directChildren(rowEl, "c")) {
+              const f = firstChild(c, "f");
+              if (!f) continue;
+              const fText = f.textContent ?? "";
+              if (!fText.trim()) continue;
+              const testShifted = shiftFormulaRefsForSheet(fText, other.name, entry.name, 0, delta, afterRow + 1, false);
+              if (testShifted !== fText) {
+                detachSharedFormulaIfNeeded(other.doc, otherSheetData, c);
+                const updatedF = firstChild(c, "f");
+                if (updatedF && (updatedF.textContent ?? "").trim()) {
+                  const curText = updatedF.textContent ?? "";
+                  const curShifted = shiftFormulaRefsForSheet(curText, other.name, entry.name, 0, delta, afterRow + 1, false);
+                  if (curShifted !== curText) {
+                    while (updatedF.firstChild) updatedF.removeChild(updatedF.firstChild);
+                    updatedF.appendChild(other.doc.createTextNode(curShifted));
+                    for (const v of directChildren(c, "v")) c.removeChild(v);
+                    other.dirty = true;
+                    formulasChanged = true;
+                  }
                 }
               }
             }
           }
-          const mergeCellsEl = firstChild(entry.doc.documentElement, "mergeCells");
-          if (mergeCellsEl) {
-            for (const mc of directChildren(mergeCellsEl, "mergeCell")) {
-              const ref = mc.getAttribute("ref");
-              if (!ref) continue;
-              const mr = parseRangeRef(ref);
-              const sRow = mr.startRow > afterRow ? mr.startRow + delta : mr.startRow;
-              const eRow = mr.endRow > afterRow ? mr.endRow + delta : mr.endRow;
-              mc.setAttribute("ref", `${formatCellRef(mr.startCol, sRow)}:${formatCellRef(mr.endCol, eRow)}`);
+        }
+
+        // Shift merged cells
+        const mergeCellsEl = firstChild(entry.doc.documentElement, "mergeCells");
+        if (mergeCellsEl) {
+          for (const mc of directChildren(mergeCellsEl, "mergeCell")) {
+            const ref = mc.getAttribute("ref");
+            if (!ref) continue;
+            const shiftedRef = shiftRangeToken(ref, afterRow, delta);
+            if (shiftedRef !== ref) mc.setAttribute("ref", shiftedRef);
+          }
+        }
+
+        // Shift sheet autoFilter
+        const autoFilterEl = firstChild(entry.doc.documentElement, "autoFilter");
+        if (autoFilterEl) {
+          const afRef = autoFilterEl.getAttribute("ref");
+          if (afRef) {
+            const shiftedAf = shiftRangeToken(afRef, afterRow, delta);
+            if (shiftedAf !== afRef) autoFilterEl.setAttribute("ref", shiftedAf);
+          }
+        }
+
+        // Shift conditionalFormatting sqref and cfRule formulas
+        for (const cfEl of directChildren(entry.doc.documentElement, "conditionalFormatting")) {
+          const sqref = cfEl.getAttribute("sqref");
+          if (sqref) {
+            const shiftedSqref = shiftSqref(sqref, afterRow, delta);
+            if (shiftedSqref !== sqref) cfEl.setAttribute("sqref", shiftedSqref);
+          }
+          for (const rule of directChildren(cfEl, "cfRule")) {
+            for (const fEl of directChildren(rule, "formula")) {
+              const fText = fEl.textContent ?? "";
+              if (!fText.trim()) continue;
+              const shiftedF = shiftFormulaRefsForSheet(fText, entry.name, entry.name, 0, delta, afterRow + 1, false);
+              if (shiftedF !== fText) {
+                while (fEl.firstChild) fEl.removeChild(fEl.firstChild);
+                fEl.appendChild(entry.doc.createTextNode(shiftedF));
+              }
+            }
+          }
+        }
+
+        // Shift hyperlinks ref and internal location
+        const hyperlinksEl = firstChild(entry.doc.documentElement, "hyperlinks");
+        if (hyperlinksEl) {
+          for (const hl of directChildren(hyperlinksEl, "hyperlink")) {
+            const ref = hl.getAttribute("ref");
+            if (ref) {
+              const shiftedRef = shiftRangeToken(ref, afterRow, delta);
+              if (shiftedRef !== ref) hl.setAttribute("ref", shiftedRef);
+            }
+            const loc = hl.getAttribute("location");
+            if (loc) {
+              const shiftedLoc = shiftFormulaRefsForSheet(loc, entry.name, entry.name, 0, delta, afterRow + 1, false);
+              if (shiftedLoc !== loc) hl.setAttribute("location", shiftedLoc);
+            }
+          }
+        }
+
+        // Shift table refs and table autoFilter in xl/tables/table*.xml
+        for (const tablePath of entry.tablePaths) {
+          const tableDoc = parseXmlStrict(await readPartText(tablePath), tablePath);
+          const tableRoot = tableDoc.documentElement;
+          let tableDirty = false;
+          const tRef = tableRoot.getAttribute("ref");
+          if (tRef) {
+            const shiftedTRef = shiftRangeToken(tRef, afterRow, delta);
+            if (shiftedTRef !== tRef) {
+              tableRoot.setAttribute("ref", shiftedTRef);
+              tableDirty = true;
+            }
+          }
+          const tAf = firstChild(tableRoot, "autoFilter");
+          if (tAf) {
+            const tAfRef = tAf.getAttribute("ref");
+            if (tAfRef) {
+              const shiftedTAf = shiftRangeToken(tAfRef, afterRow, delta);
+              if (shiftedTAf !== tAfRef) {
+                tAf.setAttribute("ref", shiftedTAf);
+                tableDirty = true;
+              }
+            }
+          }
+          if (tableDirty) {
+            zip.file(tablePath, serializeXml(tableDoc));
+          }
+        }
+
+        // Shift definedNames (including _xlnm.Print_Area) in xl/workbook.xml
+        const definedNamesEl = firstChild(wbDoc.documentElement, "definedNames");
+        if (definedNamesEl) {
+          const sheetOrderNames = directChildren(sheetsEl, "sheet").map((s) => s.getAttribute("name") ?? "");
+          for (const dn of directChildren(definedNamesEl, "definedName")) {
+            const dnText = dn.textContent ?? "";
+            if (!dnText.trim()) continue;
+            const localIdAttr = dn.getAttribute("localSheetId");
+            const localSheetName =
+              localIdAttr !== null && localIdAttr !== "" ? (sheetOrderNames[parseInt(localIdAttr, 10)] ?? "") : "";
+            const shiftedDn = shiftFormulaRefsForSheet(dnText, localSheetName, entry.name, 0, delta, afterRow + 1, false);
+            if (shiftedDn !== dnText) {
+              while (dn.firstChild) dn.removeChild(dn.firstChild);
+              dn.appendChild(wbDoc.createTextNode(shiftedDn));
+              wbDirty = true;
             }
           }
         }
@@ -1123,7 +1526,11 @@ export const editXlsx: Tool = {
           dirty: true,
           hasChart: false,
           hasPivot: false,
+          hasComments: false,
+          hasThreadedComments: false,
+          tablePaths: [],
           dataValidations: [],
+          arrayFormulaRanges: [],
         });
         sheetsChanged = true;
       } else if (op.op === "set_number_format") {
@@ -1201,15 +1608,46 @@ export const editXlsx: Tool = {
     if (wbRelsDirty) zip.file("xl/_rels/workbook.xml.rels", serializeXml(wbRelsDoc));
     if (ctDirty) zip.file("[Content_Types].xml", serializeXml(ctDoc));
 
+    // Inspect the modified workbook for uncached formula cells (formula <f> without cached <v>).
+    const uncachedFormulas: string[] = [];
+    for (const s of sheetsByName.values()) {
+      const sheetData = firstChild(s.doc.documentElement, "sheetData");
+      if (!sheetData) continue;
+      for (const rowEl of directChildren(sheetData, "row")) {
+        for (const c of directChildren(rowEl, "c")) {
+          const f = firstChild(c, "f");
+          if (!f) continue;
+          const v = firstChild(c, "v");
+          const hasCached = v !== null && (v.textContent ?? "").trim().length > 0;
+          if (!hasCached) {
+            const ref = c.getAttribute("r");
+            if (ref) uncachedFormulas.push(`${s.name}!${ref}`);
+          }
+        }
+      }
+    }
+
     const outBuf: Buffer = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
     await mkdir(dirname(absOut), { recursive: true });
     await writeFile(absOut, outBuf);
 
     const relOut = relative(realpathSync.native(cwd), absOut).split(sep).join("/");
     const recalcNote = formulasChanged
-      ? " (fullCalcOnLoad=\"1\" set; calcChain cleared for Excel/LibreOffice recalculation)"
+      ? ' (fullCalcOnLoad="1" set; calcChain cleared for Excel/LibreOffice recalculation)'
       : "";
-    return `Edited ${path} -> ${relOut} (${operations.length} operation(s) applied)${recalcNote}`;
+    const result: Record<string, unknown> = {
+      ok: true,
+      input: path,
+      output: relOut,
+      operationsApplied: operations.length,
+      fullCalcOnLoad: formulasChanged || sheetsChanged,
+      summary: `Edited ${path} -> ${relOut} (${operations.length} operation(s) applied)${recalcNote}`,
+      uncachedFormulas,
+    };
+    if (uncachedFormulas.length > 0) {
+      result.warning = "Do not quote computed numbers from uncachedFormulas until recalculated in Excel or LibreOffice.";
+    }
+    return JSON.stringify(result, null, 2);
   },
 };
 
