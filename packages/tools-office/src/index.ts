@@ -6,7 +6,9 @@ import { createDocx } from "./docx.js";
 import { createXlsx } from "./xlsx.js";
 import { createPdf, mergePdf } from "./pdf.js";
 import { readDocument } from "./read.js";
+import { readStructure } from "./xlsxStructure.js";
 import { editDocx } from "./docxEdit.js";
+import { editXlsx } from "./xlsxEdit.js";
 import { validateDocument } from "./validate.js";
 import { listDocThemes, loadWorkspaceDocTheme } from "./theme.js";
 
@@ -37,7 +39,7 @@ export const listThemes: Tool = {
   },
 };
 
-export { createPptx, createDocx, createXlsx, createPdf, mergePdf, readDocument, editDocx, validateDocument };
+export { createPptx, createDocx, createXlsx, createPdf, mergePdf, readDocument, readStructure, editDocx, editXlsx, validateDocument };
 
 export const officeTools: Tool[] = [
   createPptx,
@@ -46,7 +48,9 @@ export const officeTools: Tool[] = [
   createPdf,
   mergePdf,
   readDocument,
+  readStructure,
   editDocx,
+  editXlsx,
   validateDocument,
   listThemes,
 ];
