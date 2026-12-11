@@ -84,7 +84,7 @@ export function resolveInsideSync(root: string, rel: string): string {
   const segs = rel.split(/[\\/]+/);
   if (segs.some((s) => s === "..")) throw bad(`Path escapes the skill directory: ${rel.slice(0, 100)}`);
   const realRoot = realpathSync.native(root);
-  const lexical = resolve(realRoot, rel);
+  const lexical = resolve(realRoot, rel.replace(/\\/g, "/"));
   const inside = (p: string) => { const r = relative(realRoot, p); return r === "" || (!isAbsolute(r) && r !== ".." && !r.startsWith(".." + sep) && !r.startsWith("../")); };
   if (!inside(lexical)) throw bad(`Path escapes the skill directory: ${rel.slice(0, 100)}`);
   let real: string;

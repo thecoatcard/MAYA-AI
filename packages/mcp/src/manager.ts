@@ -8,7 +8,7 @@ import {
   DEFAULTS, MCP_LIMITS, addServer, entryHash, configPaths, entryVars, loadConfig, maskEntry, parseDotenv, removeServer, resolveEntry, transportOf,
   looksSecretName, type LoadedConfig, type MaskedEntry, type McpEntry, type McpScope, type McpSource, type RawServer, type Transport,
 } from "./config.js";
-import { SdkConnection, type ConnectionFactory, type McpConnection, type RawTool } from "./connection.js";
+import { SdkConnection, listTreePids, type ConnectionFactory, type McpConnection, type RawTool } from "./connection.js";
 import { TOOL_PREFIX, exposedNames, globMatch } from "./names.js";
 import { clip, formatContent, frameResult, shortError } from "./result.js";
 import { sanitizeSchema } from "./schema.js";
@@ -563,7 +563,7 @@ export class McpManager {
       if (!pid) continue;
       try {
         if (process.platform === "win32") spawnSync("taskkill", ["/T", "/F", "/PID", String(pid)], { stdio: "ignore", windowsHide: true, timeout: 3000 });
-        else process.kill(pid, "SIGKILL");
+        else for (const p of listTreePids(pid)) { try { process.kill(p, "SIGKILL"); } catch { /* already gone */ } }
       } catch { /* already gone */ }
     }
   }
