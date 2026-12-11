@@ -107,3 +107,16 @@ export function saveWorkspaceMode(cwd: string, mode: PermissionMode): boolean {
     return true;
   } catch { return false; }
 }
+
+/** Whether the user has explicitly trusted this workspace (default: false). */
+export function loadWorkspaceTrust(cwd: string): boolean {
+  return readSettings(cwd).trusted === true;
+}
+
+/** Persist explicit workspace trust in <cwd>/.coatcard/settings.json. */
+export function saveWorkspaceTrust(cwd: string, trusted: boolean): boolean {
+  try {
+    atomicWriteJsonSync(settingsFile(cwd), { ...readSettings(cwd), trusted: !!trusted });
+    return true;
+  } catch { return false; }
+}

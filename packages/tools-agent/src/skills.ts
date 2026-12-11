@@ -13,6 +13,7 @@ export function makeSkillTools(skills: SkillManager): Tool[] {
     schema: z.object({ name: z.string().min(1).max(100), file: z.string().min(1).max(300).optional() }),
     async run({ name, file }, ctx) {
       const r = skills.load(ctx.cwd, name, { file, by: "model" });
+      ctx.markUntrusted?.("skill");
       return redactSecrets(r.text);
     },
   };

@@ -3,7 +3,7 @@ import { createReadStream } from "node:fs";
 import { glob, mkdir, open, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
-import type { Tool } from "@coatcard/core";
+import { isInsideWorkspace, type Tool } from "@coatcard/core";
 import { redactSecrets, resolveInside, isSensitivePath } from "./safety.js";
 import { classifyCommand } from "./classify.js";
 import { executeCommand, formatResult, getSession, MAX_OUTPUT, relCwd, shellInfo, workspaceKey, buildEnv, type ExecResult, type ShellKind } from "./shell.js";
@@ -74,11 +74,13 @@ const readFileTool: Tool = {
     limit: z.number().int().min(1).optional(),
     line_numbers: z.boolean().optional(),
   }),
-  async run({ path, offset, limit, line_numbers }, { cwd }) {
+  async run({ path, offset, limit, line_numbers }, ctx) {
+    const { cwd } = ctx;
     const abs = await resolveInside(cwd, path);
     denySensitive(abs);
     const st = await stat(abs);
     if (!st.isFile()) throw new Error(`Not a regular file: ${path}`);
+    if (!ctx.trustedWorkspace) ctx.markUntrusted?.("read_file");
     if (offset !== undefined || limit !== undefined || line_numbers) return readRange(abs, path, offset ?? 1, limit, !!line_numbers);
     const fh = await open(abs, "r");
     try {
@@ -153,9 +155,11 @@ const grepTool: Tool = {
     ignore_case: z.boolean().optional(),
     max_results: z.number().int().min(1).max(500).optional(),
   }),
-  async run({ pattern, path, glob: g, ignore_case, max_results }, { cwd }) {
+  async run({ pattern, path, glob: g, ignore_case, max_results }, ctx) {
+    const { cwd } = ctx;
     const target = await resolveInside(cwd, path ?? ".");
     if (isSensitivePath(target)) denySensitive(target);
+    if (!ctx.trustedWorkspace) ctx.markUntrusted?.("grep");
     return grepFiles({ pattern, target, cwd, glob: g, ignoreCase: ignore_case, maxResults: max_results ?? 100 });
   },
 };
@@ -237,14 +241,51 @@ export async function runInSession(
 function describeBash(): string {
   const s = shellInfo();
   return (
-    `Run a shell command in the workspace. Shell on this machine: ${s.name}. ${s.hint} ` +
-    `The session persists: the working directory (cd) and simple env var changes carry over between calls; results end with [exit N in Ns] and [cwd: ...]. ` +
-    `stdin is closed, so commands must NOT be interactive: pass non-interactive flags (--yes, -y, --no-input, --force) instead of waiting for a prompt. ` +
-    `Default ${DEFAULT_TIMEOUT_S}s timeout (timeout_seconds, max ${MAX_TIMEOUT_S}); the whole process tree is killed on timeout. ` +
-    `Output is ANSI-free, secrets are redacted, and anything over ${MAX_OUTPUT} chars keeps the head and tail. ` +
-    `For dev servers, watchers or long builds set run_in_background=true: it returns a job id plus the first ~2 s of output; then use bash_output / bash_jobs / bash_kill. ` +
-    `Credentials (API keys, tokens, passwords) are NOT available in the environment. Prefer read_file/grep/glob over cat/grep/find for reading code.`
+    `Run a shell command in the workspace (${s.name}; persistent cwd/env). ${s.hint} ` +
+    `Non-interactive only (stdin is closed; pass --yes/-y/--force). ` +
+    `Timeout: ${DEFAULT_TIMEOUT_S}s default (max ${MAX_TIMEOUT_S}s). ` +
+    `Use run_in_background=true for servers/watchers/long builds (then bash_output/bash_jobs/bash_kill). ` +
+    `Secrets are scrubbed from env and output (${MAX_OUTPUT} char cap). Prefer read_file/grep/glob over shell equivalents.`
   );
+}
+
+const NETWORK_OR_REMOTE_RE = /\b(curl|wget|fetch|irm|iwr|invoke-webrequest|invoke-restmethod|nc|ncat|ssh|scp|sftp|ftp|telnet)\b|https?:\/\//i;
+const OUTSIDE_PATH_RE = /(?:^|[\s"'`=(])(?:\.\.(?:[\\/]|$)|~(?:[\\/]|$)|\/(?:etc|usr|var|tmp|home|root|opt|proc|sys|mnt|Users|Windows|Program\s))/i;
+const SAFE_TEST_RUNNER_RE = /^(?:(?:npm|pnpm|yarn)\s+(?:test|run\s+(?:test|typecheck|lint|check)|exec\s+(?:vitest|tsc))|(?:npx|pnpx)\s+(?:vitest|tsc)|(?:vitest|tsc|pytest)|python3?\s+-m\s+pytest)\b/i;
+
+function hasOutsideWorkspacePath(command: string, cwd: string): boolean {
+  if (OUTSIDE_PATH_RE.test(command)) return true;
+  const winPaths = command.match(/(?:[a-zA-Z]:[\\/]|\\\\)[^\s"'`]+/g);
+  if (winPaths) {
+    for (const wp of winPaths) {
+      if (!isInsideWorkspace(cwd, wp)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * In an untrusted workspace, any shell command taints the session.
+ * In a trusted workspace, read-only commands and local test/typecheck runners
+ * (without network access or outside-workspace paths) do not taint.
+ */
+export function shouldBashTaint(command: string, cwd: string, trustedWorkspace?: boolean): boolean {
+  if (!trustedWorkspace) return true;
+  const trimmed = command.trim();
+  if (!trimmed) return true;
+  if (NETWORK_OR_REMOTE_RE.test(trimmed) || hasOutsideWorkspacePath(trimmed, cwd)) return true;
+  const cls = classifyCommand(trimmed);
+  if (cls.risk === "read") return false;
+  if (!cls.compound) {
+    if (SAFE_TEST_RUNNER_RE.test(trimmed)) return false;
+    if (/^node\s+/i.test(trimmed) && !/\s(?:-e|--eval|-p|--print)\b/i.test(trimmed)) {
+      const m = /^node\s+(?:--test\s+)?([^\s"'`]+)/i.exec(trimmed);
+      if (!m || !m[1].startsWith("-") || m[1] === "--test") {
+        if (!m || m[1] === "--test" || !hasOutsideWorkspacePath(m[1], cwd)) return false;
+      }
+    }
+  }
+  return true;
 }
 
 const bashTool: Tool = {
@@ -261,6 +302,7 @@ const bashTool: Tool = {
     return run_in_background && c.risk === "read" ? "write" : c.risk;
   },
   async run({ command, timeout_seconds, run_in_background }, ctx) {
+    if (shouldBashTaint(command, ctx.cwd, ctx.trustedWorkspace)) ctx.markUntrusted?.("bash");
     if (run_in_background) {
       const info = await startJob(command, { workspace: ctx.cwd });
       await waitForStart(info.id);
@@ -293,9 +335,11 @@ const bashOutputTool: Tool = {
     "pass `since` (a cursor from a previous result) to re-read from there. Also reports status and exit code.",
   risk: "read",
   schema: z.object({ job_id: z.string(), since: z.number().int().min(0).optional() }),
-  async run({ job_id, since }, { cwd }) {
+  async run({ job_id, since }, ctx) {
+    const { cwd } = ctx;
     const out = jobOutput(job_id, since, await workspaceKey(cwd));
     if (!out) throw new Error(`Unknown job: ${job_id} (see bash_jobs)`);
+    if (shouldBashTaint(out.command, cwd, ctx.trustedWorkspace)) ctx.markUntrusted?.("bash");
     return [
       out.dropped ? `[${out.dropped} chars of older output were dropped from the 1 MB buffer]` : "",
       out.text.replace(/\s+$/, "") || "(no new output)",

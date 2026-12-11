@@ -56,7 +56,7 @@ function EditorContent() {
     <>
       <KeepMounted active={wb.page === "chat"} className="editor-chat">
         <ErrorBoundary scope="page" name="Chat">
-        <ChatView chat={chat} mode={mode} jobs={jobs} checkpoints={checkpoints} workspaceName={ws.workspace?.name} onManage={wb.openWorkspace} onNewConversation={wb.newConversation} hidden={wb.page !== "chat"}
+        <ChatView chat={chat} mode={mode} jobs={jobs} checkpoints={checkpoints} workspaceName={ws.workspace?.name} workspaceTrusted={ws.workspace?.trusted} onToggleTrust={(t) => void ws.setWorkspaceTrust(t)} onManage={wb.openWorkspace} onNewConversation={wb.newConversation} hidden={wb.page !== "chat"}
           voiceOn={voice.voiceOn} voiceLive={voice.live} voiceTalking={voice.talking && !voice.muted} onToggleVoice={() => void voice.toggleVoice()} muted={voice.muted} onToggleMute={voice.toggleMute} onRunTask={wb.runTask} />
         </ErrorBoundary>
       </KeepMounted>

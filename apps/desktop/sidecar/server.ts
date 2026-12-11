@@ -1,7 +1,7 @@
 // Node sidecar: newline-delimited JSON-RPC over stdio. Owns all secrets.
 import { createInterface } from "node:readline";
 import { existsSync } from "node:fs";
-import { Agent, MemoryStore, Permissions, RuleStore, SkillManager, AgentManager, desktopMemoryDir, buildSystemPrompt, cachedProjectContext, loadProjectInstructions, modeNote, type ModeController } from "@coatcard/core";
+import { Agent, MemoryStore, Permissions, RuleStore, SkillManager, AgentManager, desktopMemoryDir, buildSystemPrompt, cachedProjectContext, loadProjectInstructions, loadWorkspaceTrust, modeNote, type ModeController } from "@coatcard/core";
 import { geminiPoolFromEnv, prewarm } from "@coatcard/models";
 import { redactSecrets } from "@coatcard/tools-fs";
 import { DECISION_GUIDANCE, MEMORY_GUIDANCE } from "@coatcard/tools-agent";
@@ -32,7 +32,7 @@ const workspace = new Workspace({ cwd: process.env.COATCARD_CWD ?? process.cwd()
  * Stable text first, dynamic (project instructions, task hint) last: keeps the cacheable prefix byte-identical.
  */
 const systemFor = (cwd: string, modes: ModeController, extra = "") => () =>
-  buildSystemPrompt({ cwd, persona: "a careful, concise voice-first software and office assistant", guidance: [DECISION_GUIDANCE, MEMORY_GUIDANCE], dynamic: [loadProjectInstructions(cwd), cachedProjectContext(cwd), modeNote(modes.get()), userMemory.promptBlock(), skills.catalogue(cwd), agents.catalogue(cwd), webGuidance(), extra] });
+  buildSystemPrompt({ cwd, persona: "a careful, concise voice-first software and office assistant", guidance: [DECISION_GUIDANCE, MEMORY_GUIDANCE], dynamic: [loadProjectInstructions(cwd, { trusted: loadWorkspaceTrust(cwd) }), cachedProjectContext(cwd), modeNote(modes.get()), userMemory.promptBlock(), skills.catalogue(cwd), agents.catalogue(cwd), webGuidance(), extra] });
 
 const TASK_HINT = "You are running as an autonomous background task: work independently, use todo_write for multi-step work, and finish with a concise report of what you did and where any files are.";
 
@@ -59,7 +59,9 @@ const deps: Deps = {
   probes: realProbes(() => workspace.cwd),
   makeAgent({ ask, askUser, showPreview, cwd, modes, reviewPlan, checkpoints, onText, onDelta, onTool, onToolStart, onToolEnd, onThought, onUsage, onTodos, onOutput, thinking, onAgentStep }) {
     const model = geminiPoolFromEnv();
-    const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd });
+    const trustedWorkspace = loadWorkspaceTrust(cwd);
+    const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd, trustedWorkspace });
+    if (!trustedWorkspace && loadProjectInstructions(cwd)) permissions.markTainted("project_instructions");
     const base = systemFor(cwd, modes);
     return new Agent({
       model,
@@ -82,7 +84,9 @@ const deps: Deps = {
   },
   makeTaskAgent({ taskId, ask, askUser, showPreview, reviewPlan, cwd, modes, checkpoints, onTool, onToolStart, onToolEnd, onText, onDelta, onTodos, onOutput, onAgentStep }) {
     const model = geminiPoolFromEnv();
-    const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd });
+    const trustedWorkspace = loadWorkspaceTrust(cwd);
+    const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd, trustedWorkspace });
+    if (!trustedWorkspace && loadProjectInstructions(cwd)) permissions.markTainted("project_instructions");
     const taskSystem = systemFor(cwd, modes, TASK_HINT);
     return new Agent({
       model,
@@ -105,7 +109,9 @@ const deps: Deps = {
     const { LiveSession, liveOptionsFromEnv } = await import("@coatcard/voice");
     const model = geminiPoolFromEnv();
     // Apply the selected mode. Calls that need approval still use an on-screen card.
-    const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd });
+    const trustedWorkspace = loadWorkspaceTrust(cwd);
+    const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd, trustedWorkspace });
+    if (!trustedWorkspace && loadProjectInstructions(cwd)) permissions.markTainted("project_instructions");
     return LiveSession.start({
       ...liveOptionsFromEnv(),
       system: systemFor(cwd, modes)(),

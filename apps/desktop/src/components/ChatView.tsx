@@ -25,7 +25,7 @@ interface Props {
   mode: ReturnType<typeof useMode>;
   jobs: ReturnType<typeof useJobs>;
   checkpoints: ReturnType<typeof useCheckpoints>;
-  workspaceName?: string; onManage: () => void;
+  workspaceName?: string; workspaceTrusted?: boolean; onToggleTrust?: (trusted: boolean) => void; onManage: () => void;
   onNewConversation: () => void;
   voiceOn: boolean; voiceLive: boolean; voiceTalking: boolean; onToggleVoice: () => void; muted: boolean; onToggleMute: () => void;
   onRunTask: (text: string, images?: PendingImage[]) => void;
@@ -33,7 +33,7 @@ interface Props {
   hidden?: boolean;
 }
 
-export function ChatView({ chat, mode, jobs, checkpoints, workspaceName, onManage, onNewConversation, voiceOn, voiceLive, voiceTalking, onToggleVoice, muted, onToggleMute, onRunTask, hidden = false }: Props) {
+export function ChatView({ chat, mode, jobs, checkpoints, workspaceName, workspaceTrusted, onToggleTrust, onManage, onNewConversation, voiceOn, voiceLive, voiceTalking, onToggleVoice, muted, onToggleMute, onRunTask, hidden = false }: Props) {
   const [draft, setDraft] = useState("");
   const [undoing, setUndoing] = useState(false);
   const history = useMemo(() => userHistory(chat.items.flatMap((i) => (i.kind === "msg" && i.role === "user" && i.via !== "voice" ? [i.text] : []))), [chat.items]);
@@ -57,12 +57,14 @@ export function ChatView({ chat, mode, jobs, checkpoints, workspaceName, onManag
   const interrupts = !!plan || chat.perms.length > 0;
   const toolbar = (
     <ModeBar mode={mode.mode} pending={mode.pending} onSet={(m) => void mode.setMode(m)} modeSupported={!mode.unsupported}
+      workspaceTrusted={workspaceTrusted} onToggleTrust={onToggleTrust}
       jobs={jobs} cps={checkpoints} busy={chat.busy} onNotice={chat.notice} />
   );
+  const taintLabel = chat.taintReasons.length ? `Protected · ${chat.taintReasons.join(", ")}` : "Protected";
   return (
     <OutputsContext.Provider value={chat.outputs}>
       <section className="chat" aria-label="Chat" data-mode={mode.mode}>
-        <PageToolbar title={chat.title} actions={<><span className="mode" aria-label="Mode">{voiceOn ? "Voice" : "Text"}</span><Button variant="primary" size="sm" onClick={onNewConversation}><PlusIcon size={16} /> New conversation</Button></>} />
+        <PageToolbar title={chat.title} actions={<>{chat.tainted && <span className="mode" role="status" aria-label="Session protection status" title={taintLabel}>{taintLabel}</span>}<span className="mode" aria-label="Mode">{voiceOn ? "Voice" : "Text"}</span><Button variant="primary" size="sm" onClick={onNewConversation}><PlusIcon size={16} /> New conversation</Button></>} />
         {empty ? <EmptyState onPick={(t) => setDraft(t)} workspaceName={workspaceName} onManage={onManage} /> : <MessageList items={shown.items} turns={shown.turns} busy={chat.busy} onRegenerate={chat.regenerate} questions={shown.questions} onAnswerQuestion={chat.answerQuestion} />}
         <div className="dock">
           {interrupts && (

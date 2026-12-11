@@ -1,7 +1,8 @@
+import { isAbsolute, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 import type { Risk, Tool, ToolContext, ToolPreview } from "./types.js";
 import { PLAN_BLOCKED_MESSAGE, type ModeController } from "./modes.js";
-import { commandPrefix, isInsideWorkspace, matchesPrefix, validPrefix, type RuleStore } from "./rules.js";
+import { commandPrefix, isInsideWorkspace, matchesPrefix, realOfExisting, validPrefix, type RuleStore } from "./rules.js";
 
 /** allow-prefix: (shell tools only) approve this call and remember its command prefix (first 1-2 words) for this workspace. */
 export type Decision = "allow" | "allow-always" | "allow-prefix" | "deny" | "revise";
@@ -86,9 +87,37 @@ export interface PermissionsOptions {
   rules?: RuleStore;
   /** Workspace root used for the "inside the workspace" check and riskFor contexts. */
   cwd?: string;
+  /** Whether this workspace was explicitly trusted by the user (default: false). */
+  trustedWorkspace?: boolean;
 }
 
 type Eval = { action: "auto"; by?: ApprovedBy } | { action: "block"; message: string } | { action: "ask" };
+
+const SENSITIVE_TAINTED_FILENAMES = new Set([
+  "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", ".npmrc",
+  "coatcard.md", "agent.md", "agents.md", "claude.md",
+]);
+
+function isSensitiveTaintedPath(root: string, p: string): boolean {
+  const rootAbs = resolve(root);
+  const abs = isAbsolute(p) ? resolve(p) : resolve(rootAbs, p);
+  const checkRel = (r: string, a: string): boolean => {
+    const rel = relative(r, a).split(sep).join("/").toLowerCase();
+    if (!rel || rel === ".." || rel.startsWith("../") || isAbsolute(rel)) return true;
+    const parts = rel.split("/").filter(Boolean);
+    const base = parts[parts.length - 1] ?? "";
+    if (SENSITIVE_TAINTED_FILENAMES.has(base)) return true;
+    if (/(^|\/)\.git\/hooks(\/|$)/.test(rel)) return true;
+    if (/(^|\/)\.husky(\/|$)/.test(rel)) return true;
+    if (/(^|\/)\.github\/workflows(\/|$)/.test(rel)) return true;
+    if (/(^|\/)\.(coatcard|claude|vscode)(\/|$)/.test(rel)) return true;
+    if (/(^|\/)skills(\/|$)/.test(rel)) return true;
+    return false;
+  };
+  if (checkRel(rootAbs, abs)) return true;
+  if (checkRel(realOfExisting(rootAbs), realOfExisting(abs))) return true;
+  return false;
+}
 
 /**
  * Allow-all approves every tool call. Plan mode permits reads only. Other modes apply `autoRisks`,
@@ -97,6 +126,10 @@ type Eval = { action: "auto"; by?: ApprovedBy } | { action: "block"; message: st
 export class Permissions {
   private always = new Set<string>();
   private prefixes = new Set<string>();
+  private _tainted = false;
+  private _taintReasons: string[] = [];
+  private _trustedWorkspace: boolean;
+  private taintListeners = new Set<(tainted: boolean, reasons: string[]) => void>();
   readonly modes?: ModeController;
   readonly rules?: RuleStore;
   readonly cwd?: string;
@@ -104,11 +137,63 @@ export class Permissions {
     this.modes = opts.modes;
     this.rules = opts.rules;
     this.cwd = opts.cwd;
+    this._trustedWorkspace = !!opts.trustedWorkspace;
+  }
+
+  private emitTaint(): void {
+    const reasons = [...this._taintReasons];
+    for (const l of [...this.taintListeners]) {
+      try { l(this._tainted, reasons); } catch { /* listener must not break permissions */ }
+    }
+  }
+
+  /** Whether this workspace is explicitly trusted (default: false). */
+  get trustedWorkspace(): boolean { return this._trustedWorkspace; }
+  setTrustedWorkspace(trusted: boolean): void { this._trustedWorkspace = !!trusted; }
+
+  /** Whether this session has been tainted by untrusted content. */
+  get tainted(): boolean { return this._tainted; }
+  isTainted(): boolean { return this._tainted; }
+  getTaintReasons(): string[] { return [...this._taintReasons]; }
+  subscribeTaint(fn: (tainted: boolean, reasons: string[]) => void): () => void {
+    this.taintListeners.add(fn);
+    return () => { this.taintListeners.delete(fn); };
+  }
+  markTainted(reason?: string): void {
+    const wasTainted = this._tainted;
+    this._tainted = true;
+    const r = typeof reason === "string" ? reason.trim() : "";
+    const added = !!r && !this._taintReasons.includes(r);
+    if (added) this._taintReasons.push(r);
+    if (!wasTainted || added) this.emitTaint();
+  }
+  restoreTainted(v: boolean, reasons?: string[]): void {
+    const next = !!v;
+    const dedup: string[] = [];
+    if (next && Array.isArray(reasons)) {
+      for (const x of reasons) {
+        if (typeof x === "string") {
+          const t = x.trim();
+          if (t && !dedup.includes(t)) dedup.push(t);
+        }
+      }
+    }
+    const changed = this._tainted !== next || dedup.join("\0") !== this._taintReasons.join("\0");
+    this._tainted = next;
+    this._taintReasons = dedup;
+    if (changed) this.emitTaint();
   }
 
   /** A sibling sharing this one's ask/rules/cwd/autoRisks but reading its mode from `modes` (sub-agents: CappedModeController). `wrapAsk` may label the requesting agent. */
   withModes(modes: ModeController, wrapAsk?: (ask: Ask) => Ask): Permissions {
-    return new Permissions(wrapAsk ? wrapAsk(this.ask) : this.ask, [...this.autoRisks], { modes, rules: this.rules, cwd: this.cwd });
+    const child = new Permissions(wrapAsk ? wrapAsk(this.ask) : this.ask, [...this.autoRisks], {
+      modes,
+      rules: this.rules,
+      cwd: this.cwd,
+      trustedWorkspace: this._trustedWorkspace,
+    });
+    if (this._tainted) child.restoreTainted(true, this._taintReasons);
+    return child;
   }
 
   /** Current mode ("manual" without a controller). */
@@ -142,12 +227,29 @@ export class Permissions {
     return !!root && paths.every((p) => isInsideWorkspace(root, p));
   }
 
+  private requiresTaintApproval(tool: Tool, args?: unknown, ctx?: ToolContext): boolean {
+    if (isExecLike(tool.name) || tool.name === "bash_bg") return true;
+    if (tool.name === "web_search" || tool.name === "web_fetch" || tool.risk === "external" || this.riskOf(tool, args, ctx) === "external") return true;
+    if (tool.name.startsWith("mcp__") || tool.name.startsWith("composio_")) return true;
+    if (!this.insideWorkspace(tool, args, ctx)) return true;
+    const c = this.ctxFor(ctx);
+    const paths = touchedPaths(tool, args, c);
+    if (paths.length) {
+      const root = this.cwd ?? c.cwd;
+      if (!root || paths.some((p) => isSensitiveTaintedPath(root, p))) return true;
+    }
+    return false;
+  }
+
   private evaluate(tool: Tool, args?: unknown, ctx?: ToolContext): Eval {
     const mode = this.mode();
     let review = false;
     try { review = typeof tool.alwaysReview === "function" ? tool.alwaysReview(args as any, this.ctxFor(ctx)) : !!tool.alwaysReview; }
     catch { review = true; }
     if (review) return mode === "plan" ? { action: "block", message: PLAN_BLOCKED_MESSAGE } : { action: "ask" };
+    if (this._tainted && this.requiresTaintApproval(tool, args, ctx)) {
+      return mode === "plan" ? { action: "block", message: PLAN_BLOCKED_MESSAGE } : { action: "ask" };
+    }
     if (mode === "allow-all") return { action: "auto", by: "mode:allow-all" };
     const risk = this.riskOf(tool, args, ctx);
     if (mode === "plan") return risk === "read" ? { action: "auto" } : { action: "block", message: PLAN_BLOCKED_MESSAGE };

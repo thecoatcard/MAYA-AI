@@ -26,6 +26,8 @@ export interface ToolContext {
   signal?: AbortSignal;
   /** Ask the human a question and wait for the answer. Absent when nobody can answer (headless). Must resolve {cancelled:true} when abandoned. */
   ask?: (q: Question) => Promise<Answer>;
+  /** Prompt the user in-chat to connect an external app and wait for authorization. Absent when headless. */
+  connectApp?: (req: { toolkit: string; appName: string }) => Promise<{ connected: boolean; cancelled?: boolean }>;
   /** Show a rendered preview (e.g. an email) to the user, when the host supports it. Fire-and-forget. */
   showPreview?: (p: ToolPreview) => void;
   /** Live output streaming from long-running tools (e.g. bash). Fire-and-forget; hosts may drop chunks. */
@@ -34,6 +36,10 @@ export interface ToolContext {
   /** Snapshot paths before modification. May reject when a snapshot is incomplete so the Agent can report that undo is unavailable. */
   checkpoint?: (paths: string[]) => Promise<void>;
   reviewPlan?: (plan: string) => Promise<PlanReview>;
+  /** Mark the current session/agent as tainted by untrusted content (e.g. web, email, document, MCP). */
+  markUntrusted?: (source?: string) => void;
+  /** Whether the current workspace has been explicitly trusted by the user (default: false). */
+  trustedWorkspace?: boolean;
 }
 
 export interface PlanReview {
@@ -80,6 +86,8 @@ export interface Tool<T = any> {
   jsonSchema?: Record<string, unknown>;
   /** Optional: false = effects cannot be undone by a checkpoint (UI copy only; default true for local tools). */
   undoable?: boolean;
+  /** Optional: true when this tool's output is untrusted external/document data; taints the session when run. */
+  untrusted?: boolean;
 }
 
 export type Part =

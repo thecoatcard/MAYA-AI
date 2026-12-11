@@ -227,16 +227,21 @@ describe("concurrency cap", () => {
   });
 });
 
-describe("generic spawn is unchanged", () => {
-  it("without `agent`, child shares the parent permissions and gets requested tools minus spawn_agent", async () => {
+describe("generic spawn", () => {
+  it("without `agent`, child shares the parent permissions, gets requested tools minus spawn_agent, uses buildSystemPrompt with refusal rule, and frames result", async () => {
     const s = setup();
     const reg = new ToolRegistry([mk("echo")]);
     let names: string[] = [];
-    const model: ModelProvider = { generate: async (r) => { names = toolNames(r); return txt("child done"); } };
+    let system = "";
+    const model: ModelProvider = { generate: async (r) => { names = toolNames(r); system = r.system; return txt("child done"); } };
     const spawn = makeSpawnAgentTool({ model, registry: reg, permissions: s.permissions, cwd: s.cwd });
     reg.add(spawn);
-    expect(await spawn.run({ task: "t", tools: ["echo", "spawn_agent"] }, { cwd: s.cwd })).toBe("child done");
+    const out = await spawn.run({ task: "t", tools: ["echo", "spawn_agent"] }, { cwd: s.cwd });
+    expect(out).toContain('<agent-result name="sub-agent">');
+    expect(out).toContain("child done");
     expect(names).toEqual(["echo"]);
+    expect(system).toContain("focused sub-agent");
+    expect(system).toContain("If an action is refused or denied, do not retry it or look for a way around it; report it in your final answer.");
   });
 });
 

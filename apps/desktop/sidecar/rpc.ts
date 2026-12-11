@@ -3,7 +3,7 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import {
-  CheckpointStore, MemoryStore, describeError, logDetail, shortDetail, type UserError, ModeController, SkillManager, PERMISSION_MODES, desktopMemoryDir, PERSISTABLE_MODES, applyPatch, formatProjectContext, loadWorkspaceMode, newSessionId, patchSchema, projectInfo, saveWorkspaceMode,
+  CheckpointStore, MemoryStore, describeError, logDetail, shortDetail, type UserError, ModeController, SkillManager, PERMISSION_MODES, desktopMemoryDir, PERSISTABLE_MODES, applyPatch, formatProjectContext, loadProjectInstructions, loadWorkspaceMode, loadWorkspaceTrust, newSessionId, patchSchema, projectInfo, saveWorkspaceMode, saveWorkspaceTrust,
   type ApprovedBy, type AskInfo, type Decision, type DecisionDetail, type Message, type PermissionMode, type PlanReview,
   IMAGE_ID, IMAGE_LIMITS, base64Chars, decodeImages, deleteAttachments, findAttachment, imageExt, imagePart, imageRefs, readAttachment, safeImageName, saveAttachment, type DecodedImage, type ImagePart,
 } from "@coatcard/core";
@@ -60,6 +60,18 @@ export interface TextAgentLike {
   /** Live conversation history (the real Agent exposes it); needed for sessions. */
   history?: Message[];
   todos?: unknown[];
+  /** Whether this agent/session has been tainted by untrusted content. */
+  tainted?: boolean;
+  /** Reasons why this agent/session was marked tainted. */
+  taintReasons?: string[];
+  /** Restore taint state (e.g. on session load) or clear on new session. */
+  restoreTainted?(tainted: boolean, reasons?: string[]): void;
+  /** Mark this agent/session as tainted by untrusted content. */
+  markTainted?(reason?: string): void;
+  /** Update workspace trust on this agent's permissions. */
+  setTrustedWorkspace?(trusted: boolean): void;
+  /** Subscribe to taint state/reason changes. */
+  subscribeTaint?(fn: (tainted: boolean, reasons: string[]) => void): () => void;
 }
 export interface AgentHandlers {
   ask: AskFn;
@@ -181,6 +193,7 @@ const schemas = {
   "chat.abort": empty,
   "workspace.get": empty,
   "workspace.set": z.object({ path: z.string().min(1).max(LIMITS.path) }),
+  "workspace.trust": z.object({ trusted: z.boolean() }),
   "sessions.list": empty,
   "sessions.new": empty,
   "sessions.load": z.object({ id: sessionId }),
@@ -326,6 +339,8 @@ export class Rpc {
   private ready?: Promise<void>;
   private offJobs?: () => void;
   private offMcp?: () => void;
+  private offTaint?: () => void;
+  private lastTaintKey = "";
 
   constructor(private deps: Deps, private emit: Emit) {
     this.workspace = deps.workspace ?? new Workspace({ cwd: process.cwd() });
@@ -490,7 +505,8 @@ export class Rpc {
   }
 
   private getAgent(): TextAgentLike {
-    return (this.agent ??= this.deps.makeAgent({
+    if (this.agent) return this.agent;
+    const a = this.deps.makeAgent({
       ask: this.askFor("text"),
       askUser: this.questions.asker("text", { turnId: () => this.turn?.id }),
       showPreview: (p) => this.emit("tool.preview", { turnId: this.turn?.id, ...previewField(p) }),
@@ -523,7 +539,16 @@ export class Rpc {
       onTodos: (todos) => this.emit("todos", { todos }),
       onOutput: (c, id) => { if (id) this.emit("tool.output", { turnId: this.turn?.id, id, stream: c.stream, text: c.text }); },
       onAgentStep: (s) => this.emit("agent.step", agentStepEvent(s, { turnId: this.turn?.id })),
-    }));
+    });
+    this.agent = a;
+    this.offTaint?.();
+    this.offTaint = a.subscribeTaint?.((tainted, reasons) => this.emitTaint(tainted, reasons));
+    if (!loadWorkspaceTrust(this.workspace.cwd) && loadProjectInstructions(this.workspace.cwd)) {
+      if (a.markTainted) a.markTainted("project_instructions");
+      else if (!a.tainted) a.restoreTainted?.(true, ["project_instructions"]);
+    }
+    this.emitTaint(!!a.tainted, a.taintReasons ?? []);
+    return a;
   }
 
   private flushText() {
@@ -534,19 +559,38 @@ export class Rpc {
     this.emit("text", { text, turnId: this.turn?.id });
   }
 
-  private emitSession() { this.emit("session", { id: this.sid ?? null, title: this.sTitle }); }
+  private emitTaint(tainted = !!this.agent?.tainted, reasons = this.agent?.taintReasons ?? []) {
+    const cleanReasons = reasons.filter((r) => typeof r === "string" && !!r.trim());
+    const key = `${tainted ? 1 : 0}:${cleanReasons.join("\0")}`;
+    if (key === this.lastTaintKey) return;
+    this.lastTaintKey = key;
+    this.emit("taint", { tainted, reasons: cleanReasons });
+  }
+  private emitSession() {
+    this.emit("session", {
+      id: this.sid ?? null,
+      title: this.sTitle,
+      ...(this.agent?.tainted
+        ? { tainted: true, taintReasons: this.agent.taintReasons ?? [] }
+        : {}),
+    });
+  }
   private newId() { return `${newSessionId()}-${randomUUID().slice(0, 4)}`; }
   private resetConversation() {
     const a = this.agent;
     if (a?.history) a.history.length = 0;
     if (a && Array.isArray(a.todos)) a.todos.length = 0;
+    a?.restoreTainted?.(false, []);
+    this.emitTaint(false, []);
     this.sid = undefined; this.sTitle = ""; this.sRenamed = false;
   }
 
   private async autosave(agent: TextAgentLike, sid: string, cwd: string, notify = false) {
     const h = agent.history;
     if (!h?.length || this.sid !== sid) return;
-    try { await this.sessions.save(cwd, sid, h); } catch (e) { this.fail(new Error(`Could not save session: ${safeMsg(e)}`)); return; }
+    try {
+      await this.sessions.save(cwd, sid, h, agent.tainted ? { tainted: true, ...(agent.taintReasons?.length ? { taintReasons: agent.taintReasons } : {}) } : undefined);
+    } catch (e) { this.fail(new Error(`Could not save session: ${safeMsg(e)}`)); return; }
     if (this.sid !== sid) return;
     if (!this.sRenamed) {
       const t = autoTitle(h);
@@ -627,6 +671,18 @@ export class Rpc {
         for (const w of prep.warnings) this.emit("notice", { level: "warn", message: redactSecrets(w).slice(0, 300) });
         this.refreshAgentIfStale();
         const agent = this.getAgent();
+        const taintReason = imageParts.length
+          ? "image"
+          : prep.mentions.some((m) => m.status === "attached" && m.kind !== "agent")
+            ? "mention"
+            : /(?:^|\n\n)Attached file [^\n]+:\n```/.test(p.text)
+              ? "attachment"
+              : undefined;
+        if (taintReason) {
+          if (agent.markTainted) agent.markTainted(taintReason);
+          else if (!agent.tainted) agent.restoreTainted?.(true, [taintReason]);
+          this.emitTaint();
+        }
         void this.flushVoiceTranscript();
         // The session is created lazily with the first message; later turns keep appending to it.
         if (!this.sid) { this.sid = this.newId(); this.sTitle = ""; this.sRenamed = false; this.emitSession(); }
@@ -651,6 +707,7 @@ export class Rpc {
           .catch((e) => { this.fail(e); })
           .finally(async () => {
             if (this.pending.size) this.denyPending("text");
+            this.emitTaint();
             await this.autosave(agent, sid, cwd);
             this.chatsInFlight--;
             this.turn = undefined;
@@ -664,12 +721,13 @@ export class Rpc {
         this.denyPending("text");
         return { ok: true };
       case "workspace.get":
-        return this.workspace.info();
+        return { ...this.workspace.info(), trusted: loadWorkspaceTrust(this.workspace.cwd) };
       case "workspace.set": {
         this.assertIdle("switch workspace");
         await this.closeConversationVoice("workspace changed");
         const info = await this.workspace.set(p.path);
         // Everything bound to the old folder is dropped: agent (tools ctx), conversation, voice context, tasks.
+        this.offTaint?.(); this.offTaint = undefined;
         this.agent = undefined;
         this.sid = undefined; this.sTitle = ""; this.sRenamed = false;
         void shutdownJobs(cwd).catch(() => {}); // background jobs belong to the folder being left
@@ -680,9 +738,18 @@ export class Rpc {
         await this.tasks.load(info.cwd);
         this.rag.open(info.cwd); // stops the previous folder's indexing first
         void this.mcp.useWorkspace(info.cwd).then(() => this.mcp.warmup()).catch(() => {}); // servers of the old folder are stopped (process trees killed)
-        this.emit("workspace", { cwd: info.cwd, name: info.name });
+        const trusted = loadWorkspaceTrust(info.cwd);
+        this.emit("workspace", { cwd: info.cwd, name: info.name, trusted });
+        this.emitTaint(false, []);
         this.emitSession();
         this.activity.push("session", `Workspace: ${info.name}`, "ok");
+        return { ...info, trusted };
+      }
+      case "workspace.trust": {
+        saveWorkspaceTrust(cwd, p.trusted);
+        this.agent?.setTrustedWorkspace?.(p.trusted);
+        const info = { ...this.workspace.info(), trusted: loadWorkspaceTrust(cwd) };
+        this.emit("workspace", { cwd: info.cwd, name: info.name, trusted: info.trusted });
         return info;
       }
       case "sessions.list":
@@ -704,6 +771,8 @@ export class Rpc {
         const agent = this.getAgent();
         if (agent.history) agent.history.splice(0, agent.history.length, ...s.history);
         if (Array.isArray(agent.todos)) agent.todos.length = 0;
+        agent.restoreTainted?.(!!s.tainted, s.taintReasons);
+        this.emitTaint(!!s.tainted, agent.taintReasons ?? s.taintReasons ?? []);
         this.sid = s.id;
         this.sRenamed = !!s.renamed;
         this.sTitle = s.renamed ? s.title : s.title.trim().slice(0, 60);
