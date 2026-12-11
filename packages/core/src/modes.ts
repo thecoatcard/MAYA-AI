@@ -1,5 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { userDataDir } from "./trust.js";
 
 /**
  * manual     read tools auto; write/exec prompt each time.
@@ -108,15 +109,72 @@ export function saveWorkspaceMode(cwd: string, mode: PermissionMode): boolean {
   } catch { return false; }
 }
 
-/** Whether the user has explicitly trusted this workspace (default: false). */
-export function loadWorkspaceTrust(cwd: string): boolean {
-  return readSettings(cwd).trusted === true;
+// ---- user-level workspace trust: <userDir>/trusted-workspaces.json ----
+
+const MAX_TRUST_BYTES = 1024 * 1024;
+const safeTrustKey = (k: string) => k !== "__proto__" && k !== "constructor" && k !== "prototype";
+
+export interface WorkspaceTrustOptions {
+  userDir?: string;
+  trustFile?: string;
+  env?: NodeJS.ProcessEnv;
 }
 
-/** Persist explicit workspace trust in <cwd>/.coatcard/settings.json. */
-export function saveWorkspaceTrust(cwd: string, trusted: boolean): boolean {
+/** Path to the user-level trusted-workspaces.json file (outside any workspace). */
+export function workspaceTrustFile(opts?: WorkspaceTrustOptions | string): string {
+  if (typeof opts === "string") return join(opts, "trusted-workspaces.json");
+  if (opts?.trustFile) return opts.trustFile;
+  return join(opts?.userDir ?? userDataDir(opts?.env), "trusted-workspaces.json");
+}
+
+function canonicalWorkspaceKey(cwd: string): string {
+  let resolved: string;
   try {
-    atomicWriteJsonSync(settingsFile(cwd), { ...readSettings(cwd), trusted: !!trusted });
+    resolved = realpathSync.native(cwd);
+  } catch {
+    resolved = resolve(cwd);
+  }
+  const normalized = resolved.replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+
+function readTrustedWorkspaces(file: string): Record<string, true> {
+  const out: Record<string, true> = Object.create(null);
+  try {
+    const t = readFileSync(file, "utf8");
+    if (t.length > MAX_TRUST_BYTES) return out;
+    const j = JSON.parse(t);
+    if (!j || typeof j !== "object" || Array.isArray(j)) return out;
+    const raw = (j as { version?: unknown; trusted?: unknown }).version === 1 &&
+      (j as { trusted?: unknown }).trusted &&
+      typeof (j as { trusted?: unknown }).trusted === "object" &&
+      !Array.isArray((j as { trusted?: unknown }).trusted)
+      ? (j as { trusted: Record<string, unknown> }).trusted
+      : {};
+    for (const [k, v] of Object.entries(raw)) {
+      if (safeTrustKey(k) && v === true) out[k] = true;
+    }
+  } catch { /* absent or corrupt */ }
+  return out;
+}
+
+/** Whether the user has explicitly trusted this workspace (stored outside the repo, default: false). */
+export function loadWorkspaceTrust(cwd: string, opts?: WorkspaceTrustOptions | string): boolean {
+  const key = canonicalWorkspaceKey(cwd);
+  if (!safeTrustKey(key)) return false;
+  return readTrustedWorkspaces(workspaceTrustFile(opts))[key] === true;
+}
+
+/** Persist explicit workspace trust in <userDir>/trusted-workspaces.json (never inside the workspace). */
+export function saveWorkspaceTrust(cwd: string, trusted: boolean, opts?: WorkspaceTrustOptions | string): boolean {
+  try {
+    const file = workspaceTrustFile(opts);
+    const key = canonicalWorkspaceKey(cwd);
+    if (!safeTrustKey(key)) return false;
+    const map = readTrustedWorkspaces(file);
+    if (trusted) map[key] = true;
+    else delete map[key];
+    atomicWriteJsonSync(file, { version: 1, trusted: map });
     return true;
   } catch { return false; }
 }

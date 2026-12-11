@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -246,14 +247,31 @@ describe("Agent + compaction + session taint survival", () => {
     expect(UNTRUSTED_NOTICE).toMatch(/COATCARD\.md/);
   });
 
-  it("persists workspace trust (off by default) alongside mode and tracks taintReasons", async () => {
-    const cwd = await mkdtemp(join(tmpdir(), "cc-trust-"));
+  it("persists workspace trust outside the workspace (off by default) and tracks taintReasons", async () => {
+    const root = await mkdtemp(join(tmpdir(), "cc-trust-"));
+    const cwd = join(root, "repo-a");
+    const otherRepo = join(root, "repo-b");
+    const userDir = join(root, "user-data");
     try {
-      expect(loadWorkspaceTrust(cwd)).toBe(false);
+      await mkdir(cwd, { recursive: true });
+      await mkdir(otherRepo, { recursive: true });
+
+      expect(loadWorkspaceTrust(cwd, { userDir })).toBe(false);
       expect(saveWorkspaceMode(cwd, "auto-edit")).toBe(true);
-      expect(saveWorkspaceTrust(cwd, true)).toBe(true);
-      expect(loadWorkspaceTrust(cwd)).toBe(true);
+      expect(saveWorkspaceTrust(cwd, true, { userDir })).toBe(true);
+      expect(loadWorkspaceTrust(cwd, { userDir })).toBe(true);
       expect(loadWorkspaceMode(cwd)).toBe("auto-edit");
+
+      // Stored in <userDir>/trusted-workspaces.json, NEVER in <cwd>/.coatcard/settings.json.
+      expect(existsSync(join(userDir, "trusted-workspaces.json"))).toBe(true);
+      const settings = JSON.parse(await readFile(join(cwd, ".coatcard", "settings.json"), "utf8"));
+      expect(settings).toEqual({ mode: "auto-edit" });
+      expect("trusted" in settings).toBe(false);
+
+      // Different repo remains untrusted; revoking trust removes it.
+      expect(loadWorkspaceTrust(otherRepo, { userDir })).toBe(false);
+      expect(saveWorkspaceTrust(cwd, false, { userDir })).toBe(true);
+      expect(loadWorkspaceTrust(cwd, { userDir })).toBe(false);
 
       const perms = new Permissions(async () => "deny", ["read"], { cwd });
       expect(perms.trustedWorkspace).toBe(false);
@@ -267,7 +285,51 @@ describe("Agent + compaction + session taint survival", () => {
       expect(perms.isTainted()).toBe(false);
       expect(perms.getTaintReasons()).toEqual([]);
     } finally {
-      await rm(cwd, { recursive: true, force: true });
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("ignores trusted:true in <cwd>/.coatcard/settings.json and keys trust to resolved real path", async () => {
+    const root = await mkdtemp(join(tmpdir(), "cc-trust-key-"));
+    const cwd = join(root, "ProjectDir");
+    const otherRepo = join(root, "OtherDir");
+    const userDir = join(root, "user-data");
+    const linkPath = join(root, "project-link");
+    try {
+      await mkdir(join(cwd, ".coatcard"), { recursive: true });
+      await mkdir(otherRepo, { recursive: true });
+
+      // Attacker-controlled repo settings.json with trusted:true must be ignored.
+      await writeFile(join(cwd, ".coatcard", "settings.json"), JSON.stringify({ mode: "auto-edit", trusted: true }));
+      expect(loadWorkspaceMode(cwd)).toBe("auto-edit");
+      expect(loadWorkspaceTrust(cwd, { userDir })).toBe(false);
+
+      // Trust via COATCARD_USER_DATA env var.
+      expect(saveWorkspaceTrust(cwd, true, { env: { ...process.env, COATCARD_USER_DATA: userDir } })).toBe(true);
+      expect(loadWorkspaceTrust(cwd, { env: { ...process.env, COATCARD_USER_DATA: userDir } })).toBe(true);
+      expect(loadWorkspaceTrust(otherRepo, { userDir })).toBe(false);
+
+      // Different-case path on win32 resolves to the same canonical key.
+      if (process.platform === "win32") {
+        expect(loadWorkspaceTrust(cwd.toLowerCase(), { userDir })).toBe(true);
+        expect(loadWorkspaceTrust(cwd.toUpperCase(), { userDir })).toBe(true);
+      }
+
+      // Symlinked/junctioned path to the same directory resolves consistently.
+      let symlinksSupported = true;
+      try {
+        await symlink(cwd, linkPath, "junction");
+      } catch (e: any) {
+        if (e?.code === "EPERM" || e?.code === "EACCES") symlinksSupported = false;
+        else throw e;
+      }
+      if (symlinksSupported) {
+        expect(loadWorkspaceTrust(linkPath, { userDir })).toBe(true);
+        expect(saveWorkspaceTrust(linkPath, false, { userDir })).toBe(true);
+        expect(loadWorkspaceTrust(cwd, { userDir })).toBe(false);
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
 
