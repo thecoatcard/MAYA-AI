@@ -4,6 +4,7 @@ import { dirname } from "node:path";
 import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFPage } from "pdf-lib";
 import type { Tool } from "@coatcard/core";
 import { inside, blockSchema, stripInlineMd, rectangular, type Block } from "./util.js";
+import { hexToRgbTuple, resolveDocTheme } from "./theme.js";
 
 /**
  * Text is rendered with the standard Helvetica/Courier fonts (WinAnsi / Latin-1 + typographic punctuation).
@@ -68,7 +69,6 @@ function hardWrap(text: string, font: PDFFont, size: number, width: number): str
 
 const PW = 595, PH = 842, M = 54;
 const INK = rgb(0.1, 0.1, 0.12);
-const ACCENT = rgb(0.12, 0.23, 0.37);
 
 export const createPdf: Tool = {
   name: "create_pdf",
@@ -85,6 +85,8 @@ export const createPdf: Tool = {
   }),
   async run({ path, blocks, title, pageNumbers }, { cwd }) {
     const abs = inside(cwd, path);
+    const docTheme = await resolveDocTheme(cwd);
+    const accentColor = rgb(...hexToRgbTuple(docTheme.colors.primary));
     const doc = await PDFDocument.create();
     const font = await doc.embedFont(StandardFonts.Helvetica);
     const bold = await doc.embedFont(StandardFonts.HelveticaBold);
@@ -111,14 +113,14 @@ export const createPdf: Tool = {
     };
     const sizes = [22, 17, 14, 12.5, 11.5, 11];
 
-    if (title) { draw(title, bold, 26, 0, undefined, ACCENT); y -= 6; page.drawLine({ start: { x: M, y }, end: { x: PW - M, y }, thickness: 1.2, color: ACCENT }); y -= 10; }
+    if (title) { draw(title, bold, 26, 0, undefined, accentColor); y -= 6; page.drawLine({ start: { x: M, y }, end: { x: PW - M, y }, thickness: 1.2, color: accentColor }); y -= 10; }
 
     for (const b of blocks as Block[]) {
       if (b.type === "heading") {
         const sz = sizes[b.level - 1] ?? 11;
         ensure(sz * 1.35 + 60); // keep with next lines
         y -= b.level <= 2 ? 10 : 6;
-        draw(b.text, bold, sz, 0, undefined, ACCENT);
+        draw(b.text, bold, sz, 0, undefined, accentColor);
         y -= 2;
       } else if (b.type === "paragraph") { draw(b.text, font, 11); y -= 6; }
       else if (b.type === "bullets") { for (const i of b.items) draw(i, font, 11, 18, "•"); y -= 6; }
@@ -161,7 +163,7 @@ export const createPdf: Tool = {
           let x = M;
           const top = y;
           wrapped.forEach((ls, i) => {
-            page.drawRectangle({ x, y: top - h, width: widths[i]!, height: h, borderColor: rgb(0.75, 0.75, 0.78), borderWidth: 0.6, color: isHeader ? ACCENT : undefined });
+            page.drawRectangle({ x, y: top - h, width: widths[i]!, height: h, borderColor: rgb(0.75, 0.75, 0.78), borderWidth: 0.6, color: isHeader ? accentColor : undefined });
             ls.forEach((l, k) => { if (l) page.drawText(l, { x: x + pad, y: top - pad - sz - k * lh + 2, size: sz, font: f, color: isHeader ? rgb(1, 1, 1) : INK }); });
             x += widths[i]!;
           });
