@@ -289,12 +289,24 @@ describe("checkpoints", () => {
   it("refuses outside-workspace, secret, internal and symlink-escaped paths", async () => {
     const cwd = tmp(); const other = tmp();
     writeFileSync(join(other, "o.txt"), "secret-ish"); writeFileSync(join(cwd, ".env"), "KEY=1");
-    try { symlinkSync(other, join(cwd, "link"), "junction"); } catch { /* may be unsupported */ }
+    let hasSymlink = false;
+    try {
+      symlinkSync(other, join(cwd, "link"), "junction");
+      hasSymlink = true;
+    } catch (e: any) {
+      if (e?.code !== "EPERM" && e?.code !== "EACCES") throw e;
+    }
     const store = new CheckpointStore(cwd);
-    await store.begin("t").snapshot([join(other, "o.txt"), "../x.txt", ".env", ".coatcard/settings.json", "link/o.txt"]);
+    const paths = [join(other, "o.txt"), "../x.txt", ".env", ".coatcard/settings.json"];
+    if (hasSymlink) paths.push("link/o.txt");
+    await store.begin("t").snapshot(paths);
     const [c] = await store.list();
     expect(c.files).toBe(0);
-    expect(c.skipped.map((s) => s.reason).sort()).toEqual(existsSync(join(cwd, "link")) ? ["outside-workspace", "outside-workspace", "outside-workspace", "secret"] : ["outside-workspace", "outside-workspace", "secret"]);
+    expect(c.skipped.map((s) => s.reason).sort()).toEqual(
+      hasSymlink
+        ? ["outside-workspace", "outside-workspace", "outside-workspace", "secret"]
+        : ["outside-workspace", "outside-workspace", "secret"],
+    );
     expect(existsSync(join(cwd, ".coatcard", "checkpoints"))).toBe(true);
     expect(await store.restore(c.id)).toEqual([]);
   });
