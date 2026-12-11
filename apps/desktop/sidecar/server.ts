@@ -11,6 +11,7 @@ import { buildRegistry } from "./registry.js";
 import { toolInfos } from "./agents.js";
 import { McpManager } from "@coatcard/mcp";
 import { realProbes } from "./probes.js";
+import { OFFICE_SKILLS_DIR } from "@coatcard/tools-office";
 import { webGuidance } from "@coatcard/tools-web";
 import { outputRedactionEnv } from "./outputRedact.js";
 import { diskSessionStore } from "./sessions.js";
@@ -38,7 +39,7 @@ const TASK_HINT = "You are running as an autonomous background task: work indepe
 
 const scope = () => rpc.sessionId;
 const userMemory = new MemoryStore(desktopMemoryDir());
-const skills = new SkillManager();
+const skills = new SkillManager({ builtinDir: OFFICE_SKILLS_DIR });
 const agents = new AgentManager();
 const mcp = new McpManager({ cwd: workspace.cwd, env: process.env });
 mcp.installExitHook(); // last resort: kill MCP server process trees if we exit without a graceful shutdown

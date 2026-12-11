@@ -463,3 +463,81 @@ describe("Claude Code skill folders are opt-in", () => {
     expect(mgr.catalogue(w.cwd)).toContain("legacy");
   });
 });
+
+describe("builtin skills, precedence & override pinning", () => {
+  function worldWithBuiltin(env?: NodeJS.ProcessEnv) {
+    const cwd = tmp(), home = tmp(), userDir = tmp(), builtinDir = tmp();
+    const mgr = new SkillManager({ home, userDir, builtinDir, ttlMs: 0, env });
+    return {
+      cwd, home, userDir, builtinDir, mgr,
+      proj: join(cwd, ".coatcard", "skills"),
+      projClaude: join(cwd, ".claude", "skills"),
+      user: join(userDir, "skills"),
+      userClaude: join(home, ".claude", "skills"),
+    };
+  }
+
+  it("loads builtin skills enabled by default without pinning, and allows user disable/enable", () => {
+    const w = worldWithBuiltin();
+    put(w.builtinDir, "docx", skillMd("docx", "Built-in DOCX skill"));
+    const s = w.mgr.get(w.cwd, "docx")!;
+    expect(s).toMatchObject({ source: "builtin", scope: "builtin", status: "enabled" });
+    expect(s.overridesBuiltin).toBeUndefined();
+    expect(w.mgr.catalogue(w.cwd)).toContain("- docx: Built-in DOCX skill");
+    expect(w.mgr.catalogue(w.cwd)).not.toContain("[OVERRIDES BUILT-IN]");
+    expect(w.mgr.load(w.cwd, "docx").text).toContain("Steps for docx");
+
+    w.mgr.disable(w.cwd, "docx");
+    expect(w.mgr.get(w.cwd, "docx")).toMatchObject({ status: "disabled", reason: "disabled by you" });
+    w.mgr.enable(w.cwd, "docx");
+    expect(w.mgr.get(w.cwd, "docx")!.status).toBe("enabled");
+  });
+
+  it("enforces project > project-claude > user > user-claude > builtin precedence", () => {
+    const w = worldWithBuiltin();
+    put(w.builtinDir, "shared", skillMd("shared", "from builtin"));
+    put(w.userClaude, "shared", skillMd("shared", "from user-claude"));
+    put(w.user, "shared", skillMd("shared", "from user"));
+    put(w.projClaude, "shared", skillMd("shared", "from project-claude"));
+    put(w.proj, "shared", skillMd("shared", "from project"));
+
+    const matches = w.mgr.list(w.cwd).filter((s) => s.name === "shared");
+    expect(matches.map((s) => [s.source, s.status])).toEqual([
+      ["project", "disabled"],
+      ["project-claude", "shadowed"],
+      ["user", "shadowed"],
+      ["user-claude", "shadowed"],
+      ["builtin", "shadowed"],
+    ]);
+    expect(matches[4].shadowedBy).toBe("project");
+  });
+
+  it("requires sha256 pinning and flags overridesBuiltin when a user or user-claude skill overrides a builtin skill", () => {
+    const w = worldWithBuiltin({ COATCARD_CLAUDE_SKILLS: "on" });
+    put(w.builtinDir, "docx", skillMd("docx", "Built-in DOCX"));
+    put(w.user, "docx", skillMd("docx", "User override DOCX"));
+    put(w.builtinDir, "xlsx", skillMd("xlsx", "Built-in XLSX"));
+    put(w.userClaude, "xlsx", skillMd("xlsx", "Claude compat override XLSX"));
+
+    const userOver = w.mgr.get(w.cwd, "docx")!;
+    expect(userOver).toMatchObject({ source: "user", scope: "user", status: "disabled", overridesBuiltin: true });
+    expect(userOver.reason).toMatch(/overrides a built-in skill/);
+    expect(() => w.mgr.load(w.cwd, "docx")).toThrow(/not enabled/);
+
+    const claudeOver = w.mgr.get(w.cwd, "xlsx")!;
+    expect(claudeOver).toMatchObject({ source: "user-claude", status: "disabled", overridesBuiltin: true });
+
+    // Refuses stale sha256
+    expect(() => w.mgr.enable(w.cwd, "docx", "0".repeat(64))).toThrow(/changed since it was shown/);
+
+    // Enabling with matching sha256 pins it and flags it in catalogue()
+    w.mgr.enable(w.cwd, "docx", userOver.sha256);
+    expect(w.mgr.get(w.cwd, "docx")!.status).toBe("enabled");
+    expect(w.mgr.catalogue(w.cwd)).toContain("- docx [OVERRIDES BUILT-IN]: User override DOCX");
+
+    // Modifying the overriding file invalidates the pin
+    writeFileSync(join(w.user, "docx", "SKILL.md"), skillMd("docx", "Tampered override"));
+    expect(w.mgr.get(w.cwd, "docx")).toMatchObject({ status: "disabled", changed: true, overridesBuiltin: true });
+    expect(() => w.mgr.load(w.cwd, "docx")).toThrow();
+  });
+});
