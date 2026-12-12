@@ -35,6 +35,10 @@ export interface SystemPromptParts {
   persona?: string;
   /** Mode note placed in the stable head so it is never dropped or demoted. */
   modeNote?: string;
+  /** Include EMAIL_GUIDANCE only when Gmail tools are registered (default: false unless toolNames includes gmail_*). */
+  includeEmailGuidance?: boolean;
+  /** Registered tool names used to derive tool-dependent guidance without drift. */
+  toolNames?: string[];
   /** Static guidance blocks (e.g. DECISION_GUIDANCE). Order is preserved. */
   guidance?: string[];
   /** Dynamic text (project instructions, memory, task/mode hints). Always placed after the stable part. */
@@ -61,13 +65,14 @@ export function buildSystemPromptBounded(
   p: SystemPromptParts,
   maxChars = MAX_SYSTEM_INSTRUCTION_CHARS,
 ): { system: string; dropped: string[] } {
+  const hasGmail = p.includeEmailGuidance ?? Boolean(p.toolNames?.some((n) => n.startsWith("gmail_")));
   const head = [
-    `You are Maya AI, ${p.persona ?? "a careful software and office assistant"}. Use tools to inspect before changing things.`,
+    `You are Maya AI, ${p.persona ?? "a careful, concise software and office assistant (keep chat replies concise; make document bodies thorough)"}. Use tools to inspect before changing things.`,
     UNTRUSTED_NOTICE,
     p.modeNote,
     RESPONSE_STYLE,
     ASK_GUIDANCE,
-    EMAIL_GUIDANCE,
+    hasGmail ? EMAIL_GUIDANCE : undefined,
     ...(p.guidance ?? []),
     `Working directory: ${p.cwd}`,
     NATIVE_FEATURES_GUIDANCE,

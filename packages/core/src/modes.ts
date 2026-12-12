@@ -29,12 +29,14 @@ export const MODE_DESCRIPTIONS: Record<PermissionMode, string> = {
 export const nextMode = (m: PermissionMode): PermissionMode => PERMISSION_MODES[(PERMISSION_MODES.indexOf(m) + 1) % PERMISSION_MODES.length];
 
 /** One-paragraph note for the dynamic tail of the system prompt (never the stable prefix). */
-export function modeNote(mode: PermissionMode): string {
+export function modeNote(mode: PermissionMode, opts?: { hasComposio?: boolean }): string {
   switch (mode) {
     case "plan":
       return "Mode: PLAN (read-only). Explore with read-only tools and codebase search (search_codebase). Ask clarifying questions with ask_user when the request is ambiguous. Do not try to write files or run modifying commands: they are refused. When you have a concrete plan, finish by calling exit_plan_mode with the plan in Markdown, and wait for the user's decision.";
     case "auto-edit":
-      return "Mode: auto-edit. File edits inside the working directory and read-only commands run without asking; Composio actions run automatically. Other external actions and commands follow their normal approval rules.";
+      return opts?.hasComposio === false
+        ? "Mode: auto-edit. File edits inside the working directory and read-only commands run without asking. External actions and other commands follow their normal approval rules."
+        : "Mode: auto-edit. File edits inside the working directory and read-only commands run without asking; Composio actions run automatically. Other external actions and commands follow their normal approval rules.";
     case "allow-all":
       return "Mode: allow-all. All tool calls are approved automatically, including external actions and destructive commands. Stay within the user's request.";
     default:

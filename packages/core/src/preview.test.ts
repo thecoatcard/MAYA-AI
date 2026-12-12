@@ -41,8 +41,9 @@ describe("Tool.preview", () => {
 
 describe("email guidance in the system prompt", () => {
   it("is in the stable prefix, byte-stable, and points at ask_user and gmail_preview", () => {
-    const a = buildSystemPrompt({ cwd: "/w", dynamic: ["AAA"] });
-    const b = buildSystemPrompt({ cwd: "/w", dynamic: ["BBB"] });
+    const a = buildSystemPrompt({ cwd: "/w", includeEmailGuidance: true, dynamic: ["AAA"] });
+    const b = buildSystemPrompt({ cwd: "/w", includeEmailGuidance: true, dynamic: ["BBB"] });
+    expect(buildSystemPrompt({ cwd: "/w" })).not.toContain(EMAIL_GUIDANCE);
     expect(a).toContain(EMAIL_GUIDANCE);
     expect(EMAIL_GUIDANCE).toMatch(/ask_user/);
     expect(EMAIL_GUIDANCE).toMatch(/gmail_preview/);

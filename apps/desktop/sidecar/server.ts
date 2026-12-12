@@ -36,10 +36,19 @@ const workspace = new Workspace({ cwd: process.env.COATCARD_CWD ?? process.cwd()
  * System prompt, rebuilt on every model call so edits to COATCARD.md (memory) apply to a running agent.
  * Stable text first, dynamic (project instructions, task hint) last: keeps the cacheable prefix byte-identical.
  */
-const systemFor = (cwd: string, modes: ModeController, extra = "", onNotice?: (msg: string) => void) => {
+const systemFor = (cwd: string, modes: ModeController, toolNames: string[], extra = "", onNotice?: (msg: string) => void) => {
   let lastDroppedKey = "";
+  const hasWeb = toolNames.some((n) => n.startsWith("web_"));
+  const hasComposio = toolNames.some((n) => n.startsWith("composio_"));
   return () => {
-    const { system, dropped } = buildSystemPromptBounded({ cwd, persona: "a careful, concise voice-first software and office assistant", modeNote: modeNote(modes.get()), guidance: [DECISION_GUIDANCE, MEMORY_GUIDANCE], dynamic: [loadProjectInstructions(cwd, { trusted: loadWorkspaceTrust(cwd) }), cachedProjectContext(cwd), userMemory.promptBlock(), skills.catalogue(cwd), agents.catalogue(cwd), webGuidance(), extra] });
+    const { system, dropped } = buildSystemPromptBounded({
+      cwd,
+      persona: "a careful, concise voice-first software and office assistant (keep chat replies concise; make document bodies thorough)",
+      modeNote: modeNote(modes.get(), { hasComposio }),
+      toolNames,
+      guidance: [DECISION_GUIDANCE, MEMORY_GUIDANCE],
+      dynamic: [loadProjectInstructions(cwd, { trusted: loadWorkspaceTrust(cwd) }), cachedProjectContext(cwd), userMemory.promptBlock(), skills.catalogue(cwd), agents.catalogue(cwd), hasWeb ? webGuidance() : undefined, extra],
+    });
     const key = dropped.join("|");
     if (dropped.length > 0 && key !== lastDroppedKey) {
       lastDroppedKey = key;
@@ -77,10 +86,11 @@ const deps: Deps = {
     const trustedWorkspace = loadWorkspaceTrust(cwd);
     const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd, trustedWorkspace });
     if (!trustedWorkspace && loadProjectInstructions(cwd)) permissions.markTainted("project_instructions");
-    const base = systemFor(cwd, modes, "", onNotice);
+    const tools = buildRegistry({ cwd, model, permissions, scope, modes, memory: userMemory, skills, agents, mcp, onAgentStep });
+    const base = systemFor(cwd, modes, tools.list().map((t) => t.name), "", onNotice);
     return new Agent({
       model,
-      tools: buildRegistry({ cwd, model, permissions, scope, modes, memory: userMemory, skills, agents, mcp, onAgentStep }),
+      tools,
       permissions,
       checkpoints,
       // "Thinking" is a real thinking budget (send option), not a system-prompt hint: the prompt stays byte-stable.
@@ -102,10 +112,11 @@ const deps: Deps = {
     const trustedWorkspace = loadWorkspaceTrust(cwd);
     const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd, trustedWorkspace });
     if (!trustedWorkspace && loadProjectInstructions(cwd)) permissions.markTainted("project_instructions");
-    const taskSystem = systemFor(cwd, modes, TASK_HINT, onNotice);
+    const tools = buildRegistry({ cwd, model, permissions, scope: () => `task-${taskId}`, modes, memory: userMemory, skills, agents, mcp, onAgentStep });
+    const taskSystem = systemFor(cwd, modes, tools.list().map((t) => t.name), TASK_HINT, onNotice);
     return new Agent({
       model,
-      tools: buildRegistry({ cwd, model, permissions, scope: () => `task-${taskId}`, modes, memory: userMemory, skills, agents, mcp, onAgentStep }),
+      tools,
       permissions,
       checkpoints,
       // Rebuilt per model call (like chat) so memory and the mode note stay current while the task runs.
@@ -124,13 +135,18 @@ const deps: Deps = {
     const { LiveSession, liveOptionsFromEnv } = await import("@coatcard/voice");
     const model = geminiPoolFromEnv();
     // Apply the selected mode. Calls that need approval still use an on-screen card.
+<<<<<<< HEAD
     const trustedWorkspace = loadWorkspaceTrust(cwd);
     const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd, trustedWorkspace });
     if (!trustedWorkspace && loadProjectInstructions(cwd)) permissions.markTainted("project_instructions");
+=======
+    const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd });
+    const tools = buildRegistry({ cwd, model, permissions, scope, modes, memory: userMemory, skills, agents, mcp });
+>>>>>>> 16d9466 (feat(prompt): tool-derived guidance gating and chat-scoped persona)
     return LiveSession.start({
       ...liveOptionsFromEnv(),
-      system: systemFor(cwd, modes)(),
-      tools: buildRegistry({ cwd, model, permissions, scope, modes, memory: userMemory, skills, agents, mcp }),
+      system: systemFor(cwd, modes, tools.list().map((t) => t.name))(),
+      tools,
       permissions,
       ctx: { cwd, ask: askUser },
       events,
