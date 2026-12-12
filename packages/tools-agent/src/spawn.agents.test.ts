@@ -227,16 +227,21 @@ describe("concurrency cap", () => {
   });
 });
 
-describe("generic spawn is unchanged", () => {
-  it("without `agent`, child shares the parent permissions and gets requested tools minus spawn_agent", async () => {
+describe("generic spawn", () => {
+  it("without `agent`, child shares the parent permissions, gets requested tools minus spawn_agent, uses buildSystemPrompt with refusal rule, and frames result", async () => {
     const s = setup();
     const reg = new ToolRegistry([mk("echo")]);
     let names: string[] = [];
-    const model: ModelProvider = { generate: async (r) => { names = toolNames(r); return txt("child done"); } };
+    let system = "";
+    const model: ModelProvider = { generate: async (r) => { names = toolNames(r); system = r.system; return txt("child done"); } };
     const spawn = makeSpawnAgentTool({ model, registry: reg, permissions: s.permissions, cwd: s.cwd });
     reg.add(spawn);
-    expect(await spawn.run({ task: "t", tools: ["echo", "spawn_agent"] }, { cwd: s.cwd })).toBe("child done");
+    const out = await spawn.run({ task: "t", tools: ["echo", "spawn_agent"] }, { cwd: s.cwd });
+    expect(out).toContain('<agent-result name="sub-agent">');
+    expect(out).toContain("child done");
     expect(names).toEqual(["echo"]);
+    expect(system).toContain("focused sub-agent");
+    expect(system).toContain("If an action is refused or denied, do not retry it or look for a way around it; report it in your final answer.");
   });
 });
 
@@ -252,5 +257,24 @@ describe("list_agents", () => {
     expect(all).toContain("alpha");
     expect(all).not.toContain("hidden");
     expect(await t.run({ query: "bet" }, { cwd: s.cwd })).toBe("- beta: Does beta.");
+  });
+});
+
+describe("sub-agent toolNames guidance gating", () => {
+  it("passes child toolNames to buildSystemPrompt so gmail_* sub-agents get EMAIL_GUIDANCE and others do not", async () => {
+    const s = setup();
+    s.put("mailer", "tools: [gmail_send, gmail_preview]\n", "Do mailer.");
+    s.put("reader", "tools: [echo]\n", "Do reader.");
+
+    const reg = new ToolRegistry([mk("echo"), mk("gmail_send"), mk("gmail_preview")]);
+    let seenSys = "";
+    const model: ModelProvider = { generate: async (r) => { seenSys = r.system ?? ""; return txt("ok"); } };
+    const spawn = makeSpawnAgentTool({ model, registry: reg, permissions: s.permissions, cwd: s.cwd, agents: s.agents });
+
+    await spawn.run({ agent: "mailer", task: "send" }, { cwd: s.cwd });
+    expect(seenSys).toContain("gmail_preview");
+
+    await spawn.run({ agent: "reader", task: "read" }, { cwd: s.cwd });
+    expect(seenSys).not.toContain("gmail_preview");
   });
 });

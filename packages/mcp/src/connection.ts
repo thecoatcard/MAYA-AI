@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -40,10 +40,35 @@ export function withTimeout<T>(p: Promise<T>, ms: number, what: string, signal?:
   });
 }
 
+/** Collect descendant PIDs (deepest first) plus `pid` itself on POSIX using `ps`. */
+export function listTreePids(pid: number | undefined): number[] {
+  if (!pid || pid <= 0 || process.platform === "win32") return pid && pid > 0 ? [pid] : [];
+  const res = spawnSync("ps", ["-eo", "pid=,ppid="], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 2000 });
+  if (res.status !== 0 || !res.stdout) return [pid];
+  const children = new Map<number, number[]>();
+  for (const line of res.stdout.split(/\r?\n/)) {
+    const m = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
+    if (!m) continue;
+    const p = Number(m[1]);
+    const pp = Number(m[2]);
+    let arr = children.get(pp);
+    if (!arr) { arr = []; children.set(pp, arr); }
+    arr.push(p);
+  }
+  const seen = new Set<number>([pid]);
+  const bfs = [pid];
+  for (let i = 0; i < bfs.length; i++) {
+    for (const c of children.get(bfs[i]) ?? []) {
+      if (!seen.has(c)) { seen.add(c); bfs.push(c); }
+    }
+  }
+  return bfs.reverse();
+}
+
 /** Kill a process and its children. Windows: taskkill /T /F (npx leaves grandchildren). Elsewhere: SIGTERM, SIGKILL after 3 s. */
-export function killTree(pid: number | undefined): Promise<void> {
-  if (!pid || pid <= 0) return Promise.resolve();
+export function killTree(pid: number | undefined, extraPids: number[] = []): Promise<void> {
   if (process.platform === "win32") {
+    if (!pid || pid <= 0) return Promise.resolve();
     return new Promise((resolve) => {
       try {
         const p = spawn("taskkill", ["/T", "/F", "/PID", String(pid)], { stdio: "ignore", windowsHide: true });
@@ -52,8 +77,16 @@ export function killTree(pid: number | undefined): Promise<void> {
       } catch { resolve(); }
     });
   }
-  try { process.kill(pid, "SIGTERM"); } catch { return Promise.resolve(); }
-  const t = setTimeout(() => { try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } }, 3000);
+  const targets = [...new Set([...listTreePids(pid), ...extraPids])].filter((p) => p > 0);
+  if (!targets.length) return Promise.resolve();
+  let signaled = false;
+  for (const p of targets) {
+    try { process.kill(p, "SIGTERM"); signaled = true; } catch { /* already gone */ }
+  }
+  if (!signaled) return Promise.resolve();
+  const t = setTimeout(() => {
+    for (const p of targets) { try { process.kill(p, "SIGKILL"); } catch { /* gone */ } }
+  }, 3000);
   t.unref?.();
   return Promise.resolve();
 }
@@ -152,9 +185,11 @@ export class SdkConnection implements McpConnection {
     const pid = this.pid ?? (this.transport instanceof StdioClientTransport ? this.transport.pid ?? undefined : undefined);
     this.closed = true;
     const win = process.platform === "win32";
+    // Snapshot descendants before client.close() closes stdin and causes the server to exit, reparenting children to PID 1.
+    const tree = !win && pid ? listTreePids(pid) : [];
     if (win) await killTree(pid);
     try { await withTimeout(this.client?.close() ?? Promise.resolve(), 4000, "closing"); } catch { /* ignore */ }
-    if (!win) await killTree(pid);
+    if (!win) await killTree(pid, tree);
     this.client = undefined;
   }
 }

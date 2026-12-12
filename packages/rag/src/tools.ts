@@ -111,6 +111,7 @@ export function ragTools(opts: RagToolsOptions = {}): Tool[] {
       language: z.string().optional().describe("Only this language, e.g. typescript, python, markdown"),
     }),
     async run(a, ctx) {
+      if (!ctx.trustedWorkspace) ctx.markUntrusted?.("search_codebase");
       if (!isOn()) return "Codebase search is turned off (COATCARD_RAG=off). Use grep / glob / read_file instead.";
       ctx.signal?.throwIfAborted();
       const bad = guardWorkspace(ctx.cwd);
@@ -152,6 +153,7 @@ export function ragTools(opts: RagToolsOptions = {}): Tool[] {
     risk: "read",
     schema: z.object({}),
     async run(_a, ctx) {
+      if (!ctx.trustedWorkspace) ctx.markUntrusted?.("index_status");
       if (!isOn()) return "search: off (COATCARD_RAG)";
       const bad = guardWorkspace(ctx.cwd);
       if (bad) return `workspace: ${ctx.cwd}\n${bad}`;

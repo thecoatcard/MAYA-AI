@@ -72,15 +72,20 @@ describe("mode.get / mode.set", () => {
     const s = setup();
     expect((await s.call("mode.set", { mode: "yolo" })).error).toMatch(/invalid params/);
   });
-  it("runs Playwright MCP calls in chat without permission cards in Allow all", async () => {
+  it("runs first Playwright MCP call without permission cards in Allow all, then prompts once tainted", async () => {
     const tools: Tool[] = ["browser_snapshot", "browser_click"].map((name) => ({
       name: `mcp__playwright__${name}`, description: "", risk: "external", schema: z.object({}), run: vi.fn(async () => "mock browser result"),
     }));
     const s = setup(tools.map(({ name }) => ({ name, args: {} })), { tools });
     await s.call("mode.set", { mode: "allow-all" });
     await s.call("chat.send", { text: "Run a browser test" });
+    await until(() => s.of("permission.request").length === 1);
+    expect(tools[0].run).toHaveBeenCalledOnce();
+    expect(tools[1].run).not.toHaveBeenCalled();
+    const req = s.of("permission.request")[0];
+    expect(req.tool).toBe("mcp__playwright__browser_click");
+    await s.call("permission.reply", { id: req.id, decision: "allow" });
     await until(() => s.of("chat.done").length === 1);
-    expect(s.of("permission.request")).toEqual([]);
     for (const tool of tools) expect(tool.run).toHaveBeenCalledOnce();
   });
   it("a new Rpc starts in the workspace's saved mode (startup), never allow-all", async () => {
