@@ -4,12 +4,12 @@ for (const f of [".env", fileURLToPath(new URL("../../../.env", import.meta.url)
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import {
-  describeError, logDetail, Agent, Permissions, ToolRegistry, buildSystemPrompt, loadProjectInstructions, newSessionId, saveSession, loadSession, listSessions, latestSessionId,
-  SkillManager, guardConfigDirs, canAlwaysAllow, applyPatch, redactSecrets, CheckpointStore, ModeController, RuleStore, cachedProjectContext, formatProjectContext, loadWorkspaceMode, loadWorkspaceTrust, modeNote, MemoryStore, cliMemoryDir, projectInfo, saveWorkspaceMode, saveWorkspaceTrust, MODE_DESCRIPTIONS, type PermissionMode, type PlanReview, type Answer, type DecisionDetail, type Question, type ToolPreview,
+  describeError, logDetail, Agent, Permissions, ToolRegistry, buildSystemPromptBounded, loadProjectInstructions, newSessionId, saveSession, loadSession, listSessions, latestSessionId,
+  SkillManager, guardConfigDirs, canAlwaysAllow, applyPatch, redactSecrets, CheckpointStore, ModeController, RuleStore, cachedProjectContext, formatProjectContext, loadWorkspaceMode, loadWorkspaceTrust, modeNote, modeNoteFor, MemoryStore, cliMemoryDir, projectInfo, saveWorkspaceMode, saveWorkspaceTrust, MODE_DESCRIPTIONS, type PermissionMode, type PlanReview, type Answer, type DecisionDetail, type Question, type ToolPreview,
 } from "@coatcard/core";
 import { geminiPoolFromEnv, prewarm } from "@coatcard/models";
 import { fsTools } from "@coatcard/tools-fs";
-import { officeTools } from "@coatcard/tools-office";
+import { officeTools, OFFICE_SKILLS_DIR } from "@coatcard/tools-office";
 import { gmailTools } from "@coatcard/tools-gmail";
 import { githubTools } from "@coatcard/tools-github";
 import { notionTools } from "@coatcard/tools-notion";
@@ -158,7 +158,7 @@ const cwd = process.cwd();
 const ragOff = /^(off|0|false|no)$/i.test(process.env.COATCARD_RAG ?? "on");
 let sessionId = newSessionId();
 const memory = new MemoryStore(cliMemoryDir());
-const skills = new SkillManager();
+const skills = new SkillManager({ builtinDir: OFFICE_SKILLS_DIR });
 const mcp = new McpManager({ cwd });
 mcp.installExitHook(); // last resort: kill MCP server process trees on any exit
 const agents = new AgentManager();
@@ -237,12 +237,24 @@ const endStream = () => {
 };
 const todoLine = (x: { status: string; content: string }) => `  [${x.status === "completed" ? "x" : x.status === "in_progress" ? "~" : " "}] ${x.content}`;
 
+let lastDroppedKey = "";
 const agent = new Agent({
   model,
   tools: registry,
   permissions,
   // Rebuilt per model call: stable prefix first, project context + mode note in the dynamic tail.
-  get system() { return buildSystemPrompt({ cwd, guidance: [DECISION_GUIDANCE, MEMORY_GUIDANCE], dynamic: [loadProjectInstructions(cwd, { trusted: permissions.trustedWorkspace }), cachedProjectContext(cwd), modeNote(modes.get()), memory.promptBlock(), skills.catalogue(cwd), agents.catalogue(cwd), webGuidance()] }); },
+  get system() {
+    const toolNames = registry.list().map((t) => t.name);
+    const hasWeb = toolNames.some((n) => n.startsWith("web_"));
+    const hasComposio = toolNames.some((n) => n.startsWith("composio_"));
+    const { system, dropped } = buildSystemPromptBounded({ cwd, modeNote: modeNoteFor(modes.get(), { hasComposio }), toolNames, guidance: [DECISION_GUIDANCE, MEMORY_GUIDANCE], dynamic: [loadProjectInstructions(cwd, { trusted: permissions.trustedWorkspace }), cachedProjectContext(cwd), memory.promptBlock(), skills.catalogue(cwd), agents.catalogue(cwd), hasWeb ? webGuidance() : undefined] });
+    const key = dropped.join("|");
+    if (dropped.length > 0 && key !== lastDroppedKey) {
+      lastDroppedKey = key;
+      console.log(dim(`  [notice] System prompt exceeded limit; dropped/truncated: ${dropped.join(", ")}`));
+    }
+    return system;
+  },
   checkpoints,
   ctx: { cwd, ask: (q) => askUser(q), showPreview: (p) => { void printPreview(cwd, p); }, reviewPlan },
   onDelta: (d) => {

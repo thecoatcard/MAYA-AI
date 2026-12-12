@@ -2,7 +2,7 @@ import { registerSecret, type GenerateRequest, type Message, type ModelProvider,
 
 export const DEFAULT_AIMAGIC_BASE_URL = "https://aimagicbackend.onrender.com";
 
-const MAX_SYSTEM_INSTRUCTION_CHARS = 8192;
+import { MAX_SYSTEM_INSTRUCTION_CHARS } from "@coatcard/core";
 
 export function normalizeBaseUrl(url?: string): string {
   const raw = (url ?? "").trim() || DEFAULT_AIMAGIC_BASE_URL;
@@ -231,17 +231,9 @@ function messageToParts(m: Message): any[] {
 function buildBackendPayload(req: GenerateRequest, model?: string): Record<string, unknown> {
   const history: Array<{ role: "user" | "model" | "function"; parts: any[] }> = [];
 
-  // AiMagicBackend /v1/generate & /v1/generate/stream cap systemInstruction at 8192 chars.
-  let systemInstruction: string | undefined;
+  // System prompt bounding is handled upstream by buildSystemPromptBounded().
   const sys = (req.system ?? "").trim();
-  if (sys.length > MAX_SYSTEM_INSTRUCTION_CHARS) {
-    systemInstruction = sys.slice(0, MAX_SYSTEM_INSTRUCTION_CHARS);
-    const overflow = sys.slice(MAX_SYSTEM_INSTRUCTION_CHARS);
-    history.push({ role: "user", parts: [{ text: `[Additional system context]\n${overflow}` }] });
-    history.push({ role: "model", parts: [{ text: "Understood." }] });
-  } else if (sys.length > 0) {
-    systemInstruction = sys;
-  }
+  const systemInstruction = sys.length > 0 ? sys : undefined;
 
   const msgs = req.messages ?? [];
   let lastParts: any[] = [{ text: "Continue." }];

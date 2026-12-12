@@ -1,8 +1,56 @@
+import { z } from "zod";
+import { fileURLToPath } from "node:url";
 import type { Tool } from "@coatcard/core";
 import { createPptx } from "./pptx.js";
 import { createDocx } from "./docx.js";
 import { createXlsx } from "./xlsx.js";
 import { createPdf, mergePdf } from "./pdf.js";
 import { readDocument } from "./read.js";
+import { readStructure } from "./xlsxStructure.js";
+import { editDocx } from "./docxEdit.js";
+import { editXlsx } from "./xlsxEdit.js";
+import { validateDocument } from "./validate.js";
+import { listDocThemes, loadWorkspaceDocTheme } from "./theme.js";
 
-export const officeTools: Tool[] = [createPptx, createDocx, createXlsx, createPdf, mergePdf, readDocument];
+/** Directory containing built-in Office skills (e.g. `docx/SKILL.md`). */
+export const OFFICE_SKILLS_DIR = fileURLToPath(new URL("../skills", import.meta.url));
+
+export const listThemes: Tool = {
+  name: "list_themes",
+  description: "List built-in document theme presets (coatcard-doc-theme/1) and any workspace .coatcard/theme.json override.",
+  risk: "read",
+  autoApproveInAutoEdit: true,
+  undoable: false,
+  touches: () => [],
+  schema: z.object({}),
+  async run(_args, { cwd }) {
+    let workspaceTheme = null;
+    let workspaceError: string | undefined;
+    try {
+      workspaceTheme = await loadWorkspaceDocTheme(cwd);
+    } catch (e: any) {
+      workspaceError = e?.message ?? String(e);
+    }
+    return JSON.stringify({
+      presets: listDocThemes(),
+      workspaceTheme,
+      ...(workspaceError ? { workspaceError } : {}),
+    }, null, 2);
+  },
+};
+
+export { createPptx, createDocx, createXlsx, createPdf, mergePdf, readDocument, readStructure, editDocx, editXlsx, validateDocument };
+
+export const officeTools: Tool[] = [
+  createPptx,
+  createDocx,
+  createXlsx,
+  createPdf,
+  mergePdf,
+  readDocument,
+  readStructure,
+  editDocx,
+  editXlsx,
+  validateDocument,
+  listThemes,
+];

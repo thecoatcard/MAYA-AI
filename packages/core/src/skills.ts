@@ -25,7 +25,7 @@ export const SKILL_LIMITS = {
   listResults: 50,
 } as const;
 
-export type SkillSource = "project" | "project-claude" | "user" | "user-claude";
+export type SkillSource = "project" | "project-claude" | "user" | "user-claude" | "builtin";
 export type SkillStatus = "enabled" | "disabled" | "shadowed" | "broken";
 
 export interface SkillInfo {
@@ -33,8 +33,8 @@ export interface SkillInfo {
   description: string;
   whenToUse?: string;
   source: SkillSource;
-  /** project = repo-supplied (needs enabling + hash pin); user = in the user's own directories. */
-  scope: "project" | "user";
+  /** project = repo-supplied (needs enabling + hash pin); user = in the user's own directories; builtin = shipped with Coatcard. */
+  scope: "project" | "user" | "builtin";
   dir: string;
   file: string;
   sizeBytes: number;
@@ -45,6 +45,8 @@ export interface SkillInfo {
   reason?: string;
   /** Project skill that was approved earlier but whose SKILL.md has changed since. */
   changed?: boolean;
+  /** True when a non-builtin skill has the same name as a built-in skill (requires sha256 pinning). */
+  overridesBuiltin?: boolean;
   shadowedBy?: SkillSource;
   modelInvocable: boolean;
   userInvocable: boolean;
@@ -186,12 +188,13 @@ function parseSkillText(text: string, size: number, dirName: string): Parsed {
 
 // ---------- scanning ----------
 
-interface Root { source: SkillSource; dir: string; scope: "project" | "user"; allowLinks: boolean }
+interface Root { source: SkillSource; dir: string; scope: "project" | "user" | "builtin"; allowLinks: boolean }
 
 export interface ScanOptions {
   cwd: string;
   userDir: string;
   home: string;
+  builtinDir?: string;
   trust: TrustStore;
   /** COATCARD_CLAUDE_SKILLS=on: restore auto-loading of ~/.claude/skills (user-claude). Default off: Claude Code skills need per-skill opt-in. */
   claudeCompat?: boolean;
@@ -199,13 +202,14 @@ export interface ScanOptions {
   fileCache?: Map<string, { sig: string; parsed: Parsed }>;
 }
 
-export function skillRoots(cwd: string, userDir: string, home: string): Root[] {
+export function skillRoots(cwd: string, userDir: string, home: string, builtinDir?: string): Root[] {
   const roots: Root[] = [
     { source: "project", dir: join(cwd, ".coatcard", "skills"), scope: "project", allowLinks: false },
     { source: "project-claude", dir: join(cwd, ".claude", "skills"), scope: "project", allowLinks: false },
     { source: "user", dir: join(userDir, "skills"), scope: "user", allowLinks: true },
     { source: "user-claude", dir: join(home, ".claude", "skills"), scope: "user", allowLinks: true },
   ];
+  if (builtinDir) roots.push({ source: "builtin", dir: builtinDir, scope: "builtin", allowLinks: false });
   const seen = new Set<string>();
   return roots.filter((r) => { const k = resolve(r.dir).toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true; });
 }
@@ -234,16 +238,16 @@ const claudeCompat = (s: SkillSource) => s === "project-claude" || s === "user-c
 export function claudeSkillsOn(env: NodeJS.ProcessEnv = process.env): boolean {
   return /^(on|1|true|yes)$/i.test((env.COATCARD_CLAUDE_SKILLS ?? "").trim());
 }
-/** Skills that must be reviewed and pinned (sha256 of SKILL.md) before they load: project-supplied ones, and Claude Code folders unless compat is on. */
-function needsPin(s: Pick<SkillInfo, "scope" | "source">, compatOn: boolean): boolean {
-  return s.scope === "project" || (claudeCompat(s.source) && !compatOn);
+/** Skills that must be reviewed and pinned (sha256 of SKILL.md) before they load: project-supplied ones, Claude Code folders unless compat is on, and any skill overriding a built-in skill. */
+function needsPin(s: Pick<SkillInfo, "scope" | "source" | "overridesBuiltin">, compatOn: boolean): boolean {
+  return s.scope === "project" || (claudeCompat(s.source) && !compatOn) || !!s.overridesBuiltin;
 }
 const CLAUDE_REASON = "from Claude Code folder \u2014 enable to use";
 
 export function scanSkills(o: ScanOptions): SkillScan {
   const warnings: string[] = [];
   const all: SkillInfo[] = [];
-  for (const root of skillRoots(o.cwd, o.userDir, o.home)) {
+  for (const root of skillRoots(o.cwd, o.userDir, o.home, o.builtinDir)) {
     let entries: Dirent[];
     try { entries = readdirSync(root.dir, { withFileTypes: true }); } catch { continue; }
     entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
@@ -282,6 +286,11 @@ export function scanSkills(o: ScanOptions): SkillScan {
       all.push(info);
     }
   }
+  // Any non-builtin skill sharing a name with a valid built-in skill is flagged and requires sha256 pinning.
+  const builtinNames = new Set(all.filter((s) => s.source === "builtin" && s.status !== "broken").map((s) => s.name));
+  for (const s of all) {
+    if (s.status !== "broken" && s.source !== "builtin" && builtinNames.has(s.name)) s.overridesBuiltin = true;
+  }
   // Precedence: first definition of a name wins; a broken skill never claims a name.
   const claimed = new Map<string, SkillInfo>();
   for (const s of all) {
@@ -294,7 +303,13 @@ export function scanSkills(o: ScanOptions): SkillScan {
       if (pin && pin === s.sha256) continue;
       s.status = "disabled";
       s.changed = !!pin;
-      s.reason = pin ? "SKILL.md changed since you approved it; review and enable it again" : claudeCompat(s.source) ? CLAUDE_REASON : "project skills are disabled until you enable them";
+      s.reason = pin
+        ? "SKILL.md changed since you approved it; review and enable it again"
+        : s.overridesBuiltin
+          ? "overrides a built-in skill \u2014 review and enable to use"
+          : claudeCompat(s.source)
+            ? CLAUDE_REASON
+            : "project skills are disabled until you enable them";
     } else if (o.trust.isUserDisabled("skills", s.name)) {
       s.status = "disabled";
       s.reason = "disabled by you";
@@ -328,7 +343,8 @@ export function buildCatalogue(skills: SkillInfo[]): string | undefined {
   let used = bytes(CATALOGUE_HEADER);
   for (let i = 0; i < list.length; i++) {
     if (lines.length >= SKILL_LIMITS.catalogueEntries) break;
-    const line = `- ${list[i].name}: ${advertisedDescription(list[i])}`;
+    const tag = list[i].overridesBuiltin ? " [OVERRIDES BUILT-IN]" : "";
+    const line = `- ${list[i].name}${tag}: ${advertisedDescription(list[i])}`;
     const more = list.length - i - 1 > 0;
     if (used + 1 + bytes(line) + (more ? reserve : 0) > SKILL_LIMITS.catalogueBytes) break;
     lines.push(line);
@@ -354,6 +370,8 @@ export interface SkillManagerOptions {
   home?: string;
   /** Override the user data dir (default: COATCARD_USER_DATA or ~/.coatcard). */
   userDir?: string;
+  /** Directory containing built-in skills shipped with Coatcard. */
+  builtinDir?: string;
   trust?: TrustStore;
   /** How long a scan is reused (ms). Enable/disable/rescan invalidate immediately. Default 2000. */
   ttlMs?: number;
@@ -363,6 +381,7 @@ export interface SkillManagerOptions {
 export class SkillManager {
   readonly userDir: string;
   readonly home: string;
+  readonly builtinDir?: string;
   readonly trust: TrustStore;
   private claudeCompat: boolean;
   private ttl: number;
@@ -373,6 +392,7 @@ export class SkillManager {
     const env = o.env ?? process.env;
     this.userDir = o.userDir ?? userDataDir(env);
     this.home = o.home ?? homedir();
+    this.builtinDir = o.builtinDir;
     this.trust = o.trust ?? new TrustStore(join(this.userDir, "trust.json"));
     this.ttl = o.ttlMs ?? 2000;
     this.claudeCompat = claudeSkillsOn(env);
@@ -385,7 +405,7 @@ export class SkillManager {
     const key = projectKey(cwd);
     const hit = this.scans.get(key);
     if (hit && !force && Date.now() - hit.at < this.ttl) return hit;
-    const scan = scanSkills({ cwd, userDir: this.userDir, home: this.home, trust: this.trust, claudeCompat: this.claudeCompat, fileCache: this.fileCache });
+    const scan = scanSkills({ cwd, userDir: this.userDir, home: this.home, builtinDir: this.builtinDir, trust: this.trust, claudeCompat: this.claudeCompat, fileCache: this.fileCache });
     const e = { at: Date.now(), scan, catalogue: buildCatalogue(scan.skills) };
     this.scans.set(key, e);
     if (this.scans.size > 20) this.scans.delete(this.scans.keys().next().value!);

@@ -105,6 +105,8 @@ export interface AgentHandlers {
   thinking(): boolean;
   /** A custom-agent child took a tool step (pass to buildRegistry({onAgentStep})); forwarded as `agent.step`. */
   onAgentStep?(s: ChildStepLike): void;
+  /** User-visible warning/notice emitted via sidecar `notice` event. */
+  onNotice?(message: string): void;
 }
 export interface TaskAgentHandlers {
   ask: AskFn;
@@ -128,6 +130,8 @@ export interface TaskAgentHandlers {
   onOutput?(chunk: { stream: "stdout" | "stderr"; text: string }, callId?: string): void;
   /** A custom-agent child took a tool step (forwarded as `agent.step {taskId,...}`). */
   onAgentStep?(s: ChildStepLike): void;
+  /** User-visible warning/notice emitted via sidecar `notice` event. */
+  onNotice?(message: string): void;
 }
 
 export interface Deps {
@@ -443,7 +447,7 @@ export class Rpc {
       this.tasks.noteMode(h.taskId, mode);
       if (prev === "plan" && reason === "user") this.plans.cancel("task", h.taskId); // leaving plan mode drops the pending plan card
     });
-    const handlers = { modes: ctl, checkpoints: new CheckpointStore(h.cwd), ask: this.askFor("task", h.taskId), askUser: this.questions.asker("task", { taskId: h.taskId }), showPreview: (p: unknown) => this.emit("tool.preview", { taskId: h.taskId, ...previewField(p) }), reviewPlan, cwd: h.cwd, taskId: h.taskId, onTool: h.onTool, onToolStart: h.onToolStart, onToolEnd: h.onToolEnd, onText: h.onText, onDelta: h.onDelta, onTodos: h.onTodos, onOutput: (c: { stream: "stdout" | "stderr"; text: string }, id?: string) => { if (id) this.emit("tool.output", { taskId: h.taskId, id, stream: c.stream, text: c.text }); }, onAgentStep: (s: ChildStepLike) => this.emit("agent.step", agentStepEvent(s, { taskId: h.taskId })) };
+    const handlers = { modes: ctl, checkpoints: new CheckpointStore(h.cwd), ask: this.askFor("task", h.taskId), askUser: this.questions.asker("task", { taskId: h.taskId }), showPreview: (p: unknown) => this.emit("tool.preview", { taskId: h.taskId, ...previewField(p) }), reviewPlan, cwd: h.cwd, taskId: h.taskId, onTool: h.onTool, onToolStart: h.onToolStart, onToolEnd: h.onToolEnd, onText: h.onText, onDelta: h.onDelta, onTodos: h.onTodos, onOutput: (c: { stream: "stdout" | "stderr"; text: string }, id?: string) => { if (id) this.emit("tool.output", { taskId: h.taskId, id, stream: c.stream, text: c.text }); }, onAgentStep: (s: ChildStepLike) => this.emit("agent.step", agentStepEvent(s, { taskId: h.taskId })), onNotice: (message: string) => this.emit("notice", { level: "warn", taskId: h.taskId, message: redactSecrets(message).slice(0, 300) }) };
     if (this.deps.makeTaskAgent) return this.deps.makeTaskAgent(handlers);
     return this.deps.makeAgent({ ...handlers, onThought: () => {}, onUsage: () => {}, thinking: () => false });
   }
@@ -539,6 +543,7 @@ export class Rpc {
       onTodos: (todos) => this.emit("todos", { todos }),
       onOutput: (c, id) => { if (id) this.emit("tool.output", { turnId: this.turn?.id, id, stream: c.stream, text: c.text }); },
       onAgentStep: (s) => this.emit("agent.step", agentStepEvent(s, { turnId: this.turn?.id })),
+      onNotice: (message) => this.emit("notice", { level: "warn", message: redactSecrets(message).slice(0, 300) }),
     });
     this.agent = a;
     this.offTaint?.();

@@ -7,9 +7,9 @@ import {
 } from "docx";
 import type { Tool } from "@coatcard/core";
 import { inside, blockSchema, parseInlineMd, rectangular, type Block } from "./util.js";
+import { resolveDocTheme, stripHexHash } from "./theme.js";
 
 const H = [HeadingLevel.HEADING_1, HeadingLevel.HEADING_2, HeadingLevel.HEADING_3, HeadingLevel.HEADING_4, HeadingLevel.HEADING_5, HeadingLevel.HEADING_6];
-const ACCENT = "1F3A5F";
 const GRID = { style: BorderStyle.SINGLE, size: 4, color: "BFBFBF" };
 
 /** Runs for a text with inline markdown and \n line breaks. */
@@ -45,11 +45,15 @@ export const createDocx: Tool = {
   }),
   async run({ path, blocks, title, subtitle, toc, pageNumbers, header }, { cwd }) {
     const abs = inside(cwd, path);
+    const docTheme = await resolveDocTheme(cwd);
+    const accentColor = stripHexHash(docTheme.colors.primary);
+    const bodyFont = docTheme.fonts.body;
+    const headingFont = docTheme.fonts.heading;
     const children: (Paragraph | Table | TableOfContents)[] = [];
     if (title) children.push(new Paragraph({ heading: HeadingLevel.TITLE, children: [new TextRun({ text: title })] }));
     if (subtitle) children.push(new Paragraph({ style: "Subtitle", children: [new TextRun({ text: subtitle })] }));
     if (toc) {
-      children.push(new Paragraph({ children: [new TextRun({ text: "Contents", bold: true, size: 28, color: ACCENT })], spacing: { before: 200, after: 120 } }));
+      children.push(new Paragraph({ children: [new TextRun({ text: "Contents", bold: true, size: 28, color: accentColor })], spacing: { before: 200, after: 120 } }));
       children.push(new TableOfContents("Contents", { hyperlink: true, headingStyleRange: "1-3" }));
       children.push(new Paragraph({ children: [new PageBreak()] }));
     }
@@ -79,7 +83,7 @@ export const createDocx: Tool = {
             cantSplit: true,
             children: r.map((c) => new TableCell({
               margins: { top: 60, bottom: 60, left: 100, right: 100 },
-              shading: hasHeader && ri === 0 ? { type: ShadingType.CLEAR, fill: ACCENT, color: "auto" } : ri % 2 === 0 && ri > 0 ? { type: ShadingType.CLEAR, fill: "F5F7FA", color: "auto" } : undefined,
+              shading: hasHeader && ri === 0 ? { type: ShadingType.CLEAR, fill: accentColor, color: "auto" } : ri % 2 === 0 && ri > 0 ? { type: ShadingType.CLEAR, fill: "F5F7FA", color: "auto" } : undefined,
               children: [new Paragraph({ children: runs(c, hasHeader && ri === 0 ? { bold: true, color: "FFFFFF" } : {}) })],
             })),
           })),
@@ -93,13 +97,13 @@ export const createDocx: Tool = {
       creator: "Coatcard",
       features: toc ? { updateFields: true } : undefined,
       styles: {
-        default: { document: { run: { font: "Calibri", size: 22 } } },
+        default: { document: { run: { font: bodyFont, size: 22 } } },
         paragraphStyles: [
-          { id: "Title", name: "Title", basedOn: "Normal", next: "Normal", run: { size: 52, bold: true, color: ACCENT, font: "Calibri" }, paragraph: { spacing: { after: 120 } } },
+          { id: "Title", name: "Title", basedOn: "Normal", next: "Normal", run: { size: 52, bold: true, color: accentColor, font: headingFont }, paragraph: { spacing: { after: 120 } } },
           { id: "Subtitle", name: "Subtitle", basedOn: "Normal", next: "Normal", run: { size: 28, color: "595959" }, paragraph: { spacing: { after: 240 } } },
           ...[[1, 36], [2, 30], [3, 26], [4, 24], [5, 22], [6, 22]].map(([l, sz]) => ({
             id: `Heading${l}`, name: `heading ${l}`, basedOn: "Normal", next: "Normal", quickFormat: true,
-            run: { size: sz, bold: true, color: ACCENT, font: "Calibri" }, paragraph: { spacing: { before: l === 1 ? 360 : 240, after: 120 }, outlineLevel: l! - 1 },
+            run: { size: sz, bold: true, color: accentColor, font: headingFont }, paragraph: { spacing: { before: l === 1 ? 360 : 240, after: 120 }, outlineLevel: l! - 1 },
           })),
         ],
       },
