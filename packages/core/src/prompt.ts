@@ -55,60 +55,151 @@ export function buildSystemPrompt(p: SystemPromptParts): string {
 
 /**
  * Section-aware bounded system prompt builder.
- * Keeps head (identity, UNTRUSTED_NOTICE, modeNote, style, guidance, cwd) whole.
+ * Always keeps UNTRUSTED_NOTICE, modeNote, identity, and cwd intact.
  * Drops low-priority dynamic tail sections from the end; if the first dynamic section
  * (e.g. COATCARD.md) still exceeds maxChars, truncates it at a paragraph boundary.
+ * If always-kept head sections alone still exceed maxChars, drops lower-priority optional
+ * head sections (NATIVE_FEATURES_GUIDANCE, RESPONSE_STYLE, ASK_GUIDANCE, guidance,
+ * EMAIL_GUIDANCE — truncating large guidance blocks when budget permits) and leaves a
+ * model-facing note while keeping UNTRUSTED_NOTICE and modeNote uncut.
  */
 export const MAX_SYSTEM_INSTRUCTION_CHARS = 8192;
+
+interface HeadEntry {
+  text: string;
+  label: string;
+  /** Lower priority is trimmed first; protected entries are never dropped or cut. */
+  priority: number;
+  protected?: boolean;
+  truncatable?: boolean;
+  active: boolean;
+}
+
+function fitParagraphs(text: string, budget: number): string {
+  if (budget <= 0) return "";
+  let kept = "";
+  for (const para of text.split(/\n\n+/)) {
+    if ((kept ? kept.length + 2 : 0) + para.length <= budget) {
+      kept = kept ? `${kept}\n\n${para}` : para;
+    } else {
+      break;
+    }
+  }
+  return kept;
+}
+
+function formatBoundedNote(allDropped: string[], headDropped: string[], maxChars: number): string {
+  if (allDropped.length === 0) return "";
+  if (headDropped.length > 0) {
+    const headList = headDropped.join(", ");
+    return allDropped.length > headDropped.length
+      ? `\n\n[Note: dropped ${allDropped.length} section(s) (including head: ${headList}) to fit ${maxChars}-char limit; safety and mode rules kept.]`
+      : `\n\n[Note: omitted/truncated head section(s) (${headList}) to fit ${maxChars}-char limit; safety and mode rules kept.]`;
+  }
+  return `\n\n[Note: dropped ${allDropped.length} low-priority section(s) to fit ${maxChars}-char limit.]`;
+}
 
 export function buildSystemPromptBounded(
   p: SystemPromptParts,
   maxChars = MAX_SYSTEM_INSTRUCTION_CHARS,
 ): { system: string; dropped: string[] } {
   const hasGmail = p.includeEmailGuidance ?? Boolean(p.toolNames?.some((n) => n.startsWith("gmail_")));
-  const head = [
-    `You are Maya AI, ${p.persona ?? "a careful, concise software and office assistant (keep chat replies concise; make document bodies thorough)"}. Use tools to inspect before changing things.`,
-    UNTRUSTED_NOTICE,
-    p.modeNote,
-    RESPONSE_STYLE,
-    ASK_GUIDANCE,
-    hasGmail ? EMAIL_GUIDANCE : undefined,
-    ...(p.guidance ?? []),
-    `Working directory: ${p.cwd}`,
-    NATIVE_FEATURES_GUIDANCE,
-  ].filter(Boolean) as string[];
+  const guidanceItems = (p.guidance ?? []).filter(Boolean);
+  const headEntries: HeadEntry[] = [
+    {
+      text: `You are Maya AI, ${p.persona ?? "a careful, concise software and office assistant (keep chat replies concise; make document bodies thorough)"}. Use tools to inspect before changing things.`,
+      label: "identity",
+      priority: 100,
+      protected: true,
+      active: true,
+    },
+    { text: UNTRUSTED_NOTICE, label: "untrusted-notice", priority: 100, protected: true, active: true },
+    ...(p.modeNote ? [{ text: p.modeNote, label: "mode-note", priority: 100, protected: true, active: true }] : []),
+    { text: RESPONSE_STYLE, label: "response-style", priority: 10, active: true },
+    { text: ASK_GUIDANCE, label: "ask-guidance", priority: 20, active: true },
+    ...(hasGmail ? [{ text: EMAIL_GUIDANCE, label: "email-guidance", priority: 40, active: true }] : []),
+    ...guidanceItems.map((text, idx) => ({
+      text,
+      label: guidanceItems.length === 1 ? "guidance" : `guidance#${idx + 1}`,
+      priority: 30 + (guidanceItems.length - 1 - idx) * 0.001,
+      truncatable: true,
+      active: true,
+    })),
+    { text: `Working directory: ${p.cwd}`, label: "working-directory", priority: 100, protected: true, active: true },
+    { text: NATIVE_FEATURES_GUIDANCE, label: "native-features-guidance", priority: 5, active: true },
+  ];
 
+  const activeHeadTexts = () => headEntries.filter((e) => e.active).map((e) => e.text);
   const tail = (p.dynamic ?? []).filter(Boolean) as string[];
   const dropped: string[] = [];
+  const headDropped: string[] = [];
   const join = (parts: string[]) => parts.join("\n\n");
 
-  while (tail.length > 1 && join([...head, ...tail]).length > maxChars) {
+  while (tail.length > 1 && join([...activeHeadTexts(), ...tail]).length > maxChars) {
     const removed = tail.pop()!;
     dropped.push(removed.split(/\r?\n/)[0]?.slice(0, 40) || "dynamic-section");
   }
 
-  if (tail.length === 1 && join([...head, ...tail]).length > maxChars) {
-    const headLen = join(head).length + 2;
-    const budget = Math.max(0, maxChars - headLen - 90);
-    const paras = tail[0].split(/\n\n+/);
-    let kept = "";
-    for (const para of paras) {
-      if ((kept ? kept.length + 2 : 0) + para.length <= budget) {
-        kept = kept ? `${kept}\n\n${para}` : para;
-      } else break;
-    }
+  if (tail.length === 1 && join([...activeHeadTexts(), ...tail]).length > maxChars) {
+    const headLen = join(activeHeadTexts()).length + 2;
+    const marker = `\n\n[Truncated at paragraph boundary to fit ${maxChars}-char limit.]`;
+    const budget = Math.max(0, maxChars - headLen - marker.length - 2);
+    const kept = fitParagraphs(tail[0], budget);
     if (kept) {
-      tail[0] = `${kept}\n\n[Truncated at paragraph boundary to fit ${maxChars}-char limit.]`;
+      tail[0] = `${kept}${marker}`;
+      dropped.push("project-instructions(truncated)");
     } else {
-      tail.pop();
+      const removed = tail.pop()!;
+      dropped.push(removed.split(/\r?\n/)[0]?.slice(0, 40) || "dynamic-section");
     }
-    dropped.push("project-instructions(truncated)");
   }
 
-  let system = join([...head, ...tail]);
+  const headTruncSuffix = "\n\n[Truncated to fit limit.]";
+  while (true) {
+    const currentLen = join([...activeHeadTexts(), ...tail]).length;
+    const noteLen = headDropped.length > 0 ? formatBoundedNote(dropped, headDropped, maxChars).length : 0;
+    if (currentLen + noteLen <= maxChars) break;
+
+    let target: HeadEntry | undefined;
+    for (const entry of headEntries) {
+      if (!entry.active || entry.protected) continue;
+      if (!target || entry.priority <= target.priority) target = entry;
+    }
+    if (!target) break;
+
+    if (target.truncatable) {
+      const otherTexts = headEntries.filter((e) => e.active && e !== target).map((e) => e.text);
+      const otherLen = join([...otherTexts, ...tail]).length;
+      const sepLen = otherTexts.length + tail.length > 0 ? 2 : 0;
+      const truncLabel = `${target.label}(truncated)`;
+      const nextNoteLen = formatBoundedNote([...dropped, truncLabel], [...headDropped, truncLabel], maxChars).length;
+      const contentBudget = maxChars - otherLen - sepLen - nextNoteLen - headTruncSuffix.length;
+      if (contentBudget >= 80) {
+        const kept = fitParagraphs(target.text, contentBudget) || target.text.slice(0, contentBudget).trimEnd();
+        if (kept) {
+          target.text = `${kept}${headTruncSuffix}`;
+          target.truncatable = false;
+          headDropped.push(truncLabel);
+          dropped.push(truncLabel);
+          continue;
+        }
+      }
+    }
+
+    target.active = false;
+    headDropped.push(target.label);
+    dropped.push(target.label);
+  }
+
+  let system = join([...activeHeadTexts(), ...tail]);
   if (dropped.length > 0 && !system.includes("[Truncated at paragraph boundary")) {
-    const note = `\n\n[Note: dropped ${dropped.length} low-priority section(s) to fit ${maxChars}-char limit.]`;
-    if (system.length + note.length <= maxChars) system += note;
+    const note = formatBoundedNote(dropped, headDropped, maxChars);
+    if (note && system.length + note.length <= maxChars) {
+      system += note;
+    } else {
+      const shortNote = `\n\n[Note: trimmed ${dropped.length} section(s) to fit ${maxChars}-char limit.]`;
+      if (system.length + shortNote.length <= maxChars) system += shortNote;
+    }
   }
   return { system, dropped };
 }
