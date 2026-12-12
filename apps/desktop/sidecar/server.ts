@@ -1,11 +1,7 @@
 // Node sidecar: newline-delimited JSON-RPC over stdio. Owns all secrets.
 import { createInterface } from "node:readline";
 import { existsSync } from "node:fs";
-<<<<<<< HEAD
-import { Agent, MemoryStore, Permissions, RuleStore, SkillManager, AgentManager, desktopMemoryDir, buildSystemPrompt, cachedProjectContext, loadProjectInstructions, loadWorkspaceTrust, modeNote, type ModeController } from "@coatcard/core";
-=======
-import { Agent, MemoryStore, Permissions, RuleStore, SkillManager, AgentManager, desktopMemoryDir, buildSystemPromptBounded, cachedProjectContext, loadProjectInstructions, modeNote, type ModeController } from "@coatcard/core";
->>>>>>> ec20a82 (feat(prompt): section-aware overflow and user-visible notice)
+import { Agent, MemoryStore, Permissions, RuleStore, SkillManager, AgentManager, desktopMemoryDir, buildSystemPromptBounded, cachedProjectContext, loadProjectInstructions, loadWorkspaceTrust, modeNoteFor, type ModeController } from "@coatcard/core";
 import { geminiPoolFromEnv, prewarm } from "@coatcard/models";
 import { redactSecrets } from "@coatcard/tools-fs";
 import { DECISION_GUIDANCE, MEMORY_GUIDANCE } from "@coatcard/tools-agent";
@@ -44,7 +40,7 @@ const systemFor = (cwd: string, modes: ModeController, toolNames: string[], extr
     const { system, dropped } = buildSystemPromptBounded({
       cwd,
       persona: "a careful, concise voice-first software and office assistant (keep chat replies concise; make document bodies thorough)",
-      modeNote: modeNote(modes.get(), { hasComposio }),
+      modeNote: modeNoteFor(modes.get(), { hasComposio }),
       toolNames,
       guidance: [DECISION_GUIDANCE, MEMORY_GUIDANCE],
       dynamic: [loadProjectInstructions(cwd, { trusted: loadWorkspaceTrust(cwd) }), cachedProjectContext(cwd), userMemory.promptBlock(), skills.catalogue(cwd), agents.catalogue(cwd), hasWeb ? webGuidance() : undefined, extra],
@@ -135,14 +131,10 @@ const deps: Deps = {
     const { LiveSession, liveOptionsFromEnv } = await import("@coatcard/voice");
     const model = geminiPoolFromEnv();
     // Apply the selected mode. Calls that need approval still use an on-screen card.
-<<<<<<< HEAD
     const trustedWorkspace = loadWorkspaceTrust(cwd);
     const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd, trustedWorkspace });
     if (!trustedWorkspace && loadProjectInstructions(cwd)) permissions.markTainted("project_instructions");
-=======
-    const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd });
     const tools = buildRegistry({ cwd, model, permissions, scope, modes, memory: userMemory, skills, agents, mcp });
->>>>>>> 16d9466 (feat(prompt): tool-derived guidance gating and chat-scoped persona)
     return LiveSession.start({
       ...liveOptionsFromEnv(),
       system: systemFor(cwd, modes, tools.list().map((t) => t.name))(),

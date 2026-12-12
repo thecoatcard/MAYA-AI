@@ -29,7 +29,11 @@ export const MODE_DESCRIPTIONS: Record<PermissionMode, string> = {
 export const nextMode = (m: PermissionMode): PermissionMode => PERMISSION_MODES[(PERMISSION_MODES.indexOf(m) + 1) % PERMISSION_MODES.length];
 
 /** One-paragraph note for the dynamic tail of the system prompt (never the stable prefix). */
-export function modeNote(mode: PermissionMode, opts?: { hasComposio?: boolean }): string {
+export function modeNote(mode: PermissionMode): string {
+  return modeNoteFor(mode);
+}
+
+export function modeNoteFor(mode: PermissionMode, opts?: { hasComposio?: boolean }): string {
   switch (mode) {
     case "plan":
       return "Mode: PLAN (read-only). Explore with read-only tools and codebase search (search_codebase). Ask clarifying questions with ask_user when the request is ambiguous. Do not try to write files or run modifying commands: they are refused. When you have a concrete plan, finish by calling exit_plan_mode with the plan in Markdown, and wait for the user's decision.";

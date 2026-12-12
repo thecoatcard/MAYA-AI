@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildSystemPrompt } from "./prompt.js";
-import { modeNote } from "./modes.js";
+import { modeNoteFor } from "./modes.js";
 
 describe("PR b: Tool-Derived Guidance Gating & Persona", () => {
   it("includeEmailGuidance defaults to false and EMAIL_GUIDANCE (gmail_preview) tracks registered gmail_* tools", () => {
@@ -21,8 +21,8 @@ describe("PR b: Tool-Derived Guidance Gating & Persona", () => {
   });
 
   it("Composio modeNote text tracks composio_* tool registration", () => {
-    const withComposio = modeNote("auto-edit", { hasComposio: true });
-    const withoutComposio = modeNote("auto-edit", { hasComposio: false });
+    const withComposio = modeNoteFor("auto-edit", { hasComposio: true });
+    const withoutComposio = modeNoteFor("auto-edit", { hasComposio: false });
     expect(withComposio).toContain("Composio actions run automatically");
     expect(withoutComposio).not.toContain("Composio");
   });
