@@ -259,3 +259,22 @@ describe("list_agents", () => {
     expect(await t.run({ query: "bet" }, { cwd: s.cwd })).toBe("- beta: Does beta.");
   });
 });
+
+describe("sub-agent toolNames guidance gating", () => {
+  it("passes child toolNames to buildSystemPrompt so gmail_* sub-agents get EMAIL_GUIDANCE and others do not", async () => {
+    const s = setup();
+    s.put("mailer", "tools: [gmail_send, gmail_preview]\n", "Do mailer.");
+    s.put("reader", "tools: [echo]\n", "Do reader.");
+
+    const reg = new ToolRegistry([mk("echo"), mk("gmail_send"), mk("gmail_preview")]);
+    let seenSys = "";
+    const model: ModelProvider = { generate: async (r) => { seenSys = r.system ?? ""; return txt("ok"); } };
+    const spawn = makeSpawnAgentTool({ model, registry: reg, permissions: s.permissions, cwd: s.cwd, agents: s.agents });
+
+    await spawn.run({ agent: "mailer", task: "send" }, { cwd: s.cwd });
+    expect(seenSys).toContain("gmail_preview");
+
+    await spawn.run({ agent: "reader", task: "read" }, { cwd: s.cwd });
+    expect(seenSys).not.toContain("gmail_preview");
+  });
+});
