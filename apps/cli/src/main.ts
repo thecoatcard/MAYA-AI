@@ -236,7 +236,10 @@ const agent = new Agent({
   permissions,
   // Rebuilt per model call: stable prefix first, project context + mode note in the dynamic tail.
   get system() {
-    const { system, dropped } = buildSystemPromptBounded({ cwd, modeNote: modeNote(modes.get()), guidance: [DECISION_GUIDANCE, MEMORY_GUIDANCE], dynamic: [loadProjectInstructions(cwd), cachedProjectContext(cwd), memory.promptBlock(), skills.catalogue(cwd), agents.catalogue(cwd), webGuidance()] });
+    const toolNames = registry.list().map((t) => t.name);
+    const hasWeb = toolNames.some((n) => n.startsWith("web_"));
+    const hasComposio = toolNames.some((n) => n.startsWith("composio_"));
+    const { system, dropped } = buildSystemPromptBounded({ cwd, modeNote: modeNote(modes.get(), { hasComposio }), toolNames, guidance: [DECISION_GUIDANCE, MEMORY_GUIDANCE], dynamic: [loadProjectInstructions(cwd), cachedProjectContext(cwd), memory.promptBlock(), skills.catalogue(cwd), agents.catalogue(cwd), hasWeb ? webGuidance() : undefined] });
     const key = dropped.join("|");
     if (dropped.length > 0 && key !== lastDroppedKey) {
       lastDroppedKey = key;

@@ -103,9 +103,11 @@ export function makeSpawnAgentTool(d: SpawnAgentDeps): Tool {
       tools: reg,
       permissions,
       get system() {
+        const childToolNames = reg.list().map((t) => t.name);
         return buildSystemPrompt({
           cwd, persona: `a sub-agent working for Coatcard`,
-          dynamic: [modeNote(capped.get()), AGENT_FRAME(def), skillLines.length ? `Skills you may load with use_skill:\n${skillLines.join("\n")}` : undefined,
+          toolNames: childToolNames,
+          dynamic: [modeNote(capped.get(), { hasComposio: childToolNames.some((n) => n.startsWith("composio_")) }), AGENT_FRAME(def), skillLines.length ? `Skills you may load with use_skill:\n${skillLines.join("\n")}` : undefined,
             "If an action is refused or denied, do not retry it or look for a way around it; report it in your final answer."],
         });
       },
