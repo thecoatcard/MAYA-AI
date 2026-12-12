@@ -1,7 +1,7 @@
 // Node sidecar: newline-delimited JSON-RPC over stdio. Owns all secrets.
 import { createInterface } from "node:readline";
 import { existsSync } from "node:fs";
-import { Agent, MemoryStore, Permissions, RuleStore, SkillManager, AgentManager, desktopMemoryDir, buildSystemPrompt, cachedProjectContext, loadProjectInstructions, modeNote, type ModeController } from "@coatcard/core";
+import { Agent, MemoryStore, Permissions, RuleStore, SkillManager, AgentManager, desktopMemoryDir, buildSystemPromptBounded, cachedProjectContext, loadProjectInstructions, loadWorkspaceTrust, modeNoteFor, type ModeController } from "@coatcard/core";
 import { geminiPoolFromEnv, prewarm } from "@coatcard/models";
 import { redactSecrets } from "@coatcard/tools-fs";
 import { DECISION_GUIDANCE, MEMORY_GUIDANCE } from "@coatcard/tools-agent";
@@ -11,6 +11,7 @@ import { buildRegistry } from "./registry.js";
 import { toolInfos } from "./agents.js";
 import { McpManager } from "@coatcard/mcp";
 import { realProbes } from "./probes.js";
+import { OFFICE_SKILLS_DIR } from "@coatcard/tools-office";
 import { webGuidance } from "@coatcard/tools-web";
 import { outputRedactionEnv } from "./outputRedact.js";
 import { diskSessionStore } from "./sessions.js";
@@ -31,14 +32,33 @@ const workspace = new Workspace({ cwd: process.env.COATCARD_CWD ?? process.cwd()
  * System prompt, rebuilt on every model call so edits to COATCARD.md (memory) apply to a running agent.
  * Stable text first, dynamic (project instructions, task hint) last: keeps the cacheable prefix byte-identical.
  */
-const systemFor = (cwd: string, modes: ModeController, extra = "") => () =>
-  buildSystemPrompt({ cwd, persona: "a careful, concise voice-first software and office assistant", guidance: [DECISION_GUIDANCE, MEMORY_GUIDANCE], dynamic: [loadProjectInstructions(cwd), cachedProjectContext(cwd), modeNote(modes.get()), userMemory.promptBlock(), skills.catalogue(cwd), agents.catalogue(cwd), webGuidance(), extra] });
+const systemFor = (cwd: string, modes: ModeController, toolNames: string[], extra = "", onNotice?: (msg: string) => void) => {
+  let lastDroppedKey = "";
+  const hasWeb = toolNames.some((n) => n.startsWith("web_"));
+  const hasComposio = toolNames.some((n) => n.startsWith("composio_"));
+  return () => {
+    const { system, dropped } = buildSystemPromptBounded({
+      cwd,
+      persona: "a careful, concise voice-first software and office assistant (keep chat replies concise; make document bodies thorough)",
+      modeNote: modeNoteFor(modes.get(), { hasComposio }),
+      toolNames,
+      guidance: [DECISION_GUIDANCE, MEMORY_GUIDANCE],
+      dynamic: [loadProjectInstructions(cwd, { trusted: loadWorkspaceTrust(cwd) }), cachedProjectContext(cwd), userMemory.promptBlock(), skills.catalogue(cwd), agents.catalogue(cwd), hasWeb ? webGuidance() : undefined, extra],
+    });
+    const key = dropped.join("|");
+    if (dropped.length > 0 && key !== lastDroppedKey) {
+      lastDroppedKey = key;
+      onNotice?.(`System prompt exceeded limit; dropped/truncated: ${dropped.join(", ")}`);
+    }
+    return system;
+  };
+};
 
 const TASK_HINT = "You are running as an autonomous background task: work independently, use todo_write for multi-step work, and finish with a concise report of what you did and where any files are.";
 
 const scope = () => rpc.sessionId;
 const userMemory = new MemoryStore(desktopMemoryDir());
-const skills = new SkillManager();
+const skills = new SkillManager({ builtinDir: OFFICE_SKILLS_DIR });
 const agents = new AgentManager();
 const mcp = new McpManager({ cwd: workspace.cwd, env: process.env });
 mcp.installExitHook(); // last resort: kill MCP server process trees if we exit without a graceful shutdown
@@ -57,13 +77,16 @@ const deps: Deps = {
   rag: ragApi,
   sessions: diskSessionStore,
   probes: realProbes(() => workspace.cwd),
-  makeAgent({ ask, askUser, showPreview, cwd, modes, reviewPlan, checkpoints, onText, onDelta, onTool, onToolStart, onToolEnd, onThought, onUsage, onTodos, onOutput, thinking, onAgentStep }) {
+  makeAgent({ ask, askUser, showPreview, cwd, modes, reviewPlan, checkpoints, onText, onDelta, onTool, onToolStart, onToolEnd, onThought, onUsage, onTodos, onOutput, thinking, onAgentStep, onNotice }) {
     const model = geminiPoolFromEnv();
-    const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd });
-    const base = systemFor(cwd, modes);
+    const trustedWorkspace = loadWorkspaceTrust(cwd);
+    const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd, trustedWorkspace });
+    if (!trustedWorkspace && loadProjectInstructions(cwd)) permissions.markTainted("project_instructions");
+    const tools = buildRegistry({ cwd, model, permissions, scope, modes, memory: userMemory, skills, agents, mcp, onAgentStep });
+    const base = systemFor(cwd, modes, tools.list().map((t) => t.name), "", onNotice);
     return new Agent({
       model,
-      tools: buildRegistry({ cwd, model, permissions, scope, modes, memory: userMemory, skills, agents, mcp, onAgentStep }),
+      tools,
       permissions,
       checkpoints,
       // "Thinking" is a real thinking budget (send option), not a system-prompt hint: the prompt stays byte-stable.
@@ -80,13 +103,16 @@ const deps: Deps = {
       onTodos,
     });
   },
-  makeTaskAgent({ taskId, ask, askUser, showPreview, reviewPlan, cwd, modes, checkpoints, onTool, onToolStart, onToolEnd, onText, onDelta, onTodos, onOutput, onAgentStep }) {
+  makeTaskAgent({ taskId, ask, askUser, showPreview, reviewPlan, cwd, modes, checkpoints, onTool, onToolStart, onToolEnd, onText, onDelta, onTodos, onOutput, onAgentStep, onNotice }) {
     const model = geminiPoolFromEnv();
-    const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd });
-    const taskSystem = systemFor(cwd, modes, TASK_HINT);
+    const trustedWorkspace = loadWorkspaceTrust(cwd);
+    const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd, trustedWorkspace });
+    if (!trustedWorkspace && loadProjectInstructions(cwd)) permissions.markTainted("project_instructions");
+    const tools = buildRegistry({ cwd, model, permissions, scope: () => `task-${taskId}`, modes, memory: userMemory, skills, agents, mcp, onAgentStep });
+    const taskSystem = systemFor(cwd, modes, tools.list().map((t) => t.name), TASK_HINT, onNotice);
     return new Agent({
       model,
-      tools: buildRegistry({ cwd, model, permissions, scope: () => `task-${taskId}`, modes, memory: userMemory, skills, agents, mcp, onAgentStep }),
+      tools,
       permissions,
       checkpoints,
       // Rebuilt per model call (like chat) so memory and the mode note stay current while the task runs.
@@ -105,11 +131,14 @@ const deps: Deps = {
     const { LiveSession, liveOptionsFromEnv } = await import("@coatcard/voice");
     const model = geminiPoolFromEnv();
     // Apply the selected mode. Calls that need approval still use an on-screen card.
-    const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd });
+    const trustedWorkspace = loadWorkspaceTrust(cwd);
+    const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd, trustedWorkspace });
+    if (!trustedWorkspace && loadProjectInstructions(cwd)) permissions.markTainted("project_instructions");
+    const tools = buildRegistry({ cwd, model, permissions, scope, modes, memory: userMemory, skills, agents, mcp });
     return LiveSession.start({
       ...liveOptionsFromEnv(),
-      system: systemFor(cwd, modes)(),
-      tools: buildRegistry({ cwd, model, permissions, scope, modes, memory: userMemory, skills, agents, mcp }),
+      system: systemFor(cwd, modes, tools.list().map((t) => t.name))(),
+      tools,
       permissions,
       ctx: { cwd, ask: askUser },
       events,

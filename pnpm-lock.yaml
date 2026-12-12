@@ -273,6 +273,9 @@ importers:
       '@coatcard/core':
         specifier: workspace:*
         version: link:../core
+      '@coatcard/tools-fs':
+        specifier: workspace:*
+        version: link:../tools-fs
       docx:
         specifier: ^9.15.4
         version: 9.15.4

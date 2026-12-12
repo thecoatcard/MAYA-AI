@@ -203,6 +203,7 @@ export class McpManager {
   private config(refresh = false): LoadedConfig {
     if (this.cfg && !refresh && this.filesChanged()) { refresh = true; queueMicrotask(() => { this.loadCaches(); this.syncAll(); }); }
     if (!this.cfg || refresh) {
+      const initial = !this.cfg;
       this.cfgSig = this.fileSig(); this.cfgCheckedAt = Date.now();
       this.cfg = loadConfig(this.cwd, this.userDir);
       // entries that changed or vanished: stop their processes
@@ -210,6 +211,7 @@ export class McpManager {
         const raw = this.cfg.servers.find((s) => s.name === name);
         if (!raw || raw.hash !== rt.hash || !this.usable(raw)) { void this.stopRt(name, "stopped"); if (!raw) this.rts.delete(name); }
       }
+      if (initial) this.loadCaches();
     }
     return this.cfg;
   }
@@ -345,6 +347,7 @@ export class McpManager {
           name: t.exposedName!,
           description: `[MCP ${server}${raw.scope === "project" ? ", project" : ""}] ${t.description || "(no description)"}`,
           risk: t.readOnly ? "read" : "external",
+          untrusted: true,
           schema: z.record(z.string(), z.unknown()),
           jsonSchema,
           undoable: false,

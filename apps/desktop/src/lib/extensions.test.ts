@@ -13,14 +13,17 @@ const skill = (o: Partial<SkillInfo> = {}): SkillInfo => ({ name: "a", descripti
 describe("skills helpers", () => {
   it("chips: scope, compat, risky flags and changed", () => {
     expect(skillScopeChips(skill({ scope: "project", source: "project" })).map((c) => c.label)).toEqual(["project"]);
+    expect(skillScopeChips(skill({ scope: "builtin", source: "builtin" })).map((c) => c.label)).toEqual(["builtin"]);
     expect(skillScopeChips(skill({ source: "user-claude" })).map((c) => c.label)).toEqual(["user", "compat"]);
-    const w = skillWarningChips({ flags: ["has-scripts", "mentions-network", "compat-source"], changed: true }).map((c) => c.label);
-    expect(w).toEqual(["Changed since approved", "Has scripts", "Mentions network"]);
+    const w = skillWarningChips({ flags: ["has-scripts", "mentions-network", "compat-source"], changed: true, overridesBuiltin: true }).map((c) => c.label);
+    expect(w).toEqual(["Overrides built-in", "Changed since approved", "Has scripts", "Mentions network"]);
   });
-  it("only project skills that are not enabled need a review", () => {
+  it("only project skills, claude skills, and built-in overrides that are not enabled need a review", () => {
     expect(skillNeedsReview({ scope: "project", status: "disabled" })).toBe(true);
     expect(skillNeedsReview({ scope: "project", status: "enabled" })).toBe(false);
     expect(skillNeedsReview({ scope: "user", status: "disabled" })).toBe(false);
+    expect(skillNeedsReview({ scope: "user", status: "disabled", overridesBuiltin: true })).toBe(true);
+    expect(skillNeedsReview({ scope: "builtin", status: "disabled" })).toBe(false);
   });
   it("Claude Code folder skills need the same review and sit in their own group", () => {
     const cl = skill({ name: "c1", source: "user-claude", status: "disabled", reason: "from Claude Code folder — enable to use" });
