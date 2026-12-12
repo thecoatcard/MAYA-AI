@@ -163,7 +163,7 @@ export function ModelItem() {
   const text = a.configured ? (quotaText ? `AiMagic · ${quotaText}` : "AiMagic ready") : "AiMagic: sign in";
   const lowQuota = quota && quota.limit !== null && quota.limit > 0 && (quota.remaining ?? 0) <= Math.max(2, Math.floor(quota.limit * 0.1));
   const all = (list ?? []).map((c) => `${c.name ?? c.id}: ${c.configured ? "ready" : "not set"}${c.detail ? ` (${c.detail})` : ""}`).join("\n");
-  return <SbButton label={`AI: ${text}. Open Settings, Connections`} tip={`${all}\nClick to open Settings > Connections`} tone={!a.configured || lowQuota ? "warn" : undefined} onClick={() => openSettingsSection(wb, "connections")}><PlugIcon size={14} /><span className="sb-text">{text}</span></SbButton>;
+  return <SbButton label={`AI: ${text}. Open Settings, Plugin Marketplace`} tip={`${all}\nClick to open Settings > Plugin Marketplace`} tone={!a.configured || lowQuota ? "warn" : undefined} onClick={() => openSettingsSection(wb, "connections")}><PlugIcon size={14} /><span className="sb-text">{text}</span></SbButton>;
 }
 
 export function VoiceItem() {

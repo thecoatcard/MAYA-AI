@@ -7,12 +7,13 @@
 export const SETTINGS_SECTIONS = [
   { id: "general", label: "General", blurb: "Startup, notifications and motion." },
   { id: "appearance", label: "Appearance", blurb: "Theme and layout." },
-  { id: "connections", label: "Connections", blurb: "Gemini keys, mail, GitHub and Notion." },
+  { id: "connections", label: "Plugin Marketplace", blurb: "Discover, connect, and manage apps powered by Composio." },
   { id: "files", label: "Files and working folder", blurb: "The folder the assistant works in." },
   { id: "agents", label: "Agents and permissions", blurb: "Default permission mode and extensions." },
   { id: "data", label: "Memory and data", blurb: "Memory, conversations and project notes." },
   { id: "privacy", label: "Privacy and security", blurb: "What leaves this computer and how keys are kept." },
   { id: "shortcuts", label: "Shortcuts", blurb: "Keyboard shortcuts." },
+  { id: "updates", label: "Updates", blurb: "Version, downloads and release notes." },
   { id: "about", label: "About", blurb: "Version and links." },
 ] as const;
 export type SettingsSectionId = (typeof SETTINGS_SECTIONS)[number]["id"];

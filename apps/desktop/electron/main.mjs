@@ -3,6 +3,7 @@ import { app, BrowserWindow, Menu, ipcMain, session, protocol, net, dialog, shel
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { createInterface } from "node:readline";
+import { startUpdates } from "./updates.mjs";
 import { resolveAppFile } from "./appPath.mjs";
 import { classifyOpen, classifyExternalUrl, MAX_PATH } from "./openPolicy.mjs";
 import { loadState, saveState, exceedsWorkArea, MIN_WIDTH, MIN_HEIGHT } from "./windowState.mjs";
@@ -173,9 +174,9 @@ ipcMain.handle("open_external", async (e, url) => {
 function csp() {
   if (devUrl) {
     const ws = appOrigin.replace(/^http/, "ws");
-    return `default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ${ws}; img-src 'self' data:; media-src 'self' blob:; worklet-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
+    return `default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ${ws}; img-src 'self' data: https://logos.composio.dev; media-src 'self' blob:; worklet-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
   }
-  return "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; media-src 'self' blob:; worklet-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+  return "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data: https://logos.composio.dev; media-src 'self' blob:; worklet-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 }
 
 function hardenSession(ses) {
@@ -288,6 +289,9 @@ async function runSmoke() {
       `({ pick: typeof window.coatcard.pickFolder, open: typeof window.coatcard.openPath, ext: typeof window.coatcard.openExternal, win: ["minimize","toggleMaximize","close","isMaximized","onMaximizeChange"].map((k) => typeof window.coatcard.win?.[k]).join(","), versions: ["electron","chrome","node"].map((k) => typeof window.coatcard.versions?.[k]).join(",") })`);
     console.log("SMOKE api:", JSON.stringify(api));
     if (api.pick !== "function" || api.open !== "function" || api.ext !== "function" || api.win !== "function,function,function,function,function" || api.versions !== "string,string,string") return fail("preload API shape");
+    const updateStatus = await win.webContents.executeJavaScript("window.coatcard.updates.get()");
+    if (!updateStatus || typeof updateStatus.version !== "string" || typeof updateStatus.state !== "string") return fail("update status bridge");
+    console.log("SMOKE updates: bridge checked");
     if (app.isPackaged && typeof createRequire(import.meta.url)("node-pty").spawn !== "function") return fail("packaged terminal module");
     // Frameless + no menu: content area equals the window bounds, and no application/window menu exists.
     const b = win.getBounds(), c = win.getContentBounds();
@@ -400,6 +404,7 @@ app.whenReady().then(() => {
   hardenSession(session.defaultSession);
   spawnSidecar();
   createWindow();
+  startUpdates(app, ipcMain, guard, (status) => win?.webContents.send("update_status", status));
   if (smoke) runSmoke();
 });
 

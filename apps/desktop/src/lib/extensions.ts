@@ -8,9 +8,9 @@ export interface Chip { label: string; tone: Tone; title?: string }
 export type SkillStatus = "enabled" | "disabled" | "shadowed" | "broken";
 export interface SkillInfo {
   name: string; description: string; whenToUse?: string;
-  source: "project" | "project-claude" | "user" | "user-claude"; scope: "project" | "user";
+  source: "project" | "project-claude" | "user" | "user-claude" | "builtin"; scope: "project" | "user" | "builtin";
   dir?: string; file?: string; sizeBytes?: number; sha256: string;
-  status: SkillStatus; reason?: string; changed?: boolean; shadowedBy?: string;
+  status: SkillStatus; reason?: string; changed?: boolean; overridesBuiltin?: boolean; shadowedBy?: string;
   modelInvocable?: boolean; userInvocable?: boolean; warnings?: string[]; unsupported?: string[]; flags?: string[];
 }
 export interface SkillDetail extends SkillInfo { body: string; files: { path: string; size: number }[] }
@@ -30,9 +30,10 @@ export function skillScopeChips(s: Pick<SkillInfo, "scope" | "source" | "flags">
   return out;
 }
 
-/** Warning chips: risky flags and "changed since approved". */
-export function skillWarningChips(s: Pick<SkillInfo, "flags" | "changed">): Chip[] {
+/** Warning chips: risky flags, built-in override, and "changed since approved". */
+export function skillWarningChips(s: Pick<SkillInfo, "flags" | "changed" | "overridesBuiltin">): Chip[] {
   const out: Chip[] = [];
+  if (s.overridesBuiltin) out.push({ label: "Overrides built-in", tone: "warn", title: "This skill shares a name with a built-in skill and requires review and SHA-256 pinning." });
   if (s.changed) out.push({ label: "Changed since approved", tone: "warn", title: "SKILL.md changed after you approved it, so it is off until you review it again." });
   for (const f of s.flags ?? []) { const w = FLAG_WARN[f]; if (w) out.push({ label: w.label, tone: "warn", title: w.title }); }
   return out;
@@ -40,8 +41,8 @@ export function skillWarningChips(s: Pick<SkillInfo, "flags" | "changed">): Chip
 
 /** Skills read from Claude Code folders (.claude/skills): off by default and reviewed like project skills. */
 export const isClaudeFolderSkill = (s: Pick<SkillInfo, "source">) => s.source === "user-claude" || s.source === "project-claude";
-/** Enabling a project skill or a Claude Code folder skill requires the review drawer (and the reviewed sha256); other skills toggle directly. */
-export const skillNeedsReview = (s: Pick<SkillInfo, "scope" | "status"> & Partial<Pick<SkillInfo, "source">>) => (s.scope === "project" || isClaudeFolderSkill({ source: s.source ?? "" } as Pick<SkillInfo, "source">)) && s.status !== "enabled";
+/** Enabling a project skill, a Claude Code folder skill, or a built-in override requires the review drawer (and the reviewed sha256); other skills toggle directly. */
+export const skillNeedsReview = (s: Pick<SkillInfo, "scope" | "status"> & Partial<Pick<SkillInfo, "source" | "overridesBuiltin">>) => (s.scope === "project" || isClaudeFolderSkill({ source: s.source ?? "" } as Pick<SkillInfo, "source">) || !!s.overridesBuiltin) && s.status !== "enabled";
 /** Main list and the separate "From Claude Code folders" group. */
 export function splitSkillGroups(list: SkillInfo[]): { main: SkillInfo[]; claude: SkillInfo[] } {
   return { main: list.filter((s) => !isClaudeFolderSkill(s)), claude: list.filter(isClaudeFolderSkill) };
@@ -173,7 +174,7 @@ export interface AgentGenerated { draft: AgentDraft; requestedNotGranted: string
 export const AGENT_CEILINGS: { id: Ceiling; label: string; hint: string }[] = [
   { id: "plan", label: "Plan", hint: "Read-only: the agent can look but not change anything." },
   { id: "manual", label: "Manual", hint: "Every change still asks you first." },
-  { id: "auto-edit", label: "Auto-edit", hint: "File edits are approved automatically; commands and external actions still ask." },
+  { id: "auto-edit", label: "Auto-edit", hint: "File edits and Composio actions are approved automatically. Other actions may ask." },
 ];
 export const ceilingLabel = (c: string) => AGENT_CEILINGS.find((x) => x.id === c)?.label ?? c;
 export const ceilingTone = (c: string): Tone => (c === "auto-edit" ? "warn" : c === "plan" ? "ok" : "accent");

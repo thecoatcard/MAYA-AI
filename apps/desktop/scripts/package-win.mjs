@@ -30,6 +30,7 @@ function runPnpm(args) {
 }
 
 try {
+  runPnpm(["exec", "tsc", "--noEmit", "-p", "apps/desktop/tsconfig.json"]);
   runPnpm(["--filter", "@coatcard/desktop", "build"]);
   runPnpm(["--filter", "@coatcard/desktop", "--prod", "deploy", stage]);
   for (const name of [".env", ".env.local", "secrets.json"]) {
@@ -38,6 +39,10 @@ try {
   runPnpm(["--filter", "@coatcard/desktop", "exec", "electron-builder", "--projectDir", stage, "--win", "nsis", "--x64", "--publish", "never"]);
 
   const exe = path.join(stage, "release", "win-unpacked", "Maya AI.exe");
+  for (const skill of ["docx", "xlsx"]) {
+    const unpackedSkill = path.join(stage, "release", "win-unpacked", "resources", "app", "node_modules", "@coatcard", "tools-office", "skills", skill, "SKILL.md");
+    if (!existsSync(unpackedSkill)) throw new Error(`Missing packaged built-in ${skill} skill: ${unpackedSkill}`);
+  }
   const smoke = spawnSync(exe, [], {
     cwd: stage,
     env: { ...process.env, COATCARD_SMOKE: "1" },
@@ -45,7 +50,7 @@ try {
     timeout: 90_000,
     windowsHide: true,
   });
-  if (smoke.error || smoke.status !== 0 || !smoke.stdout?.includes("SMOKE composio: bridge checked")) {
+  if (smoke.error || smoke.status !== 0 || (!smoke.stdout?.includes("SMOKE composio: bridge checked") || !smoke.stdout?.includes("SMOKE updates: bridge checked"))) {
     throw new Error(`Packaged smoke check failed (${smoke.error?.message ?? smoke.status}).`);
   }
 
@@ -57,6 +62,10 @@ try {
   if (install.error || install.status !== 0) throw new Error(`Installer smoke check failed (${install.error?.message ?? install.status}).`);
   const installedExe = path.join(installDir, "Maya AI.exe");
   if (!existsSync(installedExe)) throw new Error("Installer did not create Maya AI.exe.");
+  for (const skill of ["docx", "xlsx"]) {
+    const installedSkill = path.join(installDir, "resources", "app", "node_modules", "@coatcard", "tools-office", "skills", skill, "SKILL.md");
+    if (!existsSync(installedSkill)) throw new Error(`Missing installed built-in ${skill} skill: ${installedSkill}`);
+  }
   const installedSmoke = spawnSync(installedExe, [], {
     cwd: installDir,
     env: { ...process.env, COATCARD_SMOKE: "1" },
@@ -64,7 +73,7 @@ try {
     timeout: 90_000,
     windowsHide: true,
   });
-  if (installedSmoke.error || installedSmoke.status !== 0 || !installedSmoke.stdout?.includes("SMOKE composio: bridge checked")) {
+  if (installedSmoke.error || installedSmoke.status !== 0 || (!installedSmoke.stdout?.includes("SMOKE composio: bridge checked") || !installedSmoke.stdout?.includes("SMOKE updates: bridge checked"))) {
     throw new Error(`Installed app smoke check failed (${installedSmoke.error?.message ?? installedSmoke.status}).`);
   }
   const uninstall = readdirSync(installDir).find((name) => /^uninstall.*\.exe$/i.test(name));
@@ -73,7 +82,9 @@ try {
   if (removed.error || removed.status !== 0) throw new Error(`Uninstaller smoke check failed (${removed.error?.message ?? removed.status}).`);
   mkdirSync(releaseDir, { recursive: true });
   const target = path.join(releaseDir, installers[0]);
-  cpSync(source, target);
+  for (const artifact of [installers[0], installers[0] + ".blockmap", "latest.yml"]) {
+    cpSync(path.join(stage, "release", artifact), path.join(releaseDir, artifact));
+  }
   const hash = createHash("sha256").update(readFileSync(target)).digest("hex");
   console.log(`Windows installer: ${target} (${Math.round(statSync(target).size / 1048576)} MiB)`);
   console.log(`SHA256: ${hash}`);

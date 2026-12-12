@@ -4,6 +4,7 @@ import { intents, useIntents } from "../lib/sidebar/intents.js";
 import { SETTINGS_SECTIONS, navPlace, sectionLabel, stepSection, type SettingsSectionId } from "../lib/settings/nav.js";
 import { useWorkbench } from "../workbench/useWorkbench.js";
 import { Select } from "../ui/index.js";
+import { UpdatesSection } from "./settings/UpdatesSection.js";
 import { GeneralSection } from "./settings/GeneralSection.js";
 import { AppearanceSection } from "./settings/AppearanceSection.js";
 import { ConnectionsSection } from "./settings/ConnectionsSection.js";
@@ -11,7 +12,7 @@ import { AboutSection, AgentsSection, DataSection, FilesSection, PrivacySection,
 
 const BODY: Record<SettingsSectionId, () => React.ReactNode> = {
   general: () => <GeneralSection />, appearance: () => <AppearanceSection />, connections: () => <ConnectionsSection />, files: () => <FilesSection />,
-  agents: () => <AgentsSection />, data: () => <DataSection />, privacy: () => <PrivacySection />, shortcuts: () => <ShortcutsSection />, about: () => <AboutSection />,
+  agents: () => <AgentsSection />, data: () => <DataSection />, privacy: () => <PrivacySection />, shortcuts: () => <ShortcutsSection />, updates: () => <UpdatesSection />, about: () => <AboutSection />,
 };
 
 /**

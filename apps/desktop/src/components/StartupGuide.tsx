@@ -8,7 +8,7 @@ import { useWorkbench } from "../workbench/useWorkbench.js";
 
 const steps = [
   { title: "Pick a working folder", text: "This is where Maya searches for files and saves your work." },
-  { title: "Connect Gemini", text: "Add a Gemini key in Connections to use chat, voice mode, and reply audio." },
+  { title: "Explore the Plugin Marketplace", text: "Connect apps to use them from chat." },
   { title: "Start a conversation", text: "Type a request or turn on voice. Use @ to attach context and / to find commands." },
 ];
 const GuideContext = createContext<() => void>(() => {});
@@ -58,7 +58,7 @@ function StartupGuide({ close }: { close: () => void }) {
   return (
     <Dialog open onClose={close} title={`Welcome to ${APP_NAME}`} description="Get started in three steps. You can reopen this guide from Settings → General."
       footer={<>
-        <Button variant="secondary" onClick={connections}>Open Connections</Button>
+        <Button variant="secondary" onClick={connections}>Open Plugin Marketplace</Button>
         <Button variant="primary" onClick={close}>Done</Button>
       </>}>
       <audio ref={audio} src="/maya-startup-guide.wav" preload="none" onPlay={() => setSpeaking(true)}

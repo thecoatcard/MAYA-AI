@@ -55,12 +55,22 @@ describe("agent features", () => {
     setTimeout(() => a.abort(), 5);
     await expect(p).rejects.toThrow(/Abort/);
   });
-  it("loads project instructions", () => {
+  it("loads project instructions with COATCARD.md > AGENT.md > AGENTS.md precedence and 16 KiB cap", () => {
     const d = mkdtempSync(join(tmpdir(), "cc-"));
     expect(loadProjectInstructions(d)).toBe("");
+    writeFileSync(join(d, "AGENTS.md"), "plural agents");
+    expect(loadProjectInstructions(d)).toContain("plural agents");
     writeFileSync(join(d, "AGENT.md"), "be nice");
     expect(loadProjectInstructions(d)).toContain("be nice");
+    expect(loadProjectInstructions(d)).not.toContain("plural agents");
     writeFileSync(join(d, "COATCARD.md"), "primary");
     expect(loadProjectInstructions(d)).toContain("primary");
+    expect(loadProjectInstructions(d)).not.toContain("be nice");
+
+    writeFileSync(join(d, "COATCARD.md"), "a".repeat(20 * 1024));
+    const capped = loadProjectInstructions(d);
+    expect(Buffer.byteLength(capped, "utf8")).toBeLessThanOrEqual(16 * 1024);
+    expect(capped).toContain("truncated to 16 KiB");
+    expect(capped).toContain("COATCARD.md");
   });
 });

@@ -3,7 +3,7 @@ import { z } from "zod";
 import { skillRoots, type SkillDetail, type SkillInfo, type SkillManager, type SkillScan } from "@coatcard/core";
 
 const skillName = z.string().regex(/^[a-z0-9-]{1,64}$/, "invalid skill name");
-const source = z.enum(["project", "project-claude", "user", "user-claude"]);
+const source = z.enum(["project", "project-claude", "user", "user-claude", "builtin"]);
 
 /** zod params for skills.* (merged into the Rpc schema table). */
 export const skillSchemas = {
@@ -23,7 +23,7 @@ export async function handleSkills(mgr: SkillManager, method: SkillsMethod, p: a
   switch (method) {
     case "skills.list": {
       const scan: SkillScan = mgr.scan(cwd, !!p.refresh);
-      return { skills: scan.skills, warnings: scan.warnings, roots: skillRoots(cwd, mgr.userDir, mgr.home).map((r) => ({ source: r.source, dir: r.dir })) };
+      return { skills: scan.skills, warnings: scan.warnings, roots: skillRoots(cwd, mgr.userDir, mgr.home, mgr.builtinDir).map((r) => ({ source: r.source, dir: r.dir })) };
     }
     case "skills.get":
       return { skill: mgr.detail(cwd, p.name, p.source) };
