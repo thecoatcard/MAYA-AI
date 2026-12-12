@@ -5,6 +5,7 @@
   "scripts": {
     "build": "tsc -b",
     "test": "vitest run",
+    "test:aimagic": "node --import tsx --test scripts/aimagic.contract.mjs",
     "cli": "tsx apps/cli/src/main.ts",
     "embeddings:up": "docker compose up -d --wait embeddings",
     "embeddings:down": "docker compose down",
