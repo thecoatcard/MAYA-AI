@@ -2,7 +2,7 @@ import { z } from "zod";
 import { lstat, readFile, stat } from "node:fs/promises";
 import { realpath as realpathCb } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, extname, isAbsolute, join, relative, sep } from "node:path";
+import { dirname, extname, isAbsolute, join, posix, relative, sep } from "node:path";
 import { promisify } from "node:util";
 import type { Tool } from "@coatcard/core";
 import { inside } from "./util.js";
@@ -170,6 +170,201 @@ const REQUIRED_BY_EXT: Record<string, string[]> = {
   ".pptx": ["[Content_Types].xml", "_rels/.rels", "ppt/presentation.xml"],
 };
 
+const R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+function directChildren(parent: any, localName: string): any[] {
+  const out: any[] = [];
+  for (let n = parent?.firstChild; n; n = n.nextSibling) {
+    if (n.nodeType === 1 && n.localName === localName) out.push(n);
+  }
+  return out;
+}
+
+function firstChild(parent: any, localName: string): any | null {
+  for (let n = parent?.firstChild; n; n = n.nextSibling) {
+    if (n.nodeType === 1 && n.localName === localName) return n;
+  }
+  return null;
+}
+
+function elementsByLocalName(root: any, localName: string): any[] {
+  const list = root.getElementsByTagNameNS("*", localName);
+  const out: any[] = [];
+  for (let i = 0; i < list.length; i++) out.push(list.item(i));
+  return out;
+}
+
+function resolveZipTarget(basePart: string, target: string): string {
+  const clean = target.replace(/\\/g, "/");
+  if (clean.startsWith("/")) return posix.normalize(clean.slice(1));
+  const dir = posix.dirname(basePart);
+  return posix.normalize(dir === "." ? clean : posix.join(dir, clean));
+}
+
+function stripFormulaStringLiterals(formula: string): string {
+  return formula.replace(/"(?:[^"]|"")*"/g, " ");
+}
+
+function hasFormulaRefError(formula: string): boolean {
+  const stripped = stripFormulaStringLiterals(formula);
+  return /(?:^|[^A-Za-z0-9_])#REF!(?:[^A-Za-z0-9_]|$)/i.test(stripped);
+}
+
+/** Extract local sheet names referenced in an Excel formula (e.g. `Sheet2!A1`, `'Bad Sheet'!B2`). */
+function extractSheetRefsFromFormula(formula: string): string[] {
+  let s = stripFormulaStringLiterals(formula);
+  const refs: string[] = [];
+
+  s = s.replace(/'((?:[^']|'')+)'!/g, (_m, rawName: string) => {
+    const unescaped = rawName.replace(/''/g, "'");
+    if (!unescaped.startsWith("[")) {
+      for (const part of unescaped.split(":")) {
+        if (part) refs.push(part);
+      }
+    }
+    return " ";
+  });
+
+  const unquotedRe = /(?:^|[^A-Za-z0-9_.\]'"])([A-Za-z_][A-Za-z0-9_.]*(?::[A-Za-z_][A-Za-z0-9_.]*)?)!/g;
+  let m: RegExpExecArray | null;
+  while ((m = unquotedRe.exec(s)) !== null) {
+    for (const part of m[1].split(":")) {
+      if (part) refs.push(part);
+    }
+  }
+
+  return refs;
+}
+
+function validateXlsxSemantics(parsedDocs: Map<string, any>, errors: string[]): void {
+  const wbDoc = parsedDocs.get("xl/workbook.xml");
+  if (!wbDoc) return;
+
+  const relsById = new Map<string, string>();
+  const wbRelsDoc = parsedDocs.get("xl/_rels/workbook.xml.rels");
+  if (wbRelsDoc) {
+    for (const rel of elementsByLocalName(wbRelsDoc.documentElement, "Relationship")) {
+      const id = rel.getAttribute("Id") ?? "";
+      const target = rel.getAttribute("Target") ?? "";
+      const external = (rel.getAttribute("TargetMode") ?? "").toLowerCase() === "external";
+      if (id && target && !external) {
+        relsById.set(id, resolveZipTarget("xl/workbook.xml", target));
+      }
+    }
+  }
+
+  const sheetNamesLower = new Set<string>();
+  const sheetById = new Map<string, { name: string; sheetId: string; path: string }>();
+  const sheetByPath = new Map<string, { name: string; sheetId: string; path: string }>();
+
+  const sheetsEl = firstChild(wbDoc.documentElement, "sheets");
+  if (sheetsEl) {
+    for (const sEl of directChildren(sheetsEl, "sheet")) {
+      const name = sEl.getAttribute("name") ?? "";
+      const sheetId = sEl.getAttribute("sheetId") ?? "";
+      const rId = sEl.getAttributeNS(R_NS, "id") || sEl.getAttribute("r:id") || "";
+      const path = rId ? (relsById.get(rId) ?? "") : "";
+      if (name) sheetNamesLower.add(name.toLowerCase());
+      const info = { name, sheetId, path };
+      if (sheetId) sheetById.set(sheetId, info);
+      if (path) sheetByPath.set(path, info);
+    }
+  }
+
+  const definedNamesEl = firstChild(wbDoc.documentElement, "definedNames");
+  if (definedNamesEl) {
+    for (const dnEl of directChildren(definedNamesEl, "definedName")) {
+      const dnName = dnEl.getAttribute("name") ?? "(unnamed)";
+      const dnText = (dnEl.textContent ?? "").trim();
+      if (!dnText) continue;
+      if (hasFormulaRefError(dnText)) {
+        errors.push(`Defined name "${dnName}" contains #REF!`);
+      }
+      for (const refSheet of extractSheetRefsFromFormula(dnText)) {
+        if (!sheetNamesLower.has(refSheet.toLowerCase())) {
+          errors.push(`Defined name "${dnName}" references missing sheet "${refSheet}"`);
+        }
+      }
+    }
+  }
+
+  const formulaCellsBySheetId = new Map<string, Set<string>>();
+  const wsPaths = new Set<string>();
+  for (const info of sheetById.values()) {
+    if (info.path) wsPaths.add(info.path);
+  }
+  for (const partPath of parsedDocs.keys()) {
+    if (/^xl\/worksheets\/[^/]+\.xml$/i.test(partPath)) {
+      wsPaths.add(partPath);
+    }
+  }
+
+  for (const wsPath of wsPaths) {
+    const wsDoc = parsedDocs.get(wsPath);
+    if (!wsDoc) continue;
+    const sheetInfo = sheetByPath.get(wsPath);
+    const sheetLabel = sheetInfo?.name || wsPath;
+    const fSet = new Set<string>();
+    if (sheetInfo?.sheetId) {
+      formulaCellsBySheetId.set(sheetInfo.sheetId, fSet);
+    }
+
+    const sheetData = firstChild(wsDoc.documentElement, "sheetData");
+    if (!sheetData) continue;
+
+    for (const rowEl of directChildren(sheetData, "row")) {
+      for (const cEl of directChildren(rowEl, "c")) {
+        const cellRef = cEl.getAttribute("r") ?? "";
+        const cellType = cEl.getAttribute("t") ?? "";
+        const fEl = firstChild(cEl, "f");
+        if (fEl) {
+          if (cellRef) fSet.add(cellRef.toUpperCase());
+          const formulaText = fEl.textContent ?? "";
+          if (hasFormulaRefError(formulaText)) {
+            errors.push(`Formula in ${sheetLabel}!${cellRef || "(unknown)"} contains #REF!`);
+          }
+          for (const refSheet of extractSheetRefsFromFormula(formulaText)) {
+            if (!sheetNamesLower.has(refSheet.toLowerCase())) {
+              errors.push(
+                `Formula in ${sheetLabel}!${cellRef || "(unknown)"} references missing sheet "${refSheet}"`,
+              );
+            }
+          }
+        }
+        if (cellType === "e") {
+          const vEl = firstChild(cEl, "v");
+          if ((vEl?.textContent ?? "").trim().toUpperCase() === "#REF!") {
+            errors.push(`Cell ${sheetLabel}!${cellRef || "(unknown)"} has #REF! error value`);
+          }
+        }
+      }
+    }
+  }
+
+  const calcChainDoc = parsedDocs.get("xl/calcChain.xml");
+  if (calcChainDoc) {
+    let lastSheetId = "";
+    for (const cEl of elementsByLocalName(calcChainDoc.documentElement, "c")) {
+      const cellRef = cEl.getAttribute("r") ?? "";
+      const iAttr = cEl.getAttribute("i");
+      const sid = iAttr != null && iAttr !== "" ? iAttr : lastSheetId;
+      if (iAttr != null && iAttr !== "") lastSheetId = iAttr;
+
+      const sheetInfo = sid ? sheetById.get(sid) : undefined;
+      if (!sid || !sheetInfo) {
+        errors.push(
+          `Unresolved calcChain entry: cell ${cellRef || "(unknown)"} references missing sheetId "${sid}"`,
+        );
+        continue;
+      }
+      const fSet = formulaCellsBySheetId.get(sid);
+      if (!cellRef || !fSet || !fSet.has(cellRef.toUpperCase())) {
+        errors.push(`Unresolved calcChain entry: ${sheetInfo.name}!${cellRef || "(unknown)"} has no formula`);
+      }
+    }
+  }
+}
+
 /** Validate an OOXML document (.docx, .xlsx, .pptx) for ZIP integrity, required parts, well-formed XML, and macro-free status. */
 export async function validateOoxmlFile(absPath: string, displayPath: string): Promise<ValidateResult> {
   const ext = extname(absPath).toLowerCase();
@@ -206,6 +401,7 @@ export async function validateOoxmlFile(absPath: string, displayPath: string): P
   }
 
   const budget = { remaining: MAX_ZIP_UNCOMPRESSED_BYTES };
+  const parsedDocs = new Map<string, any>();
   for (const name of entryNames) {
     const entry = zip.files[name];
     let data: Buffer;
@@ -217,11 +413,16 @@ export async function validateOoxmlFile(absPath: string, displayPath: string): P
     }
     if (name.endsWith(".xml") || name.endsWith(".rels")) {
       try {
-        parseXmlStrict(data.toString("utf8"), name);
+        const doc = parseXmlStrict(data.toString("utf8"), name);
+        if (ext === ".xlsx") parsedDocs.set(name, doc);
       } catch (e: any) {
         errors.push(e?.message ?? String(e));
       }
     }
+  }
+
+  if (ext === ".xlsx") {
+    validateXlsxSemantics(parsedDocs, errors);
   }
 
   return {

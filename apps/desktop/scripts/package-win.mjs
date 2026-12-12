@@ -39,8 +39,10 @@ try {
   runPnpm(["--filter", "@coatcard/desktop", "exec", "electron-builder", "--projectDir", stage, "--win", "nsis", "--x64", "--publish", "never"]);
 
   const exe = path.join(stage, "release", "win-unpacked", "Maya AI.exe");
-  const unpackedDocxSkill = path.join(stage, "release", "win-unpacked", "resources", "app", "node_modules", "@coatcard", "tools-office", "skills", "docx", "SKILL.md");
-  if (!existsSync(unpackedDocxSkill)) throw new Error(`Missing packaged built-in docx skill: ${unpackedDocxSkill}`);
+  for (const skill of ["docx", "xlsx"]) {
+    const unpackedSkill = path.join(stage, "release", "win-unpacked", "resources", "app", "node_modules", "@coatcard", "tools-office", "skills", skill, "SKILL.md");
+    if (!existsSync(unpackedSkill)) throw new Error(`Missing packaged built-in ${skill} skill: ${unpackedSkill}`);
+  }
   const smoke = spawnSync(exe, [], {
     cwd: stage,
     env: { ...process.env, COATCARD_SMOKE: "1" },
@@ -60,8 +62,10 @@ try {
   if (install.error || install.status !== 0) throw new Error(`Installer smoke check failed (${install.error?.message ?? install.status}).`);
   const installedExe = path.join(installDir, "Maya AI.exe");
   if (!existsSync(installedExe)) throw new Error("Installer did not create Maya AI.exe.");
-  const installedDocxSkill = path.join(installDir, "resources", "app", "node_modules", "@coatcard", "tools-office", "skills", "docx", "SKILL.md");
-  if (!existsSync(installedDocxSkill)) throw new Error(`Missing installed built-in docx skill: ${installedDocxSkill}`);
+  for (const skill of ["docx", "xlsx"]) {
+    const installedSkill = path.join(installDir, "resources", "app", "node_modules", "@coatcard", "tools-office", "skills", skill, "SKILL.md");
+    if (!existsSync(installedSkill)) throw new Error(`Missing installed built-in ${skill} skill: ${installedSkill}`);
+  }
   const installedSmoke = spawnSync(installedExe, [], {
     cwd: installDir,
     env: { ...process.env, COATCARD_SMOKE: "1" },
