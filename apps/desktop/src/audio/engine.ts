@@ -38,6 +38,7 @@ export class AudioEngine {
   };
 
   async startMic(onChunk: (pcmBase64: string) => void, signal?: AbortSignal) {
+    signal?.throwIfAborted();
     const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
     stream.getAudioTracks().forEach((track) => { track.enabled = false; });
     let context: AudioContext | undefined;
@@ -45,6 +46,8 @@ export class AudioEngine {
       signal?.throwIfAborted();
       const ctx = context = new AudioContext();
       await ctx.audioWorklet.addModule("/capture-worklet.js");
+      signal?.throwIfAborted();
+      if (ctx.state === "suspended") await ctx.resume();
       signal?.throwIfAborted();
       const node = new AudioWorkletNode(ctx, "capture");
       node.port.onmessage = (e: MessageEvent<Float32Array>) => {
@@ -66,6 +69,7 @@ export class AudioEngine {
   setOpen(open: boolean) {
     this.muted = !open;
     this.mic?.stream.getAudioTracks().forEach((t) => { t.enabled = open; });
+    if (open && this.mic?.ctx.state === "suspended") void Promise.resolve(this.mic.ctx.resume()).catch(() => {});
   }
   stopMic() {
     this.mic?.stream.getTracks().forEach((t) => t.stop());

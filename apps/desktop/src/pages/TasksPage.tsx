@@ -12,6 +12,7 @@ import { PermissionCard } from "../components/PermissionCard.js";
 import { PlanCard } from "../components/PlanCard.js";
 import { AgentSteps } from "../components/AgentSteps.js";
 import { QuestionCard } from "../components/QuestionCard.js";
+import { ComposioConnectCard } from "../components/ComposioConnectCard.js";
 import { Markdown } from "../lib/markdown.js";
 import { fmtDuration, timeAgo } from "../lib/format.js";
 import { MAX_RUNNING, STATUS_LABEL, STATUS_TONE, canCancel, canChangeMode, canStart, elapsedMs, isActive, isFinished, modeBlurb, needsInputCount, runningCount, sortTasks, todoProgress, type Task, type TaskStatus, type TaskStep } from "../lib/tasks.js";
@@ -27,16 +28,15 @@ import { appendToDraft, registerComposerInsert } from "../lib/composerBus.js";
 import { createModeParams, effectiveMode, taskModeLabel, taskModeLine } from "../lib/taskMode.js";
 import { PageToolbar } from "../components/PageToolbar.js";
 import { Badge, Banner, EmptyState, Skeleton, Tag } from "../ui/index.js";
+import { withAttachments, promptError, type TextAttachment } from "../lib/prompt.js";
 
 export type TasksStore = ReturnType<typeof useTasks>;
 const MAX_ATTACH = 200 * 1024;
-type TextAttachment = { name: string; text: string };
 export function taskTodosForDisplay(todos: Task["todos"], terminal: boolean): Task["todos"] {
   return terminal ? todos.map((todo) => (/progress|run/i.test(todo.status) ? { ...todo, status: "stopped" } : todo)) : todos;
 }
 export function composeTaskPrompt(files: TextAttachment[], prompt: string, hasImages: boolean): string {
-  const attached = files.map((f) => `Attached file ${f.name}:\n\`\`\`\n${f.text}\n\`\`\``).join("\n\n");
-  return [attached, prompt.trim()].filter(Boolean).join("\n\n") || (hasImages ? "Look at the attached image(s)." : "");
+  return withAttachments(files, prompt) || (hasImages ? "Look at the attached image(s)." : "");
 }
 
 function StatusIcon({ s, size = 14 }: { s: TaskStatus; size?: number }) {
@@ -69,6 +69,7 @@ function Composer({ store, onCreated, running, globalMode }: { store: TasksStore
   const [err, setErr] = useState<string | null>(null);
   const [warnings, setWarnings] = useState<string[]>([]);
   const [files, setFiles] = useState<TextAttachment[]>([]);
+  const reading = useRef(0);
   const [dropping, setDropping] = useState(false);
   // the mode of THIS task: null = the default (the current global mode, snapshotted by the backend)
   const [picked, setPicked] = useState<Mode | null>(null);
@@ -99,12 +100,15 @@ function Composer({ store, onCreated, running, globalMode }: { store: TasksStore
   };
   const full = running >= MAX_RUNNING;
   const submit = async () => {
+    if (reading.current || tray.isBusy()) { setErr("Wait for the attachments to finish loading."); return; }
     if ((!prompt.trim() && !files.length && !okImages(tray.items).length) || busy) return;
     const mp = createModeParams(picked, confirmed);
     if ("error" in mp) { setErr(mp.error); return; }
-    setBusy(true); setErr(null); setWarnings([]);
     const pics = okImages(tray.items);
     const taskPrompt = composeTaskPrompt(files, prompt, pics.length > 0);
+    const problem = promptError(taskPrompt, "task");
+    if (problem) { setErr(problem); return; }
+    setBusy(true); setErr(null); setWarnings([]);
     const r = await store.create(taskPrompt, title, true, { ...mp, images: pics.length ? tray.wire() : undefined });
     setBusy(false);
     if (r.warnings?.length) setWarnings(r.warnings);
@@ -159,9 +163,9 @@ function Composer({ store, onCreated, running, globalMode }: { store: TasksStore
         {!showTitle && <button type="button" className="btn small ghost" onClick={() => setShowTitle(true)}><PlusIcon size={14} /> Add title</button>}
         <button type="button" className="btn small ghost" aria-label="Attach files or images" title={`Attach text files up to ${MAX_ATTACH / 1024} KB and up to ${MAX_IMAGES} images.`} onClick={() => imgInput.current?.click()}><ImageIcon size={14} /> Attach files</button>
         <span className="muted small grow">Enter starts. Shift+Enter adds a line. {running}/{MAX_RUNNING} active{full ? ". New tasks wait until one finishes." : "."}</span>
-        <button type="button" className="btn primary" disabled={(!prompt.trim() && !okImages(tray.items).length) || busy} onClick={() => void submit()}>{busy ? "Starting..." : "Start"}</button>
+        <button type="button" className="btn primary" disabled={(!prompt.trim() && !files.length && !okImages(tray.items).length) || busy} onClick={() => void submit()}>{busy ? "Starting..." : "Start"}</button>
       </div>
-      <input ref={imgInput} type="file" multiple hidden onChange={(e) => { void pickAny(e.target.files); }} />
+      <input ref={imgInput} type="file" multiple hidden onChange={(e) => { reading.current++; void pickAny(e.target.files).finally(() => { reading.current--; }); }} />
       {err && <p className="inline-err" role="alert"><AlertIcon size={14} /> {err}</p>}
       {warnings.length > 0 && <ul className="tc-warnings" aria-label="Mention warnings">{warnings.map((w, i) => <li key={i} className="notice" role="alert"><AlertIcon size={14} />{w}</li>)}</ul>}
     </section>
@@ -254,7 +258,8 @@ export function TaskDetail({ t, store, inbox, mode, onClose }: { t: Task; store:
   const perms = inbox.perms.filter((p) => p.taskId === t.id);
   const plans = inbox.plans.filter((p) => p.req.taskId === t.id && p.status === "pending");
   const qs = inbox.questions.filter((q) => q.req.taskId === t.id && q.status === "pending");
-  const waiting = perms.length + plans.length + qs.length;
+  const connects = inbox.connectRequests.filter((r) => r.taskId === t.id);
+  const waiting = perms.length + plans.length + qs.length + connects.length;
   const blurb = modeBlurb(t.mode ?? mode);
   const active = isActive(t.status);
   return (
@@ -277,6 +282,7 @@ export function TaskDetail({ t, store, inbox, mode, onClose }: { t: Task; store:
           {plans.map((p) => <PlanCard key={p.req.id} entry={p} onReply={inbox.replyPlan} />)}
           {perms.map((p) => <PermissionCard key={p.id} perm={p} onReply={inbox.replyPerm} onPreview={inbox.previewPerm} onRevise={inbox.revisePerm} />)}
           {qs.map((e) => <QuestionCard key={e.req.id} entry={e} onAnswer={inbox.answerQuestion} />)}
+          {connects.map((r) => <ComposioConnectCard key={r.id} req={r} onReply={inbox.replyConnect} />)}
         </section>
       )}
       {inbox.error && <p className="inline-err" role="alert"><AlertIcon size={14} /> {inbox.error}</p>}

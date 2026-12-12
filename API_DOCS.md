@@ -1,6 +1,8 @@
 # Coatcard AiMagic Backend API — Developer Guide (Latest)
 
-**Base URL:** `http://localhost:3000` (development) · `https://aimagicbackend.onrender.com` (production)
+**Base URL** · `http://127.0.0.1:3001` (development) · `https://aimagicbackend.onrender.com` (hosted default)
+
+See the [Coatcard route map](docs/coatcard-audit/sdk.md) for client entry points, limits and backend sources. The desktop and CLI use the original user JWT flow. The SDK also offers explicit installation session creation, refresh and logout.
 **Content-Type:** `application/json` for all requests and responses (except `/v1/metrics`, `/v1/generate/stream`, and `/v1/ai/stream`)
 
 > Verified directly against `AiMagicBackend/src/` routes and contracts.
@@ -38,7 +40,7 @@ Step 4:  POST /auth/logout  ->  Current session invalidated
 
 ### Session & Rate-Limit Enforcement
 
-- Standard users have single-device session enforcement (logging in on a new device invalidates the oldest session; the old device receives `401`).
+- Standard users have one active session per client. Use `coatcard` for desktop and `cli` for a separate CLI session. A new login with the same client can invalidate the previous session.
 - Every AI endpoint enforces per-minute (`RATE_LIMIT_EXCEEDED`) and daily plan (`DAILY_LIMIT_EXCEEDED`) limits via Redis-backed atomic counters, with automatic quota refunds when an upstream provider fails.
 
 ---
@@ -52,7 +54,8 @@ Send a 6-digit OTP to the given email. Throttled: 5 req/min per IP, 3 OTPs/10 mi
 **Request:**
 ```json
 {
-  "email": "user@example.com"
+  "email": "user@example.com",
+  "client": "coatcard"
 }
 ```
 
@@ -76,6 +79,7 @@ Verify the 6-digit OTP and issue a JWT session token. Throttled: 10 attempts/min
 ```json
 {
   "email": "user@example.com",
+  "client": "coatcard",
   "otp": "123456",
   "referralCode": "OPTIONAL_CODE"
 }
@@ -124,7 +128,7 @@ Return the authenticated user's email and role. Requires `Authorization: Bearer 
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/auth/v2/installations/session` | Exchange user JWT for a v2 installation session (`product`: `flow` \| `interview` \| `dictation`, `platform`, `version`) |
+| `POST` | `/auth/v2/installations/session` | Exchange a user JWT for a v2 installation session. Coatcard sends `product: "coatcard"`, `platform` and `version`. Other products include `flow`, `interview` and `dictation`. |
 | `POST` | `/auth/v2/installations/refresh` | Rotate refresh token (`refresh_token`, `installation_id`) |
 | `POST` | `/auth/v2/installations/logout` | Revoke refresh token and installation (`refresh_token`, `installation_id?`) |
 | `POST` | `/auth/v2/web/session` | Issue web BFF session (requires `x-web-bff-secret`) |
@@ -159,7 +163,7 @@ Generate text, function calls, or audio (TTS) with full conversation history, to
     { "role": "user", "parts": [{ "text": "Hi" }] },
     { "role": "model", "parts": [{ "text": "Hello!" }] }
   ],
-  "systemInstruction": "Max 8192 characters",
+  "systemInstruction": "Max 32768 characters",
   "model": "optional-model-name",
   "temperature": 0.7,
   "maxOutputTokens": 4096,

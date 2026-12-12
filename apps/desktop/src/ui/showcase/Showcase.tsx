@@ -7,7 +7,7 @@ import { applyTheme } from "../../lib/theme/apply.js";
 import { BUILTIN_THEMES, resolveTheme } from "../../lib/theme/registry.js";
 import {
   Badge, Banner, Button, Card, Checkbox, Chip, Cluster, Dialog, Divider, EmptyState, FormField, IconButton, Input, Kbd, KbdCombo, ListRow, Menu, MenuItem, MenuLabel, MenuSeparator,
-  PanelHeader, Popover, Radio, RadioGroup, SearchInput, SectionHeader, Segmented, Select, Skeleton, SortTh, Spinner, Stack, StatusDot, Switch, Table, Tabs, Tag, Textarea, ToastViewport, Tooltip, VisuallyHidden,
+  PanelHeader, Popover, Radio, RadioGroup, SearchInput, SectionHeader, Segmented, Select, Skeleton, SortTh, Spinner, Stack, StatusDot, Switch, Table, Tabs, Tag, Textarea, ToastViewport, VisuallyHidden,
   type SortDir,
 } from "../index.js";
 import "./showcase.css";

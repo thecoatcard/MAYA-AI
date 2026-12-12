@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import type { Mode } from "../lib/modes.js";
 import { ALLOW_ALL_POINTS, MODES, modeInfo } from "../lib/modes.js";
-import { runningCount, type Job, type useJobs } from "../hooks/useJobs.js";
+import { runningCount, type useJobs } from "../hooks/useJobs.js";
 import { newerCount, type Checkpoint, type useCheckpoints } from "../hooks/useCheckpoints.js";
-import { fmtDuration, formatSize, plural, timeAgo } from "../lib/format.js";
+import { formatSize, plural, timeAgo } from "../lib/format.js";
 import { AlertIcon, CheckIcon, ChevronDown, RefreshIcon, ShieldAlertIcon, SpinnerIcon, TerminalIcon } from "./Icons.js";
 import { Popover } from "./Popover.js";
 import { JobsList } from "./JobsList.js";
@@ -198,10 +198,21 @@ export function UndoMenu({ cps, busy, onNotice }: UndoProps) {
 }
 
 /** Mode, Jobs and Undo: the group at the left of the composer toolbar. */
-export function ModeBar({ mode, pending, onSet, jobs, cps, busy, onNotice, modeSupported }: ModeProps & { jobs: ReturnType<typeof useJobs>; cps: ReturnType<typeof useCheckpoints>; busy: boolean; onNotice: UndoProps["onNotice"]; modeSupported: boolean }) {
+export function ModeBar({ mode, pending, onSet, jobs, cps, busy, onNotice, modeSupported, workspaceTrusted, onToggleTrust }: ModeProps & { jobs: ReturnType<typeof useJobs>; cps: ReturnType<typeof useCheckpoints>; busy: boolean; onNotice: UndoProps["onNotice"]; modeSupported: boolean; workspaceTrusted?: boolean; onToggleTrust?: (trusted: boolean) => void }) {
   return (
     <div className="mode-bar" role="toolbar" aria-label="Permissions, jobs and undo">
       {modeSupported && <ModePill mode={mode} pending={pending} onSet={onSet} />}
+      {onToggleTrust && (
+        <button
+          type="button"
+          className="btn small"
+          aria-pressed={!!workspaceTrusted}
+          title={workspaceTrusted ? "Trusted workspace: local file reads and test commands do not taint the session. Click to untrust." : "Untrusted workspace: local reads and commands taint the session. Click to trust this workspace."}
+          onClick={() => onToggleTrust(!workspaceTrusted)}
+        >
+          {workspaceTrusted ? "Trusted" : "Untrusted"}
+        </button>
+      )}
       <JobsMenu jobs={jobs} />
       <UndoMenu cps={cps} busy={busy} onNotice={onNotice} />
     </div>

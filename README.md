@@ -11,7 +11,7 @@ The desktop startup guide introduces workspace setup, Gemini connections, and ch
  mic/speaker                         keys live ONLY here
      |                                       |
  React UI (apps/desktop/src) --events/RPC--> Node sidecar (apps/desktop/sidecar) --> @coatcard/core  (Agent loop, Permissions, ToolRegistry)
-   (webview, no secrets)                                                         |-> @coatcard/models (Gemini + key-rotation pool)
+   (webview, no secrets)                                                         |-> @coatcard/models (AiMagic REST and SSE)
      ^  Electron IPC (preload bridge; main <-> sidecar stdio JSON lines)  or  browser dev: SSE /events + POST /rpc   |-> @coatcard/voice  (Gemini Live session, tool calls)
      |                                                                           '-> tools-* (fs, office, github, notion, gmail, agent)
  Electron main (apps/desktop/electron) spawns/kills the sidecar        CLI (apps/cli) uses the same core + tools
@@ -22,20 +22,23 @@ The desktop startup guide introduces workspace setup, Gemini connections, and ch
 | Path | Purpose |
 | --- | --- |
 | `packages/core` | Agent loop, tool registry, permissions, compaction, instructions |
-| `packages/models` | Gemini client, multi-key pool with cooldown/rotation, model priority list |
+| `packages/models` | AiMagic client, model routing and fallback, optional direct Gemini provider |
 | `packages/voice` | Gemini Live session (audio/text in, audio/transcripts out, tool calls, reconnect) |
 | `packages/tools-fs` | read/write/edit, glob, grep, bash |
 | `packages/tools-office` | docx / xlsx / pptx / pdf read and write |
 | `packages/tools-github`, `tools-gmail`, `tools-notion` | Service integrations (optional tokens) |
 | `packages/tools-web` | `web_search` (ddgs or DuckDuckGo fallback) and `web_fetch` (SSRF-guarded) |
-| `packages/rag` | Codebase search: incremental hybrid index, local (Ollama) or Gemini embeddings |
+| `packages/rag` | Codebase search with an incremental index and Ollama or AiMagic embeddings |
 | `packages/tools-agent` | Sub-agent spawning, the `decide` tool and `ask_user` (the model asks you when it is unsure) |
 | `apps/cli` | Terminal front end |
 | `apps/desktop` | Desktop app (UI, sidecar, Electron shell) |
 
 ## Environment (see `.env.example`; copy to `.env`, never commit)
 
-`GEMINI_API_KEYS` (required, comma-separated; `GEMINI_API_KEY` for one), `COATCARD_MODELS`, `COATCARD_LIVE_MODELS`,
+Sign in by email in the desktop app. The CLI and standalone Instagram worker require an `AIMAGIC_TOKEN` JWT.
+Set `AIMAGIC_BASE_URL=http://127.0.0.1:3001` in the launch environment for local development. The default is `https://aimagicbackend.onrender.com`. For the real Fastify, MongoDB and Redis contract suite, see [running the integration checks](docs/coatcard-audit.md#verification).
+The desktop sidecar and CLI load `.env`. Export the variables in the launching shell for Electron main and the standalone worker.
+Only direct Gemini Live voice needs `GEMINI_API_KEYS` or `GEMINI_API_KEY`. Additional settings include `COATCARD_MODELS`, `COATCARD_LIVE_MODELS`,
 `COATCARD_DECISION_MODEL`, `GITHUB_TOKEN`, `NOTION_TOKEN`, `GMAIL_USER`, `GMAIL_APP_PASSWORD`.
 Dev-only: `COATCARD_CWD` (sidecar working dir), `BRIDGE_PORT` (default 8787), `VITE_BRIDGE` (UI bridge URL), `BRIDGE_ORIGINS`.
 
@@ -44,6 +47,10 @@ second attempt on the next slot when the first has produced nothing; `COATCARD_R
 (default keeps `COATCARD_MODELS` priority order); `COATCARD_THINKING_DEFAULT=model` restores the model's own thinking default
 (default sends a LOW budget unless the UI toggle is on or the task is clearly complex); `COATCARD_THOUGHTS=off` stops requesting thought summaries.
 Benchmark: `npx tsx apps/cli/src/bench.ts [--baseline] [--reps=2]` (real calls; prints TTFT, total time, tok/s, cached tokens).
+
+Run `node --import tsx scripts/bench-aimagic.mjs` for a loopback benchmark with simulated responses.
+Each row gives p50 and p95 milliseconds and HTTP requests per operation. For the Electron smoke test,
+set `COATCARD_SMOKE=1` and `COATCARD_SMOKE_CHAT=1` to include a real chat request against the configured backend.
 
 ## Run
 
@@ -68,7 +75,7 @@ Tests / types: `npx vitest run`, `npx tsc -p tsconfig.json --noEmit`.
 ## Local embeddings (Docker)
 
 Codebase search (`search_codebase`, package `packages/rag`) embeds code chunks. By default (`COATCARD_EMBED_PROVIDER=auto`) it uses a
-local Ollama server when one is reachable, then the Gemini keys, then keyword-only search.
+local Ollama server when one is reachable, then AiMagic with the signed-in account, then keyword-only search.
 In the desktop app, open **Working folder → Workspace index settings** to see indexing progress,
 check whether semantic or keyword search is active, and request an incremental reindex.
 
@@ -78,8 +85,8 @@ curl http://127.0.0.1:11434/api/embed -d '{"model":"nomic-embed-text","input":["
 pnpm embeddings:logs        # pnpm embeddings:down stops it and keeps the model volume
 ```
 
-Force local with `COATCARD_EMBED_PROVIDER=local` (or `gemini` / `none`) in `.env`; other models via `EMBED_MODEL` (compose) and
-`COATCARD_EMBED_MODEL` (app). Local embedding requests stay on your machine, and the port is bound to 127.0.0.1.
+Set `COATCARD_EMBED_PROVIDER` to `local`, `aimagic` or `none` in `.env` to select a provider explicitly.
+Choose a model with `EMBED_MODEL` (compose) and `COATCARD_EMBED_MODEL` (app). Local embedding requests use 127.0.0.1.
 Search excerpts returned to the assistant still become part of its model context. CPU is enough for local embeddings (~1 GB RAM).
 Details: `packages/rag/README.md`.
 

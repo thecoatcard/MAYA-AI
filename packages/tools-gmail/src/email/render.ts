@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { blocksHtml, blocksText, defaultMdStyle, inlineHtml, inlineText, parseInline, parseMarkdown, type Block, type MdStyle } from "./markdown.js";
-import { htmlToText, sanitizeHtml, MAX_HTML_BYTES } from "./sanitize.js";
+import { htmlToText, sanitizeHtml } from "./sanitize.js";
 import { FONT, NEUTRAL, THEME_NAMES, esc, resolveTheme, safeUrl, mix, type Theme } from "./util.js";
 
 export const MAX_EMAIL_BYTES = 2 * 1024 * 1024;

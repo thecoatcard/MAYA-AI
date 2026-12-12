@@ -2,13 +2,15 @@ import { randomUUID } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
+import { PROMPT_LIMITS } from "../shared/promptLimits.js";
 import {
-  CheckpointStore, MemoryStore, describeError, logDetail, shortDetail, type UserError, ModeController, SkillManager, PERMISSION_MODES, desktopMemoryDir, PERSISTABLE_MODES, applyPatch, formatProjectContext, loadWorkspaceMode, newSessionId, patchSchema, projectInfo, saveWorkspaceMode,
+  CheckpointStore, MemoryStore, describeError, logDetail, shortDetail, type UserError, ModeController, SkillManager, PERMISSION_MODES, desktopMemoryDir, PERSISTABLE_MODES, applyPatch, formatProjectContext, loadProjectInstructions, loadWorkspaceMode, loadWorkspaceTrust, newSessionId, patchSchema, projectInfo, saveWorkspaceMode, saveWorkspaceTrust,
   type ApprovedBy, type AskInfo, type Decision, type DecisionDetail, type Message, type PermissionMode, type PlanReview,
   IMAGE_ID, IMAGE_LIMITS, base64Chars, decodeImages, deleteAttachments, findAttachment, imageExt, imagePart, imageRefs, readAttachment, safeImageName, saveAttachment, type DecodedImage, type ImagePart,
 } from "@coatcard/core";
 import { PlanBroker, planReplySchema } from "./plans.js";
 import { QuestionBroker, questionReplySchema, type AskUser } from "./questions.js";
+import { ComposioConnectBroker, composioConnectReplySchema, type ConnectAppFn } from "./composioConnect.js";
 import { previewField } from "./preview.js";
 import { RagManager, type RagApi } from "./rag.js";
 import { redactSecrets, jobOutput, killJob, listJobsFor, onJobEvent, shutdownJobs } from "@coatcard/tools-fs";
@@ -60,11 +62,25 @@ export interface TextAgentLike {
   /** Live conversation history (the real Agent exposes it); needed for sessions. */
   history?: Message[];
   todos?: unknown[];
+  /** Whether this agent/session has been tainted by untrusted content. */
+  tainted?: boolean;
+  /** Reasons why this agent/session was marked tainted. */
+  taintReasons?: string[];
+  /** Restore taint state (e.g. on session load) or clear on new session. */
+  restoreTainted?(tainted: boolean, reasons?: string[]): void;
+  /** Mark this agent/session as tainted by untrusted content. */
+  markTainted?(reason?: string): void;
+  /** Update workspace trust on this agent's permissions. */
+  setTrustedWorkspace?(trusted: boolean): void;
+  /** Subscribe to taint state/reason changes. */
+  subscribeTaint?(fn: (tainted: boolean, reasons: string[]) => void): () => void;
 }
 export interface AgentHandlers {
   ask: AskFn;
   /** ask_user: routes the model's question to the UI (question.request / question.reply). Resolves {cancelled:true} when abandoned. */
   askUser: AskUser;
+  /** Optional: prompt the user in-chat to connect a Composio app. */
+  connectApp?: ConnectAppFn;
   /** Optional: a rendered preview (e.g. gmail_preview) for the UI. */
   showPreview?: (p: unknown) => void;
   /** Working directory the agent must operate in (the current workspace). */
@@ -97,6 +113,7 @@ export interface AgentHandlers {
 export interface TaskAgentHandlers {
   ask: AskFn;
   askUser: AskUser;
+  connectApp?: ConnectAppFn;
   /** Optional: a rendered preview (e.g. gmail_preview) for the UI. */
   showPreview?: (p: unknown) => void;
   cwd: string;
@@ -121,7 +138,7 @@ export interface TaskAgentHandlers {
 export interface Deps {
   /** Build the text agent; `ask` routes permission prompts to the UI. */
   makeAgent(h: AgentHandlers): TextAgentLike;
-  startVoice(h: { ask: AskFn; askUser: AskUser; events: VoiceEventsLike; cwd: string; modes: ModeController }): Promise<VoiceSessionLike>;
+  startVoice(h: { ask: AskFn; askUser: AskUser; connectApp?: ConnectAppFn; reviewPlan: (plan: string) => Promise<PlanReview>; events: VoiceEventsLike; cwd: string; modes: ModeController; onNote?: (text: string) => void; onTodos?: (todos: TaskTodo[]) => void }): Promise<VoiceSessionLike>;
   /** Separate agent (own history) for background tasks. Defaults to makeAgent with no-op text handlers. */
   makeTaskAgent?(h: TaskAgentHandlers): TaskAgentLike;
   workspace?: Workspace;
@@ -153,10 +170,10 @@ const b64 = (u: Uint8Array) => Buffer.from(u).toString("base64");
 
 /** Limits (also protect the sidecar from a compromised/buggy renderer). */
 export const LIMITS = {
-  chatText: 50_000,
+  chatText: PROMPT_LIMITS.chat,
   path: 4096,
   title: 200,
-  voiceText: 10_000,
+  voiceText: PROMPT_LIMITS.voice,
   speechText: 2400,
   audioB64: 256 * 1024, // ~192 KB PCM per chunk; real chunks are a few KB
   pendingPermissions: 50,
@@ -181,12 +198,13 @@ const schemas = {
   "chat.abort": empty,
   "workspace.get": empty,
   "workspace.set": z.object({ path: z.string().min(1).max(LIMITS.path) }),
+  "workspace.trust": z.object({ trusted: z.boolean() }),
   "sessions.list": empty,
   "sessions.new": empty,
   "sessions.load": z.object({ id: sessionId }),
   "sessions.delete": z.object({ id: sessionId }),
   "sessions.rename": z.object({ id: sessionId, title: z.string().trim().min(1).max(LIMITS.title) }),
-  "task.run": z.object({ text: z.string().min(1).max(LIMITS.chatText) }),
+  "task.run": z.object({ text: z.string().min(1).max(TASK_LIMITS.prompt) }),
   "task.list": empty,
   "task.cancel": z.object({ id: z.string().min(1).max(100) }),
   "tasks.list": empty,
@@ -220,6 +238,7 @@ const schemas = {
   "composio.disconnect": z.object({ toolkit: z.string().regex(/^[a-z][a-z0-9_-]{0,79}$/i) }).strict(),
   "composio.reviewed": empty,
   "composio.trust-read": z.object({ tool: z.string().regex(/^[A-Z][A-Z0-9_]{1,119}$/), enabled: z.boolean() }).strict(),
+  "composio.connect.reply": composioConnectReplySchema,
   "instagram.draft": z.object({
     text: z.string().max(INSTAGRAM_MESSAGE_LIMIT).trim().min(1),
     history: z.string().max(INSTAGRAM_HISTORY_LIMIT).trim().optional(),
@@ -305,6 +324,7 @@ export class Rpc {
   readonly activity: ActivityLog;
   readonly tasks: TaskManager;
   readonly questions: QuestionBroker;
+  readonly composioConnect: ComposioConnectBroker;
   readonly userMemory: MemoryStore;
   readonly skills: SkillManager;
   readonly agents: AgentManager;
@@ -313,6 +333,10 @@ export class Rpc {
   readonly rag: RagManager;
   readonly secrets: SecretsApplier;
   private agentStale = false;
+  private accountGeneration = 0;
+  private sendGeneration = 0;
+  private changingConversation = false;
+  private preparingMessages = 0;
   private sessions: SessionStore;
   private env: NodeJS.ProcessEnv;
   private sid?: string;
@@ -322,10 +346,11 @@ export class Rpc {
   private deltaBuf = "";
   private turnEmitted = false;
   private turn?: TurnTracker;
-  private voiceSteps?: VoiceSteps;
   private ready?: Promise<void>;
   private offJobs?: () => void;
   private offMcp?: () => void;
+  private offTaint?: () => void;
+  private lastTaintKey = "";
 
   constructor(private deps: Deps, private emit: Emit) {
     this.workspace = deps.workspace ?? new Workspace({ cwd: process.cwd() });
@@ -343,7 +368,7 @@ export class Rpc {
     this.checkpoints = new CheckpointStore(this.workspace.cwd);
     this.mentions = new MentionHost({
       cwd: () => this.workspace.cwd, agents: this.agents, skills: this.skills, env: this.env, modes: this.modes, checkpoints: () => this.checkpoints,
-      newSession: async () => { this.assertIdle("start a new session"); await this.closeConversationVoice("new session"); this.resetConversation(); this.sid = this.newId(); this.emitSession(); return { id: this.sid }; },
+      newSession: () => this.newSession(),
     });
     this.plans = new PlanBroker(this.emit, {
       onAsked: (_id, tid) => { this.activity.push("tool", "exit_plan_mode: waiting for plan approval", "waiting"); this.refreshWaiting(tid); },
@@ -363,6 +388,7 @@ export class Rpc {
         this.refreshWaiting(i.taskId);
       },
     });
+    this.composioConnect = new ComposioConnectBroker(this.emit);
     this.tasks = new TaskManager({
       cwd: this.workspace.cwd,
       emit: (task) => this.emit("task.update", { task }),
@@ -392,9 +418,24 @@ export class Rpc {
     this.offJobs = onJobEvent((e) => this.emit("job", e));
   }
 
-  /** Keys/tokens changed (secrets.apply): new tasks/sessions pick them up at once; the chat agent is rebuilt (history kept) before its next turn. */
+  /** A changed account must never inherit the previous foreground agent or its pending approvals. */
   secretsChanged(names: string[] = []) {
-    this.agentStale = true;
+    if (names.some((n) => n === "AIMAGIC_TOKEN" || n === "AIMAGIC_EMAIL" || n === "AIMAGIC_BASE_URL")) {
+      this.accountGeneration++;
+      this.sendGeneration++;
+      this.tasks.abortAll();
+      this.clientGone();
+      try { this.agent?.abort?.(); } catch { /* callbacks from this account are ignored */ }
+      this.offTaint?.(); this.offTaint = undefined;
+      this.agent = undefined;
+      this.agentStale = false;
+      this.turn = undefined;
+      this.deltaBuf = "";
+      this.chatsInFlight = 0;
+      this.chatQueue = Promise.resolve();
+      this.resetConversation();
+      this.emitSession();
+    } else this.agentStale = true;
     this.emit("connections.changed", { names });
   }
 
@@ -409,12 +450,13 @@ export class Rpc {
     const fresh = this.getAgent();
     if (fresh.history && hist.length) fresh.history.splice(0, fresh.history.length, ...hist);
     if (Array.isArray(fresh.todos) && todos.length) fresh.todos.splice(0, fresh.todos.length, ...todos);
+    if (old.tainted) fresh.restoreTainted?.(true, old.taintReasons);
   }
 
   /** A task is "waiting-input" while any permission / question / plan review tagged with it is pending. */
   private refreshWaiting(taskId?: string) {
     if (!taskId) return;
-    let n = this.questions.count(taskId) + this.plans.count(taskId);
+    let n = this.questions.count(taskId) + this.plans.count(taskId) + this.composioConnect.count(taskId);
     for (const p of this.pending.values()) if (p.taskId === taskId) n++;
     this.tasks.setWaiting(taskId, n > 0);
   }
@@ -428,7 +470,13 @@ export class Rpc {
       this.tasks.noteMode(h.taskId, mode);
       if (prev === "plan" && reason === "user") this.plans.cancel("task", h.taskId); // leaving plan mode drops the pending plan card
     });
-    const handlers = { modes: ctl, checkpoints: new CheckpointStore(h.cwd), ask: this.askFor("task", h.taskId), askUser: this.questions.asker("task", { taskId: h.taskId }), showPreview: (p: unknown) => this.emit("tool.preview", { taskId: h.taskId, ...previewField(p) }), reviewPlan, cwd: h.cwd, taskId: h.taskId, onTool: h.onTool, onToolStart: h.onToolStart, onToolEnd: h.onToolEnd, onText: h.onText, onDelta: h.onDelta, onTodos: h.onTodos, onOutput: (c: { stream: "stdout" | "stderr"; text: string }, id?: string) => { if (id) this.emit("tool.output", { taskId: h.taskId, id, stream: c.stream, text: c.text }); }, onAgentStep: (s: ChildStepLike) => this.emit("agent.step", agentStepEvent(s, { taskId: h.taskId })) };
+    const connectApp = this.composioConnect.connector("task", { taskId: h.taskId });
+    const connectForTask: ConnectAppFn = (req) => {
+      const pending = connectApp(req);
+      this.refreshWaiting(h.taskId);
+      return pending.finally(() => this.refreshWaiting(h.taskId));
+    };
+    const handlers = { modes: ctl, checkpoints: new CheckpointStore(h.cwd), ask: this.askFor("task", h.taskId), askUser: this.questions.asker("task", { taskId: h.taskId }), connectApp: connectForTask, showPreview: (p: unknown) => this.emit("tool.preview", { taskId: h.taskId, ...previewField(p) }), reviewPlan, cwd: h.cwd, taskId: h.taskId, onTool: h.onTool, onToolStart: h.onToolStart, onToolEnd: h.onToolEnd, onText: h.onText, onDelta: h.onDelta, onTodos: h.onTodos, onOutput: (c: { stream: "stdout" | "stderr"; text: string }, id?: string) => { if (id) this.emit("tool.output", { taskId: h.taskId, id, stream: c.stream, text: c.text }); }, onAgentStep: (s: ChildStepLike) => this.emit("agent.step", agentStepEvent(s, { taskId: h.taskId })) };
     if (this.deps.makeTaskAgent) return this.deps.makeTaskAgent(handlers);
     return this.deps.makeAgent({ ...handlers, onThought: () => {}, onUsage: () => {}, thinking: () => false });
   }
@@ -457,6 +505,7 @@ export class Rpc {
   /** Deny (and tell the UI to drop the card for) every pending request of an origin (optionally of one task). Pending questions are cancelled too. */
   private denyPending(origin?: Origin, taskId?: string) {
     this.questions.cancel(origin, taskId);
+    this.composioConnect.cancel(origin, taskId);
     this.plans.cancel(origin, taskId);
     for (const [id, p] of [...this.pending]) {
       if (origin && p.origin !== origin) continue;
@@ -469,9 +518,23 @@ export class Rpc {
   }
 
   async handle(msg: { id?: number | string; method: string; params?: any }): Promise<{ id?: number | string; result?: unknown; error?: string }> {
+    const account = this.accountGeneration;
+    const send = this.sendGeneration;
     try {
       await this.init();
-      return { id: msg.id, result: await this.dispatch(msg.method, msg.params ?? {}) };
+      if (account !== this.accountGeneration) throw new Error("The signed-in account has changed.");
+      const changing = ["sessions.new", "sessions.load", "sessions.delete", "workspace.set"].includes(msg.method);
+      if (this.changingConversation && (changing || msg.method === "chat.send")) throw new Error("Please wait for the conversation to finish changing.");
+      if (changing && this.preparingMessages) throw new Error("Wait for the current message to finish sending.");
+      if (changing) this.changingConversation = true;
+      if (msg.method === "chat.send") this.preparingMessages++;
+      try {
+        if (msg.method === "chat.send" && send !== this.sendGeneration) throw new Error("Message cancelled.");
+        return { id: msg.id, result: await this.dispatch(msg.method, msg.params ?? {}) };
+      } finally {
+        if (changing) this.changingConversation = false;
+        if (msg.method === "chat.send") this.preparingMessages--;
+      }
     } catch (e) {
       return { id: msg.id, error: rpcMsg(e) };
     }
@@ -490,17 +553,26 @@ export class Rpc {
   }
 
   private getAgent(): TextAgentLike {
-    return (this.agent ??= this.deps.makeAgent({
-      ask: this.askFor("text"),
-      askUser: this.questions.asker("text", { turnId: () => this.turn?.id }),
-      showPreview: (p) => this.emit("tool.preview", { turnId: this.turn?.id, ...previewField(p) }),
+    if (this.agent) return this.agent;
+    const generation = this.accountGeneration;
+    const active = () => generation === this.accountGeneration;
+    const ask = this.askFor("text");
+    const askUser = this.questions.asker("text", { turnId: () => this.turn?.id });
+    const connect = this.composioConnect.connector("text", { turnId: () => this.turn?.id });
+    const review = this.plans.reviewer("text", { turnId: () => this.turn?.id });
+    const a = this.deps.makeAgent({
+      ask: async (...args) => active() ? ask(...args) : "deny",
+      askUser: async (q) => active() ? askUser(q) : { cancelled: true },
+      connectApp: async (r) => active() ? connect(r) : { connected: false, cancelled: true },
+      showPreview: (p) => { if (active()) this.emit("tool.preview", { turnId: this.turn?.id, ...previewField(p) }); },
       cwd: this.workspace.cwd,
       modes: this.modes,
-      reviewPlan: this.plans.reviewer("text", { turnId: () => this.turn?.id }),
+      reviewPlan: async (plan) => active() ? review(plan) : { decision: "reject" },
       checkpoints: this.checkpoints,
       thinking: () => this.thinkingOn,
-      onText: (text) => { this.turnEmitted = true; this.turn?.addChars(text.length); this.emit("text", { text, turnId: this.turn?.id }); },
+      onText: (text) => { if (!active()) return; this.turnEmitted = true; this.turn?.addChars(text.length); this.emit("text", { text, turnId: this.turn?.id }); },
       onDelta: (d) => {
+        if (!active()) return;
         if (d.type === "reset") { this.deltaBuf = ""; this.emit("text.reset", {}); return; }
         if (d.type === "thought") { this.turn?.thought(d.text, false); return; }
         this.deltaBuf += d.text;
@@ -508,22 +580,33 @@ export class Rpc {
         this.emit("text.delta", { text: d.text, turnId: this.turn?.id });
       },
       onTool: (name, args, status, callId) => {
+        if (!active()) return;
         this.flushText(); // a tool call ends the streamed reply that preceded it
         this.turn?.toolStart(name, args, callId); // no-op when onToolStart already opened the step
         this.emit("tool", { name, args, status, turnId: this.turn?.id });
         this.activity.push("tool", `${name} ${summarizeArgs(args)}`.trim(), status);
       },
-      onToolStart: (name, args, callId) => { this.turn?.toolStart(name, args, callId); },
+      onToolStart: (name, args, callId) => { if (active()) this.turn?.toolStart(name, args, callId); },
       onToolEnd: (name, args, info, callId) => {
+        if (!active()) return;
         this.turn?.toolEnd(name, args, info, callId);
         if (info.ok && !info.revised) this.activity.push("tool", `${name} ${summarizeArgs(args)}`.trim(), "done");
       },
-      onThought: (text, final) => { this.turn?.thought(text, final); },
-      onUsage: (u, info) => { this.turn?.usage({ outputTokens: u.outputTokens, thoughtTokens: u.thoughtTokens, cachedTokens: u.cachedTokens }, info.ms, info.ttftMs); },
-      onTodos: (todos) => this.emit("todos", { todos }),
-      onOutput: (c, id) => { if (id) this.emit("tool.output", { turnId: this.turn?.id, id, stream: c.stream, text: c.text }); },
-      onAgentStep: (s) => this.emit("agent.step", agentStepEvent(s, { turnId: this.turn?.id })),
-    }));
+      onThought: (text, final) => { if (active()) this.turn?.thought(text, final); },
+      onUsage: (u, info) => { if (active()) this.turn?.usage({ outputTokens: u.outputTokens, thoughtTokens: u.thoughtTokens, cachedTokens: u.cachedTokens }, info.ms, info.ttftMs); },
+      onTodos: (todos) => { if (active()) this.emit("todos", { todos }); },
+      onOutput: (c, id) => { if (active() && id) this.emit("tool.output", { turnId: this.turn?.id, id, stream: c.stream, text: c.text }); },
+      onAgentStep: (s) => { if (active()) this.emit("agent.step", agentStepEvent(s, { turnId: this.turn?.id })); },
+    });
+    this.agent = a;
+    this.offTaint?.();
+    this.offTaint = a.subscribeTaint?.((tainted, reasons) => this.emitTaint(tainted, reasons));
+    if (!loadWorkspaceTrust(this.workspace.cwd) && loadProjectInstructions(this.workspace.cwd)) {
+      if (a.markTainted) a.markTainted("project_instructions");
+      else if (!a.tainted) a.restoreTainted?.(true, ["project_instructions"]);
+    }
+    this.emitTaint(!!a.tainted, a.taintReasons ?? []);
+    return a;
   }
 
   private flushText() {
@@ -534,19 +617,48 @@ export class Rpc {
     this.emit("text", { text, turnId: this.turn?.id });
   }
 
-  private emitSession() { this.emit("session", { id: this.sid ?? null, title: this.sTitle }); }
+  private emitTaint(tainted = !!this.agent?.tainted, reasons = this.agent?.taintReasons ?? []) {
+    const cleanReasons = reasons.filter((r) => typeof r === "string" && !!r.trim());
+    const key = `${tainted ? 1 : 0}:${cleanReasons.join("\0")}`;
+    if (key === this.lastTaintKey) return;
+    this.lastTaintKey = key;
+    this.emit("taint", { tainted, reasons: cleanReasons });
+  }
+  private emitSession() {
+    this.emit("session", {
+      id: this.sid ?? null,
+      title: this.sTitle,
+      ...(this.agent?.tainted
+        ? { tainted: true, taintReasons: this.agent.taintReasons ?? [] }
+        : {}),
+    });
+  }
   private newId() { return `${newSessionId()}-${randomUUID().slice(0, 4)}`; }
+  private async newSession() {
+    const account = this.accountGeneration;
+    this.assertIdle("start a new session");
+    await this.closeConversationVoice("new session");
+    if (account !== this.accountGeneration) throw new Error("The signed-in account has changed.");
+    this.resetConversation();
+    this.sid = this.newId();
+    this.emitSession();
+    return { id: this.sid };
+  }
   private resetConversation() {
     const a = this.agent;
     if (a?.history) a.history.length = 0;
     if (a && Array.isArray(a.todos)) a.todos.length = 0;
+    a?.restoreTainted?.(false, []);
+    this.emitTaint(false, []);
     this.sid = undefined; this.sTitle = ""; this.sRenamed = false;
   }
 
   private async autosave(agent: TextAgentLike, sid: string, cwd: string, notify = false) {
     const h = agent.history;
     if (!h?.length || this.sid !== sid) return;
-    try { await this.sessions.save(cwd, sid, h); } catch (e) { this.fail(new Error(`Could not save session: ${safeMsg(e)}`)); return; }
+    try {
+      await this.sessions.save(cwd, sid, h, agent.tainted ? { tainted: true, ...(agent.taintReasons?.length ? { taintReasons: agent.taintReasons } : {}) } : undefined);
+    } catch (e) { this.fail(new Error(`Could not save session: ${safeMsg(e)}`)); return; }
     if (this.sid !== sid) return;
     if (!this.sRenamed) {
       const t = autoTitle(h);
@@ -593,6 +705,7 @@ export class Rpc {
   private stopVoice(reason: string) {
     const v = this.voice;
     this.voice = undefined;
+    this.voiceStarting = false;
     this.voiceGen++;
     v?.close();
     this.denyPending("voice");
@@ -610,23 +723,43 @@ export class Rpc {
     }
     const p = parsed.data as any;
     const cwd = this.workspace.cwd;
+    const account = this.accountGeneration;
+    const checkAccount = () => { if (account !== this.accountGeneration) throw new Error("The signed-in account has changed."); };
     switch (method) {
       case "chat.send": {
+        const generation = this.sendGeneration;
+        const checkSend = () => { if (generation !== this.sendGeneration) throw new Error("Message cancelled."); };
         // `@` mentions and `/` commands are expanded here (shared by every typed path); the UI gets chips + notices.
         // Pasted images are validated (magic bytes, caps) before anything else; a rejection is a plain RPC error and nothing is emitted.
         const pasted = p.images?.length ? decodeImages(p.images) : [];
         const prep = await this.mentions.prepare(p.text, { imageSlots: IMAGE_LIMITS.count - pasted.length, imageBytes: IMAGE_LIMITS.totalBytes - pasted.reduce((n, d) => n + d.bytes.length, 0) });
+        checkSend();
         if (prep.command) { this.emit("command.result", prep.command); this.emit("chat.done", { command: true }); return { ok: true, command: prep.command }; }
         const imgs: DecodedImage[] = [...pasted, ...(prep.images ?? [])];
         const imageParts: ImagePart[] = imgs.map(imagePart);
         if (imgs.length) {
           if (!this.sid) { this.sid = this.newId(); this.sTitle = ""; this.sRenamed = false; this.emitSession(); }
-          for (const d of imgs) await saveAttachment(cwd, this.sid, d.bytes, d.mime); // stored under .coatcard/attachments/<session>/; throws "storage full" before anything is emitted
+          for (const d of imgs) {
+            await saveAttachment(cwd, this.sid, d.bytes, d.mime);
+            checkSend();
+          }
         }
         this.emit("chat.user", { text: prep.display, mentions: prep.mentions, ...(imageParts.length ? { images: imageRefs({ role: "user", parts: imageParts }) } : {}) });
         for (const w of prep.warnings) this.emit("notice", { level: "warn", message: redactSecrets(w).slice(0, 300) });
         this.refreshAgentIfStale();
         const agent = this.getAgent();
+        const taintReason = imageParts.length
+          ? "image"
+          : prep.mentions.some((m) => m.status === "attached" && m.kind !== "agent")
+            ? "mention"
+            : /(?:^|\n\n)Attached file [^\n]+:\n```/.test(p.text)
+              ? "attachment"
+              : undefined;
+        if (taintReason) {
+          if (agent.markTainted) agent.markTainted(taintReason);
+          else if (!agent.tainted) agent.restoreTainted?.(true, [taintReason]);
+          this.emitTaint();
+        }
         void this.flushVoiceTranscript();
         // The session is created lazily with the first message; later turns keep appending to it.
         if (!this.sid) { this.sid = this.newId(); this.sTitle = ""; this.sRenamed = false; this.emitSession(); }
@@ -637,21 +770,26 @@ export class Rpc {
         // Background + serialized: UI stays responsive while a permission card is open, and the agent is never re-entered.
         this.chatQueue = this.chatQueue
           .then(async () => {
+            if (generation !== this.sendGeneration) return;
             this.turnEmitted = false;
             this.deltaBuf = "";
             turn = this.turn = new TurnTracker(randomUUID().slice(0, 12), this.emit);
             try {
               const out = await agent.send((prep.send ?? p.text) || "See the attached image.", { thinking: p.thinking === true, ...(imageParts.length ? { images: imageParts } : {}) });
+              if (account !== this.accountGeneration) return;
               this.flushText();
               if (!this.turnEmitted && out) this.emit("text", { text: out, turnId: turn?.id });
             } finally {
-              this.flushText(); // partial text of an aborted/failed reply still closes its bubble
+              if (account === this.accountGeneration) this.flushText(); // partial text of an aborted/failed reply still closes its bubble
             }
           })
-          .catch((e) => { this.fail(e); })
+          .catch((e) => { if (account === this.accountGeneration) this.fail(e); })
           .finally(async () => {
+            if (account !== this.accountGeneration) return;
             if (this.pending.size) this.denyPending("text");
+            this.emitTaint();
             await this.autosave(agent, sid, cwd);
+            if (account !== this.accountGeneration) return;
             this.chatsInFlight--;
             this.turn = undefined;
             turn?.end();
@@ -660,16 +798,18 @@ export class Rpc {
         return { ok: true };
       }
       case "chat.abort":
+        this.sendGeneration++;
         try { this.agent?.abort?.(); } catch { /* ignore */ }
         this.denyPending("text");
         return { ok: true };
       case "workspace.get":
-        return this.workspace.info();
+        return { ...this.workspace.info(), trusted: loadWorkspaceTrust(this.workspace.cwd) };
       case "workspace.set": {
         this.assertIdle("switch workspace");
         await this.closeConversationVoice("workspace changed");
         const info = await this.workspace.set(p.path);
         // Everything bound to the old folder is dropped: agent (tools ctx), conversation, voice context, tasks.
+        this.offTaint?.(); this.offTaint = undefined;
         this.agent = undefined;
         this.sid = undefined; this.sTitle = ""; this.sRenamed = false;
         void shutdownJobs(cwd).catch(() => {}); // background jobs belong to the folder being left
@@ -680,30 +820,36 @@ export class Rpc {
         await this.tasks.load(info.cwd);
         this.rag.open(info.cwd); // stops the previous folder's indexing first
         void this.mcp.useWorkspace(info.cwd).then(() => this.mcp.warmup()).catch(() => {}); // servers of the old folder are stopped (process trees killed)
-        this.emit("workspace", { cwd: info.cwd, name: info.name });
+        const trusted = loadWorkspaceTrust(info.cwd);
+        this.emit("workspace", { cwd: info.cwd, name: info.name, trusted });
+        this.emitTaint(false, []);
         this.emitSession();
         this.activity.push("session", `Workspace: ${info.name}`, "ok");
+        return { ...info, trusted };
+      }
+      case "workspace.trust": {
+        saveWorkspaceTrust(cwd, p.trusted);
+        this.agent?.setTrustedWorkspace?.(p.trusted);
+        const info = { ...this.workspace.info(), trusted: loadWorkspaceTrust(cwd) };
+        this.emit("workspace", { cwd: info.cwd, name: info.name, trusted: info.trusted, trustOnly: true });
         return info;
       }
       case "sessions.list":
         return (await this.sessions.list(cwd)).map((s) => ({
           id: s.id, title: s.renamed ? s.title : s.title.trim().slice(0, 60), updatedAt: s.updatedAt, messageCount: s.messages,
         }));
-      case "sessions.new": {
-        this.assertIdle("start a new session");
-        await this.closeConversationVoice("new session");
-        this.resetConversation();
-        this.sid = this.newId();
-        this.emitSession();
-        return { id: this.sid };
-      }
+      case "sessions.new":
+        return this.newSession();
       case "sessions.load": {
         this.assertIdle("load a session");
         await this.closeConversationVoice("session opened");
         const s = await this.sessions.load(cwd, p.id);
+        checkAccount();
         const agent = this.getAgent();
         if (agent.history) agent.history.splice(0, agent.history.length, ...s.history);
         if (Array.isArray(agent.todos)) agent.todos.length = 0;
+        agent.restoreTainted?.(!!s.tainted, s.taintReasons);
+        this.emitTaint(!!s.tainted, agent.taintReasons ?? s.taintReasons ?? []);
         this.sid = s.id;
         this.sRenamed = !!s.renamed;
         this.sTitle = s.renamed ? s.title : s.title.trim().slice(0, 60);
@@ -711,7 +857,7 @@ export class Rpc {
         const messages = s.history
           .map((m) => { const images = imageRefs(m); return { role: m.role, text: m.parts.filter((x) => x.type === "text").map((x) => (x as { text: string }).text).join(""), ...(m.via === "voice" ? { via: m.via } : {}), ...(images.length ? { images } : {}) }; })
           .filter((m) => m.text.trim() || m.images);
-        return { id: s.id, title: this.sTitle, messages };
+        return { id: s.id, title: this.sTitle, messages, tainted: !!s.tainted, taintReasons: agent.taintReasons ?? s.taintReasons ?? [] };
       }
       case "sessions.delete": {
         if (p.id === this.sid) {
@@ -889,6 +1035,9 @@ export class Rpc {
         return reviewedComposioActions();
       case "composio.trust-read":
         return setComposioReadTrust(p.tool, p.enabled);
+      case "composio.connect.reply":
+        this.composioConnect.reply(p);
+        return { ok: true };
       case "connections.test": {
         const id = (p.id ?? (p.service === "mail" ? "gmail" : p.service)) as (typeof CONNECTION_IDS)[number];
         const r = await testConnection(id, this.deps.probes ?? {}, this.env, TEST_TIMEOUT_MS, p.index !== undefined ? { index: p.index } : {});
@@ -912,13 +1061,24 @@ export class Rpc {
         if (this.voice || this.voiceStarting) return { ok: true, already: true };
         this.voiceStarting = true;
         const gen = ++this.voiceGen;
-        const vsteps = (this.voiceSteps = new VoiceSteps(this.emit));
+        const vsteps = new VoiceSteps(this.emit);
         try {
           const session = await this.deps.startVoice({
             ask: this.askFor("voice"),
             askUser: this.questions.asker("voice", { turnId: () => "voice" }),
+            connectApp: this.composioConnect.connector("voice", { turnId: () => "voice" }),
+            reviewPlan: this.plans.reviewer("voice", { turnId: () => "voice" }),
             cwd,
             modes: this.modes,
+            onNote: (text) => {
+              if (gen !== this.voiceGen) return;
+              this.emit("text", { text, turnId: "voice" });
+              this.recordVoiceTranscript("model", text, false);
+            },
+            onTodos: (todos) => {
+              if (gen !== this.voiceGen) return;
+              this.emit("todos", { todos });
+            },
             events: {
               onAudio: (pcm) => { if (gen === this.voiceGen) this.emit("voice.audio", { pcmBase64: b64(pcm) }); },
               onText: (text, role) => {
@@ -942,6 +1102,7 @@ export class Rpc {
                 if (gen !== this.voiceGen) return; // stale session
                 this.voice = undefined;
                 void this.flushVoiceTranscript();
+                this.plans.cancel("voice");
                 this.denyPending("voice");
                 const r = shortDetail(reason, 300);
                 const ue = describeError(reason);
@@ -957,7 +1118,7 @@ export class Rpc {
           this.activity.push("error", `Voice failed to start: ${userError(e).message}`, "error");
           throw e;
         } finally {
-          this.voiceStarting = false;
+          if (gen === this.voiceGen) this.voiceStarting = false;
         }
         return { ok: true };
       }
@@ -972,8 +1133,10 @@ export class Rpc {
       case "voice.stop": {
         const v = this.voice;
         this.voice = undefined;
+        this.voiceStarting = false;
         this.voiceGen++; // invalidates a start in flight and any late events
         v?.close();
+        this.plans.cancel("voice");
         this.denyPending("voice");
         if (v) this.activity.push("voice", "Voice stopped", "ok");
         const saved = this.flushVoiceTranscript();
@@ -1088,7 +1251,7 @@ export class Rpc {
 
   private async draftInstagramReply(text: string, history?: string): Promise<{ draft: string }> {
     if (this.instagramDraft) throw new Error("A draft is already being generated. Try again in a moment.");
-    if (!this.deps.agentModel) throw new Error("Connect Gemini in Settings to generate an Instagram draft.");
+    if (!this.deps.agentModel) throw new Error("Sign in to AiMagic to generate an Instagram draft.");
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(40_000)]);
     this.instagramDraft = controller;
@@ -1105,7 +1268,7 @@ export class Rpc {
       return { draft };
     } catch {
       // Provider errors may contain excerpts of the supplied DM. Return fixed copy.
-      throw new Error(signal.aborted ? "Draft generation was interrupted. Try again." : "Maya couldn’t generate a draft. Try again or check Gemini in Settings.");
+      throw new Error(signal.aborted ? "Draft generation was interrupted. Try again." : "Maya couldn’t generate a draft. Try again or check your AiMagic account in Settings.");
     } finally {
       this.instagramDraft = undefined;
     }

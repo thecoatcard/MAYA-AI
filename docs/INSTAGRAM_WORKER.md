@@ -1,6 +1,6 @@
 # Instagram auto-reply worker
 
-The worker receives signed Instagram DM webhooks, reads recent messages from that conversation, drafts a reply with Gemini, and sends it through Meta when auto-reply is enabled. It runs as a separate Node process, including when the Maya desktop window is closed. The process and its public webhook need to remain reachable.
+The worker receives signed Instagram DM webhooks, reads recent messages from that conversation, drafts a reply through AiMagic, and sends it through Meta when auto-reply is enabled. It runs as a separate Node process, including when the Maya desktop window is closed. The process and its public webhook need to remain reachable.
 
 ## Connect the account
 
@@ -23,8 +23,9 @@ pnpm --filter @coatcard/desktop instagram:worker
 | `COATCARD_INSTAGRAM_ACCESS_TOKEN` | Instagram User access token |
 | `COATCARD_INSTAGRAM_APP_SECRET` | App secret used to authenticate webhook deliveries |
 | `COATCARD_INSTAGRAM_VERIFY_TOKEN` | Unique random verification token, at least 16 characters |
-| `GEMINI_API_KEY` or `GEMINI_API_KEYS` | Gemini text-generation credentials |
-| `COATCARD_MODELS` | Optional comma-separated Gemini models available to the worker credentials |
+| `AIMAGIC_TOKEN` | Required AiMagic JWT from sign-in. Export it in the worker environment. |
+| `AIMAGIC_BASE_URL` | Optional AiMagic backend URL (default `https://aimagicbackend.onrender.com`) |
+| `COATCARD_MODELS` | Optional comma-separated model names. Omit to use backend routing. |
 | `COATCARD_INSTAGRAM_AUTO_REPLY` | `off` by default. Set to `on` for live sends |
 | `COATCARD_INSTAGRAM_HOST` and `COATCARD_INSTAGRAM_PORT` | Default to `127.0.0.1` and `8788` |
 | `COATCARD_INSTAGRAM_DATA_DIR` | Private directory for the durable queue. Defaults to `~/.coatcard-desktop/instagram` |
@@ -32,6 +33,6 @@ pnpm --filter @coatcard/desktop instagram:worker
 ## Operational behavior
 
 - HTTP `GET /health` checks that the listener is up. Successful dry runs and sends are logged without DM text, access tokens or draft content.
-- Gemini receives the latest text and up to 20 recent messages from that same conversation, within the configured context cap. The worker supports inbound text DMs and a 24-hour reply window. It skips echoes, messages superseded while drafting, and threads already answered.
+- AiMagic receives up to 20 recent messages from the same conversation, including the latest text, within the configured context cap. The worker supports inbound text DMs and a 24-hour reply window. It skips echoes, messages superseded while drafting, and threads already answered.
 - The database stores delivery IDs, sender IDs, timestamps and job status for up to seven days. The worker does not write messages or drafts into its database or Maya chat history.
 - An ambiguous send is never retried automatically. Inspect Instagram before retrying manually. Jobs left in `sending` after interruption are also held to prevent duplicate sends.

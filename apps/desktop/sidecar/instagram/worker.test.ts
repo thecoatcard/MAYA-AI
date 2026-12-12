@@ -125,6 +125,25 @@ it("verifies real HTTP requests and processes a retried delivery once across reo
   db.close();
 });
 
+it("discards an in-progress reply when a newer webhook arrives before Graph catches up", async () => {
+  const f = fixture(true);
+  try {
+    f.queue.enqueue([incoming], f.now());
+    f.generate.mockImplementationOnce(async () => {
+      f.queue.enqueue([{ ...incoming, mid: "newer", timestamp: TIME + 1000 }], f.now());
+      return { role: "model", parts: [{ type: "text", text: "Stale answer" }] };
+    });
+    f.advance(2000);
+    await f.worker.tick();
+    expect(f.sent).toEqual([]);
+    f.changeIds(["newer", "incoming", "answer", "question"]);
+    f.advance(2000);
+    await f.worker.tick();
+    expect(f.sent).toEqual([{ recipient: { id: SENDER }, message: { text: "Yes, 2 pm works." } }]);
+    expect(f.queue.next(f.now())).toBeUndefined();
+  } finally { await f.worker.stop(); f.queue.close(); }
+});
+
 it("skips sending when the thread changes while drafting", async () => {
   const f = fixture(true);
   try {

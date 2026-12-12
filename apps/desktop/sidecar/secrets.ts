@@ -58,7 +58,8 @@ export class SecretsApplier {
     for (const [n] of entries) if (!isName(n)) throw new Error("unknown secret name");
     const changed: string[] = [];
     for (const [name, value] of entries) {
-      if (value === null || value.trim() === "") {
+      const maskedLogout = value === "" && (name === "AIMAGIC_TOKEN" || name === "AIMAGIC_EMAIL");
+      if (value === null || (!maskedLogout && value.trim() === "")) {
         if (!this.app.has(name)) continue;
         const base = this.baseline.get(name);
         if (base === undefined) delete this.env[name]; else this.env[name] = base;
@@ -70,7 +71,7 @@ export class SecretsApplier {
       if (!this.baseline.has(name)) this.baseline.set(name, this.env[name]);
       this.env[name] = value;
       this.app.add(name);
-      if (APP_ENV_NAMES[name as AppEnvName]) registerSecret(value.trim());
+      if (!maskedLogout && APP_ENV_NAMES[name as AppEnvName]) registerSecret(value.trim());
       changed.push(name);
     }
     if (changed.length) this.onChange?.(changed);

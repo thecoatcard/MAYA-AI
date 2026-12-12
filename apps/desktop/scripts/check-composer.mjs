@@ -236,7 +236,7 @@ try {
   await shot("1200-dark-task-mode-menu");
   await run(`document.querySelector('.ui-popover [data-mode="auto-edit"]').click()`); await sleep(250);
   t = await tm();
-  check(t.pill === "auto-edit" && /^Auto-edit for this task: Edits are approved automatically/.test(t.note) && !/your current mode/.test(t.note), `picking Auto-edit changes the helper text to that task mode (${t.note.slice(0, 40)})`);
+  check(t.pill === "auto-edit" && t.note === "Auto-edit for this task: File edits and Composio actions are approved automatically. Other actions may ask.", `picking Auto-edit explains the scope of automatic approval (${t.note})`);
   check(/Plan/.test(t.global), `the global mode is unchanged (${t.global.trim()})`);
   await run(`document.querySelector('.task-composer .mode-pill').click()`); await sleep(250);
   await run(`document.querySelector('.ui-popover [data-mode="allow-all"]').click()`); await sleep(250);

@@ -53,7 +53,7 @@ export interface WorkbenchApi {
   renameSession: (id: string, title: string) => void;
   deleteSession: (id: string) => void;
   pickWorkspace: (path: string) => void;
-  runTask: (text: string, images?: PendingImage[]) => void;
+  runTask: (text: string, images?: PendingImage[]) => Promise<boolean>;
   runAgent: (prompt: string) => Promise<string | null>;
 }
 
@@ -94,16 +94,18 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
   }, [navigate, narrow]);
 
   const newConversation = useCallback(() => {
-    chat.reset();
     navigate("chat");
-    tp.request("sessions.new").then(ws.refreshSessions, () => {});
+    tp.request<{ id: string }>("sessions.new").then((s) => {
+      chat.reset([], s.id);
+      ws.refreshSessions();
+    }, (e) => chat.notice(`Could not start a new conversation: ${e?.message ?? e}`));
   }, [chat, tp, navigate, ws.refreshSessions]);
 
   const openSession = useCallback(async (id: string) => {
     navigate("chat");
     try {
-      const s = await tp.request<{ id: string; title: string; messages: { role: "user" | "model"; text: string; images?: unknown }[] }>("sessions.load", { id });
-      chat.reset(s.messages ?? [], s.id ?? id, s.title ?? null);
+      const s = await tp.request<{ id: string; title: string; tainted?: boolean; taintReasons?: string[]; messages: { role: "user" | "model"; text: string; images?: unknown; via?: "voice" }[] }>("sessions.load", { id });
+      chat.reset(s.messages ?? [], s.id ?? id, s.title ?? null, false, s);
     } catch (e: any) { chat.notice(`Could not open conversation: ${e?.message ?? e}`); }
   }, [tp, chat, navigate]);
 
@@ -122,9 +124,10 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
 
   const runTask = useCallback((text: string, images?: PendingImage[]) => {
     const started = images?.length ? tp.request("tasks.create", { prompt: text, images: toWire(images) }).then((r) => tp.request("tasks.start", { id: r?.id ?? r?.task?.id })) : tp.request("task.run", { text });
-    started.then(() => navigate("tasks"), (e) => {
+    return started.then(() => { navigate("tasks"); return true; }, (e) => {
       navigate("chat");
       chat.notice(isUnsupported(e) ? "Tasks are not available in this backend version yet." : `Could not start task: ${e?.message ?? e}`);
+      return false;
     });
   }, [tp, navigate, chat]);
 

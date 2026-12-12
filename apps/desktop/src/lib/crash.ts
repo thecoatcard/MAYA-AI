@@ -54,7 +54,7 @@ const liveSinks: CrashSinks = {
   problem: (text, id) => feed.problem({ type: "notice", id, text, error: true }),
   record: (text) => notify.record(text, "error"),
 };
-export function reportCrash(error: unknown, scope: CrashScope, name: string, sinks: CrashSinks = liveSinks): void {
+export function reportCrash(error: unknown, _scope: CrashScope, name: string, sinks: CrashSinks = liveSinks): void {
   const text = `${name} crashed: ${redact(String((error as any)?.message ?? error)).replace(/\s+/g, " ").slice(0, 160)}`;
   try {
     sinks.problem(text, `crash-${++crashSeq}`);

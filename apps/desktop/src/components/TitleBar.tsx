@@ -17,7 +17,7 @@ interface Props {
   onNavigate: (p: Page) => void; onOpenWorkspace?: () => void;
 }
 
-function WindowControls() {
+export function WindowControls() {
   const win = window.coatcard?.win;
   const [max, setMax] = useState(false);
   useEffect(() => {

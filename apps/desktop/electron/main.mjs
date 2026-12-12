@@ -57,6 +57,7 @@ function sidecarCall(method, params = {}, timeoutMs = 5000) {
     const done = (fn, v) => { clearTimeout(t); lineListeners.delete(h); fn(v); };
     const t = setTimeout(() => done(reject, new Error("sidecar timeout")), timeoutMs);
     const h = (line) => {
+      if (line.startsWith('{"event":"transport.disconnected"')) return done(reject, new Error("sidecar disconnected"));
       if (!MAIN_ID.test(line)) return;
       let m; try { m = JSON.parse(line); } catch { return; }
       if (m.id !== id) return;
@@ -84,24 +85,35 @@ function spawnSidecar() {
     shell: false,
   });
   child = c;
-  createInterface({ input: c.stdout }).on("line", emitLine);
+  createInterface({ input: c.stdout }).on("line", (line) => { if (child === c) emitLine(line); });
   pushSecrets(); // first line the sidecar reads: app-stored keys (override .env for the same names)
   c.stdin.on("error", () => {});
-  c.on("error", (e) => emitError(`sidecar failed to start: ${e.message}`));
-  c.on("exit", (code, sig) => {
-    if (child === c) child = null;
+  if (restarts) c.once("spawn", () => emitLine(JSON.stringify({ event: "transport.ready" })));
+  const disconnected = (message) => {
+    if (child !== c) return;
+    child = null;
     if (quitting) return;
-    emitError(`sidecar exited (${sig ?? code})`);
+    emitLine(JSON.stringify({ event: "transport.disconnected", data: { message } }));
     if (restarts++ < 3) setTimeout(() => !quitting && spawnSidecar(), 500);
     else emitError("sidecar restart limit reached; restart the app");
-  });
+  };
+  c.on("error", (e) => disconnected(`sidecar failed to start: ${e.message}`));
+  c.on("exit", (code, sig) => disconnected(`sidecar exited (${sig ?? code})`));
 }
 
 // ---- secrets: encrypted store (safeStorage) owned by this process; the sidecar only ever receives them as env values ----
 let secretStore;
+let signedOut = false;
 const store = () => (secretStore ??= createSecretStore({ file: path.join(app.getPath("userData"), "secrets.json"), safeStorage }));
+function sidecarEnv() {
+  const env = applyPayload(store());
+  // Preserve explicit logout even across a worker restart. Null restores
+  // launch-time credentials, while empty strings mask them for this process.
+  if (signedOut) { env.AIMAGIC_TOKEN = ""; env.AIMAGIC_EMAIL = ""; }
+  return env;
+}
 function pushSecrets() {
-  try { sidecarWrite({ id: `m:${++mainCallSeq}`, method: "secrets.apply", params: { env: applyPayload(store()) } }); } catch { /* the next change or restart applies them */ }
+  try { sidecarWrite({ id: `m:${++mainCallSeq}`, method: "secrets.apply", params: { env: sidecarEnv() } }); } catch { /* the next change or restart applies them */ }
 }
 
 // Only the main frame of our own window, loaded from our own origin, may talk to the sidecar.
@@ -115,7 +127,14 @@ function trustedSender(e) {
 ipcMain.handle("rpc_send", (e, line) => {
   if (!trustedSender(e)) throw new Error("forbidden");
   if (typeof line !== "string" || line.length > MAX_LINE) throw new Error("bad line");
-  if (/"id"\s*:\s*"m:/.test(line)) throw new Error("reserved id"); // main-process ids are not spoofable
+  // Check the same decoded top-level ID as the sidecar. Nested tool data may have its own IDs.
+  let message;
+  try { message = JSON.parse(line); } catch { throw new Error("bad line"); }
+  if (typeof message?.method !== "string" ||
+      (message.id !== undefined && typeof message.id !== "string" && typeof message.id !== "number")) {
+    throw new Error("bad line");
+  }
+  if (typeof message.id === "string" && message.id.startsWith("m:")) throw new Error("reserved id");
   if (!child || !child.stdin.writable) throw new Error("sidecar not running");
   child.stdin.write(line.replace(/[\r\n]+/g, " ") + "\n");
 });
@@ -127,13 +146,22 @@ const terminals = registerTerminalIpc({ ipcMain, guard, getDirectory: async () =
   try { return (await sidecarCall("workspace.get", {}, 3000)).cwd; }
   catch { return app.getPath("home"); }
 } });
-const applyStoredSecrets = () => sidecarCall("secrets.apply", { env: applyPayload(store()) }, 8000);
+const applyStoredSecrets = () => sidecarCall("secrets.apply", { env: sidecarEnv() }, 8000);
 registerSecretsIpc({ ipcMain, guard, store: { status: () => store().status(), set: (s, f) => store().set(s, f), clear: (s) => store().clear(s) }, apply: applyStoredSecrets });
 registerAuthIpc({
   ipcMain,
   guard,
   store: { env: () => store().env(), set: (s, f) => store().set(s, f), clear: (s) => store().clear(s) },
-  apply: applyStoredSecrets,
+  apply: async (clear) => {
+    signedOut = clear;
+    const target = child;
+    try { await applyStoredSecrets(); }
+    catch (err) {
+      // A worker which did not confirm the new credentials must not keep acting as the old account.
+      if (child === target) target?.kill();
+      throw err;
+    }
+  },
   notifySession: (s) => { if (win && !win.isDestroyed()) win.webContents.send("auth-session-changed", s); },
 });
 ipcMain.handle("win_minimize", (e) => { guard(e); win?.minimize(); });
@@ -362,8 +390,12 @@ async function runSmoke() {
     // Reserved main-process ids must be rejected.
     const spoof = await win.webContents.executeJavaScript(`window.coatcard.send(JSON.stringify({ id: "m:1", method: "workspace.get" })).then(() => "sent", () => "refused")`);
     if (spoof !== "refused") return fail("reserved id accepted");
-    // Round trip with the model (needs GEMINI_API_KEYS; skipped when no key is configured).
-    if (cs.result.find((c) => c.id === "gemini")?.configured) {
+    const invalid = await win.webContents.executeJavaScript(`window.coatcard.send("{").then(() => "sent", () => "refused")`);
+    if (invalid !== "refused") return fail("malformed IPC accepted");
+    if (!(await rpc("workspace.get", { metadata: { id: "m:label" } })).result?.cwd) return fail("nested metadata id rejected");
+    // An explicit opt-in avoids spending generation quota during ordinary packaging checks.
+    if (process.env.COATCARD_SMOKE_CHAT === "1") {
+      if (!cs.result.find((c) => c.id === "aimagic")?.configured) return fail("chat smoke needs AiMagic sign-in");
       const res = await win.webContents.executeJavaScript(`new Promise((resolve) => {
         let ack = null; const seen = [];
         const done = () => { off(); resolve({ ack, seen }); };
@@ -375,7 +407,8 @@ async function runSmoke() {
       })`);
       console.log("SMOKE ack:", JSON.stringify(res.ack), "events:", JSON.stringify(res.seen));
       if (!res.ack || !res.ack.result) return fail("no chat.send ack");
-    } else console.log("SMOKE: no Gemini key configured, skipping chat round trip");
+      if (!res.seen.some(item => item.startsWith("text:")) || res.seen.some(item => item.startsWith("error:"))) return fail("no successful AiMagic chat reply");
+    } else console.log("SMOKE: set COATCARD_SMOKE_CHAT=1 to check an AiMagic chat round trip");
     clearTimeout(timer);
     app.exit(0);
   } catch (e) { fail(String(e)); }

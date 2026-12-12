@@ -52,7 +52,7 @@ it("keeps previous conversation context separate from the message Maya should an
 it("keeps provider details private and permits retry", async () => {
   const { draft, generate } = setup();
   generate.mockRejectedValueOnce(new Error("private message excerpt"));
-  expect((await draft({ text: "hello" })).error).toMatch(/check Gemini/);
+  expect((await draft({ text: "hello" })).error).toMatch(/AiMagic/);
   expect(await draft({ text: "hello" })).toMatchObject({ result: { draft: "Sounds good!" } });
 });
 

@@ -14,8 +14,8 @@ import { McpAddForm } from "./McpAddForm.js";
 import { maskedSecret, redactMcpDetail } from "./security.js";
 
 const sk = (s: Pick<McpServer, "name" | "scope">) => `${s.scope}:${s.name}`;
-const isEnabled = (s: McpServer) => s.status !== "disabled" && s.status !== "needs-approval";
-const needsReview = (s: McpServer) => s.scope === "project" && (!s.approved || !!s.changed || s.status === "needs-approval");
+const isEnabled = (s: McpServer) => s.status === "connecting" || s.status === "ready" || s.status === "stopped" || (s.status === "error" && !!s.entry && (s.scope !== "project" || s.approved === true));
+const needsReview = (s: McpServer) => s.scope === "project" && !!s.entry && !!s.sha256 && (!s.approved || !!s.changed || s.status === "needs-approval");
 
 function StatusPill({ s }: { s: McpServer }) {
   return <ChipEl c={{ label: MCP_STATUS_LABEL[s.status], tone: MCP_STATUS_TONE[s.status] }} icon={s.status === "connecting" ? <SpinnerIcon size={12} className="spin" /> : undefined} />;
@@ -82,20 +82,20 @@ function McpDetailDrawer({ server, live, onClose, onChanged, onRemoved }: { serv
     <Drawer title={s.name} onClose={onClose} subtitle={<span className="ext-chips"><StatusPill s={{ ...s, status }} /><span className="status-chip tone-dim">{s.scope}</span><span className="status-chip tone-dim">{s.transport}</span></span>}
       actions={d && (
         <>
-          {review && <button type="button" className="btn primary" disabled={!!act.busy} onClick={() => void approve()}><CheckIcon size={16} /> Approve & enable</button>}
-          {!review && !isEnabled({ ...s, status }) && <button type="button" className="btn primary" disabled={!!act.busy} onClick={() => void approve()}>Enable</button>}
+          {review && d.entry && <button type="button" className="btn primary" disabled={!!act.busy} onClick={() => void approve()}><CheckIcon size={16} /> Approve & enable</button>}
+          {!review && d.entry && !isEnabled({ ...s, status }) && <button type="button" className="btn primary" disabled={!!act.busy} onClick={() => void approve()}>Enable</button>}
           {!review && isEnabled({ ...s, status }) && <button type="button" className="btn" disabled={!!act.busy} onClick={() => void act.run("disable", async () => { await tp.request("mcp.disable", { server: s.name }); done(); })}>Disable</button>}
-          <button type="button" className="btn" disabled={!!act.busy || review || status === "disabled"} onClick={() => void act.run("restart", async () => { await tp.request("mcp.restart", { server: s.name }); done(); })}><RefreshIcon size={15} /> {act.busy === "restart" ? "Restarting..." : "Restart"}</button>
+          <button type="button" className="btn" disabled={!!act.busy || review || status === "disabled" || !d.entry} onClick={() => void act.run("restart", async () => { await tp.request("mcp.restart", { server: s.name }); done(); })}><RefreshIcon size={15} /> {act.busy === "restart" ? "Restarting..." : "Restart"}</button>
           <span className="grow" />
           <button type="button" className="btn danger" disabled={!!act.busy || s.source === "project-compat"} title={s.source === "project-compat" ? "Entries from .mcp.json are read-only here" : undefined} onClick={() => setConfirm(true)}><TrashIcon size={15} /> Remove</button>
         </>
       )}>
-      <InlineError message={loadErr || act.error ? "Could not load or update this server. Review its configuration and try again." : null} />
+      <InlineError message={loadErr ?? act.error ? redactMcpDetail((loadErr ?? act.error)!) : null} />
       {!d && !loadErr && <span className="skeleton-lines wide" role="status" aria-label="Loading server"><i /><i /><i /></span>}
       {review && (
         <Banner tone="warn">{s.changed ? "This server entry changed since you approved it. " : ""}A project server is repository content and never starts until you approve it. Read the command and variables below: approving pins exactly this entry{s.sha256 ? ` (${shortHash(s.sha256)})` : ""}, and any edit asks again.</Banner>
       )}
-      {status === "error" && live.error && <p className="inline-err" role="alert"><span>{redactMcpDetail(live.error)}</span></p>}
+      {(status === "error" || status === "stopped") && live.error && <p className="inline-err" role="alert"><span>{redactMcpDetail(live.error)}</span></p>}
       {d && (
         <>
           {creds.length > 0 && (
@@ -167,9 +167,9 @@ export function McpTab({ r, onChanged }: { r: RequestState<McpList>; onChanged: 
                 <Table caption="MCP servers" className="ext-table">
                   <thead><tr><th scope="col">Server</th><th scope="col">Transport</th><th scope="col">Status</th><th scope="col">Enabled</th></tr></thead>
                   <tbody>{list.map((s) => <tr key={sk(s)} aria-selected={selected ? sk(selected) === sk(s) : undefined}>
-                    <td><button type="button" className="task-open" onClick={() => setPanel({ kind: "detail", id: sk(s) })} aria-label={(needsReview(s) ? "Review" : "Details for") + " " + s.name}><span className="card-title">{s.name}</span><span className="muted small">{s.scope} | {s.toolCount} tool{s.toolCount === 1 ? "" : "s"}</span>{s.error && <span className="muted small">Connection failed. Open details to review status.</span>}</button></td>
+                    <td><button type="button" className="task-open" onClick={() => setPanel({ kind: "detail", id: sk(s) })} aria-label={(needsReview(s) ? "Review" : "Details for") + " " + s.name}><span className="card-title">{s.name}</span><span className="muted small">{s.scope} | {s.toolCount} tool{s.toolCount === 1 ? "" : "s"}</span>{s.status === "needs-approval" && <span className="muted small">{s.changed ? "Entry changed. Open details to review and approve." : "Needs approval before starting."}</span>}{s.status !== "needs-approval" && s.error && <span className="muted small">{s.status === "error" ? "Server error. Open details to review status." : "Stopped after error. Open details to review status."}</span>}</button></td>
                     <td>{s.transport === "http" ? "HTTP" : "Command"}</td><td><StatusPill s={s} /></td>
-                    <td><Switch on={isEnabled(s)} disabled={act.busy === sk(s)} label={(isEnabled(s) ? "Disable" : needsReview(s) ? "Review and enable" : "Enable") + " " + s.name} title={needsReview(s) ? "Opens the review first" : undefined} onChange={() => toggle(s)} /></td>
+                    <td><Switch on={isEnabled(s)} disabled={act.busy === sk(s) || (s.status === "error" && !s.entry)} label={(s.status === "error" && !s.entry ? "Unavailable" : isEnabled(s) ? "Disable" : needsReview(s) ? "Review and enable" : "Enable") + " " + s.name} title={s.status === "error" && !s.entry ? (s.error ?? "This server entry is invalid or unsupported") : needsReview(s) ? "Opens the review first" : undefined} onChange={() => toggle(s)} /></td>
                   </tr>)}</tbody>
                 </Table>
               )}

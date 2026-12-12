@@ -36,9 +36,6 @@ export function createMockTransport(): Transport {
       : { state: "idle", mode: "lexical", files: 3, chunks: 7, embedded: 0 }),
   });
   let memory = "# Project instructions\n\nPrefer concise answers. Output files go in `out/`.\n";
-  const tasks: any[] = [
-    { id: "t1", title: "Summarise Q3 report", status: "done", startedAt: now - 7200e3, finishedAt: now - 7100e3, todos: [{ content: "Read report", status: "completed" }, { content: "Write summary", status: "completed" }], result: "Summary saved to **summary.md**." },
-  ];
   const activity: any[] = [
     { ts: now - 600e3, kind: "tool", title: "fs.read README.md", status: "done" },
     { ts: now - 300e3, kind: "task", title: "Summarise Q3 report", status: "done" },
@@ -551,8 +548,9 @@ Let me know if you want more detail.`;
     latestCheckpoint: () => checkpoints[0],
   });
   const methods: Record<string, (p: any) => unknown> = {
-    "workspace.get": () => ({ cwd, name: nameOf(cwd), recent: [{ path: cwd, name: nameOf(cwd) }, { path: "C:\\Projects\\Notes", name: "Notes" }] }),
-    "workspace.set": (p) => { voiceRun++; cwd = p.path; return { cwd, name: nameOf(cwd) }; },
+    "workspace.get": () => ({ cwd, name: nameOf(cwd), trusted: false, recent: [{ path: cwd, name: nameOf(cwd) }, { path: "C:\\Projects\\Notes", name: "Notes" }] }),
+    "workspace.set": (p) => { voiceRun++; cwd = p.path; return { cwd, name: nameOf(cwd), trusted: false }; },
+    "workspace.trust": (p) => ({ cwd, name: nameOf(cwd), trusted: !!p?.trusted }),
     "rag.status": () => indexStatus(),
     "rag.reindex": () => {
       if (indexingFolder !== cwd) {

@@ -5,6 +5,16 @@ const mu = (cause: string, retryAfterMs?: number) =>
   Object.assign(new Error("All AI models are busy"), { name: "ModelsUnavailableError", code: "MODELS_UNAVAILABLE", summary: { cause, retryAfterMs, slots: 70, keys: 5, models: 14, counts: { [cause]: 70 } }, detail: "a#1: quota, ".repeat(50) });
 
 describe("describeError", () => {
+  it.each([{ code: "SESSION_SUPERSEDED" }, { code: "session_superseded" }, { code: "UNAUTHORIZED", reason: "session_superseded" }])(
+    "does not infer the reason a session ended", data => {
+      expect(describeError(data)).toMatchObject({ kind: "auth", message: "Your AiMagic session ended or was replaced.", retryable: false });
+    },
+  );
+  it("uses the server startup retry delay", () => {
+    const error = describeError({ status: 503, code: "SERVICE_STARTING", retryAfterMs: 5000 });
+    expect(error).toMatchObject({ kind: "models_unavailable", retryAfterMs: 5000, retryable: true });
+    expect(error.hint).toContain("5 sec");
+  });
   it("quota exhausted", () => {
     const u = describeError(mu("quota", 40 * 60_000));
     expect(u).toMatchObject({ kind: "models_quota", retryable: true, retryAfterMs: 2_400_000 });

@@ -2,7 +2,7 @@
 const split = (v?: string) => (v ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 
 // Keep in sync with geminiPoolFromEnv (packages/models) and liveOptionsFromEnv (packages/voice); a test pins the live default.
-export const DEFAULT_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite"];
+export const DEFAULT_MODELS = ["auto"];
 export const DEFAULT_LIVE_MODELS = ["gemini-3.8-live", "gemini-3.8-live-extended-thinking"];
 
 export interface Settings { models: string[]; liveModels: string[]; keyCount: number; signedIn: boolean; email: string | null }

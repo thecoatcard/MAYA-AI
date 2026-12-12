@@ -79,14 +79,14 @@ export function useJobs(tp: Transport) {
 
   const reload = useCallback(() => tp.request("jobs.list", {}).then(
     (r) => { if (alive.current) dispatch({ type: "list", jobs: r }); },
-    (e) => { if (alive.current) dispatch({ type: "unavailable" }); },
+    () => { if (alive.current) dispatch({ type: "unavailable" }); },
   ), [tp]);
 
   useEffect(() => {
     void reload();
     return tp.onEvent((ev, d) => {
       if (ev === "job" || ev === "job.update") dispatch({ type: "event", data: d });
-      else if (ev === "workspace") void reload();
+      else if (ev === "workspace" || ev === "transport.ready") void reload();
     });
   }, [tp, reload]);
 

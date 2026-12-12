@@ -10,6 +10,47 @@ const text = async (p: ReturnType<typeof fallbackPool>) => ((await p.generate(re
 const malformed: Message = { role: "model", parts: [], finishReason: "MALFORMED_FUNCTION_CALL" };
 
 describe("fallbackPool", () => {
+  it("shares an absolute deadline across both a steady stream and a hedge, suppressing late output", async () => {
+    vi.useFakeTimers();
+    try {
+      const emit = vi.fn();
+      const signals: AbortSignal[] = [];
+      const slow: Slot["provider"] = {
+        generate: ok("fallback").generate,
+        async stream(request, delta) {
+          signals.push(request.signal!);
+          for (let n = 0; n < 8; n++) {
+            await new Promise(resolve => setTimeout(resolve, 20));
+            delta({ type: "text", text: String(n) });
+          }
+          return ok("ignored").generate();
+        },
+      };
+      const pool = fallbackPool([slot("a", "k", "m1", slow), slot("b", "k", "m2", slow)],
+        { hedgeMs: 10, maxTotalMs: 75, attemptTimeoutMs: 30 });
+      const outcome = expect(pool.stream!(req, emit)).rejects.toMatchObject({ status: 408 });
+      await vi.advanceTimersByTimeAsync(75);
+      await outcome;
+      expect(signals.map(signal => signal.aborted)).toEqual([true, true]);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(emit.mock.calls.map(([d]) => d.text)).toEqual(["0", "1", "2"]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("never starts another provider after the total deadline or a pre-aborted request", async () => {
+    let now = 0;
+    const first = vi.fn(async () => { now = 100; throw Object.assign(new Error("busy"), { status: 503 }); });
+    const second = vi.fn(ok("unused").generate);
+    const pool = fallbackPool([slot("a", "k", "m1", { generate: first }), slot("b", "k", "m2", { generate: second })],
+      { maxTotalMs: 100, now: () => now });
+    const controller = new AbortController();
+    controller.abort();
+    await expect(pool.generate({ ...req, signal: controller.signal })).rejects.toBe(controller.signal.reason);
+    expect(first).not.toHaveBeenCalled();
+    await expect(pool.generate(req)).rejects.toBeInstanceOf(ModelsUnavailableError);
+    expect(second).not.toHaveBeenCalled();
+  });
+
   it("quota: next key takes over, exhausted slot cools down then recovers", async () => {
     let t = 0;
     const slots = [slot("a", "k1", "m", err(429)), slot("b", "k2", "m", ok("B"))];
@@ -169,11 +210,23 @@ describe("fallbackPool hardening", () => {
         return { role: "model" as const, parts: [{ type: "text" as const, text: "xxxxx" }] };
       },
     };
-    const p1 = fallbackPool([slot("a", "k1", "m1", hungStream), slot("b", "k2", "m2", steady)], { attemptTimeoutMs: 60 });
-    const m = await p1.stream!(req, () => {});
-    expect((m.parts[0] as any).text).toBe("xxxxx");
-    const p2 = fallbackPool([slot("s", "k1", "m", steady)], { attemptTimeoutMs: 60 });
-    expect(((await p2.stream!(req, () => {})).parts[0] as any).text).toBe("xxxxx"); // 100ms total > 60ms, but never silent for 60ms
+    vi.useFakeTimers();
+    try {
+      const p1 = fallbackPool([slot("a", "k1", "m1", hungStream), slot("b", "k2", "m2", steady)], { attemptTimeoutMs: 60 });
+      const onDelta = vi.fn();
+      const fallback = p1.stream!(req, onDelta);
+      await vi.advanceTimersByTimeAsync(60);
+      expect(onDelta).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(onDelta).toHaveBeenCalledTimes(5);
+      expect(((await fallback).parts[0] as any).text).toBe("xxxxx");
+      const p2 = fallbackPool([slot("s", "k1", "m", steady)], { attemptTimeoutMs: 60 });
+      const uninterrupted = p2.stream!(req, () => {});
+      await vi.advanceTimersByTimeAsync(100); // 100 ms total, never silent for 60 ms
+      expect(((await uninterrupted).parts[0] as any).text).toBe("xxxxx");
+    } finally {
+      vi.useRealTimers();
+    }
   });
   it("caller abort during a hung attempt rejects promptly and does not fail over", async () => {
     const c = new AbortController();

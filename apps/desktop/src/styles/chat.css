@@ -73,6 +73,15 @@
 .dock:has(> .dock-blocks) { max-height: 55cqh; }
 .dock-blocks { max-height: 40cqh; display: flex; flex-direction: column; gap: var(--s-2); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
 .dock-blocks > * { flex: 0 1 auto; min-height: 0; }
+.queue-bar { display: flex; flex-direction: column; gap: var(--s-1); padding: var(--s-2) var(--s-3); border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--panel); font-size: var(--fs-xs); color: var(--dim); }
+.queue-bar-head { display: flex; align-items: center; gap: var(--s-2); }
+.queue-status { display: inline-flex; align-items: center; gap: var(--s-1); color: var(--fg); font-weight: 500; }
+.queue-count { color: var(--dim); }
+.queue-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; max-height: 84px; overflow-y: auto; }
+.queue-item { display: flex; align-items: center; gap: var(--s-2); min-width: 0; }
+.queue-item-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.queue-item-cancel { border: none; background: transparent; color: var(--dim); cursor: pointer; padding: 0 4px; line-height: 1; font-size: var(--fs-sm); }
+.queue-item-cancel:hover { color: var(--fg); }
 @container chatbox (max-height: 560px) { .todo-panel { display: none; } .dock { gap: var(--s-1); } .composer textarea { max-height: 96px; } .int { padding: var(--s-2) var(--s-3); gap: var(--s-1); } .plan-body { min-height: var(--s-4); } .int pre { min-height: var(--s-4); } }
 @container chatbox (max-height: 440px) { .composer textarea { max-height: 64px; } }
 

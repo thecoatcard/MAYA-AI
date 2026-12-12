@@ -125,7 +125,7 @@ export async function handleAgents(h: AgentsHost, method: AgentsMethod, p: any, 
       return { ok: true, agent };
     }
     case "agents.delete": {
-      const a = mgr.list(cwd, true).find((x) => x.name === p.name && x.status !== "shadowed" && (!p.scope || x.scope === p.scope));
+      const a = mgr.list(cwd, true).find((x) => x.name === p.name && (p.scope ? x.scope === p.scope : x.status !== "shadowed"));
       if (!a) throw new Error(`Unknown agent: ${String(p.name).slice(0, 64)}`);
       const trashPath = await trashAgentFile(cwd, a);
       mgr.forget(cwd, a.name, a.scope);

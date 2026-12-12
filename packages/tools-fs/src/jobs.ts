@@ -168,6 +168,7 @@ export async function waitForStart(id: string, ms = START_WAIT_MS): Promise<void
 
 export interface JobOutput {
   id: string;
+  command: string;
   text: string;
   /** Pass as `since` next time to get only newer output. */
   cursor: number;
@@ -193,7 +194,7 @@ export function jobOutput(id: string, since?: number, workspaceKeyFilter?: strin
     text += c.start >= from ? c.text : c.text.slice(from - c.start);
   }
   if (!explicit) j.readCursor = j.info.outputLength;
-  return { id, text, cursor: j.info.outputLength, dropped, status: j.info.status, exitCode: j.info.exitCode };
+  return { id, command: j.info.command, text, cursor: j.info.outputLength, dropped, status: j.info.status, exitCode: j.info.exitCode };
 }
 
 /** All jobs (optionally only those of one workspace path), newest last. */
@@ -212,8 +213,7 @@ export async function killJob(id: string, key?: string): Promise<JobInfo | undef
   if (!j || (key !== undefined && j.key !== key)) return undefined;
   if (j.info.status === "running") {
     j.killRequested = true;
-    killTree(j.child.pid);
-    await Promise.race([j.exited, sleep(3000)]);
+    await Promise.all([killTree(j.child.pid), Promise.race([j.exited, sleep(3000)])]);
     // A just-started job may have spawned a child while the tree was being killed.
     if (Date.now() - j.info.startedAt < 15_000) await sweepOrphans(j.child.pid);
   }

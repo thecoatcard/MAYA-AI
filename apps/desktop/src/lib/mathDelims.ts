@@ -7,7 +7,6 @@ export interface MathMatch { end: number; tex: string; display: boolean }
 
 const MAX_LEN = 4000;
 const isSpace = (c: string | undefined) => c === undefined || /\s/.test(c);
-const isDigit = (c: string | undefined) => !!c && c >= "0" && c <= "9";
 const isAlnum = (c: string | undefined) => !!c && /[\p{L}\p{N}]/u.test(c);
 const hasBlankLine = (s: string) => /\n[ \t]*\n/.test(s);
 

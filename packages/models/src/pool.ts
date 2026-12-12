@@ -1,5 +1,6 @@
 import { redactError, registerSecret, type GenerateRequest, type Message, type ModelProvider, type StreamDelta } from "@coatcard/core";
-import { aimagicModel, DEFAULT_AIMAGIC_BASE_URL, normalizeBaseUrl } from "./aimagic.js";
+import { createHash } from "node:crypto";
+import { AiMagicError, aimagicModel, DEFAULT_AIMAGIC_BASE_URL, normalizeBaseUrl } from "./aimagic.js";
 import { gemini } from "./gemini.js";
 
 export interface Slot {
@@ -15,6 +16,7 @@ export interface Slot {
 export type Kind = "quota" | "transient" | "auth" | "model" | "fatal";
 
 export function classify(e: unknown): Kind {
+  if (e instanceof AiMagicError && e.code === "INVALID_MODEL") return "model";
   const s = (e as any)?.status ?? (e as any)?.code;
   const msg = String((e as any)?.message ?? e);
   if (s === 429 || /RESOURCE_EXHAUSTED|quota|rate limit/i.test(msg)) return "quota";
@@ -106,10 +108,6 @@ const defaultSleep = (ms: number, signal?: AbortSignal) =>
     signal?.addEventListener("abort", onAbort, { once: true });
   });
 
-/** Within each model (priority order kept), rotate which key goes first so load spreads across keys. */
-function rotate(ready: Slot[], turn: number): Slot[] {
-  return rotateGroups(groupByModel(ready), turn);
-}
 const groupByModel = (ready: Slot[]) => {
   const groups = new Map<string, Slot[]>();
   for (const s of ready) (groups.get(s.model) ?? groups.set(s.model, []).get(s.model)!).push(s);
@@ -122,29 +120,33 @@ const rotateGroups = (groups: Slot[][], turn: number) => groups.flatMap((g) => g
  * the signal is still abandoned (Promise.race) so a hung request can never block failover. `touch` re-arms the
  * deadline (streaming: silence timeout rather than total time).
  */
-async function guarded<T>(outer: AbortSignal | undefined, ms: number, fn: (signal: AbortSignal, touch: () => void) => Promise<T>): Promise<T> {
+async function guarded<T>(outer: AbortSignal | undefined, ms: number, fn: (signal: AbortSignal, touch: () => void) => Promise<T>, total = false): Promise<T> {
+  outer?.throwIfAborted();
   const ctrl = new AbortController();
   let rejectTimeout!: (e: unknown) => void;
   const onOuter = () => { ctrl.abort(outer!.reason); rejectTimeout(outer!.reason ?? new Error("Aborted")); };
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let finished = false;
   const timeout = new Promise<never>((_, rej) => (rejectTimeout = rej));
   timeout.catch(() => {});
   const arm = () => {
+    if (finished || ctrl.signal.aborted) return;
     clearTimeout(timer);
     timer = hasTimer(setTimeout(() => {
-      const e = Object.assign(new Error(`DEADLINE_EXCEEDED: no response within ${Math.round(ms / 1000)}s`), { status: 408 });
+      const e = Object.assign(new Error(total ? "DEADLINE_EXCEEDED: total request time exceeded"
+        : `DEADLINE_EXCEEDED: no response within ${Math.round(ms / 1000)}s`), { status: 408 });
       ctrl.abort(e);
       rejectTimeout(e);
     }, ms));
   };
   arm();
   outer?.addEventListener("abort", onOuter, { once: true });
-  if (outer?.aborted) onOuter();
   try {
     const work = fn(ctrl.signal, arm);
     work.catch(() => {}); // abandoned work must not become an unhandled rejection
     return await Promise.race([work, timeout]);
   } finally {
+    finished = true;
     clearTimeout(timer);
     outer?.removeEventListener("abort", onOuter);
   }
@@ -242,6 +244,15 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
     call: Call,
     sink?: { emit(d: StreamDelta): void; onFail(): void },
   ): Promise<Message> {
+    // Attempts can reset their silence timer, never this shared deadline (including hedges and cooldowns).
+    return guarded(req.signal, maxTotal, signal => runAttempts({ ...req, signal }, call, sink), true);
+  }
+
+  async function runAttempts(
+    req: GenerateRequest,
+    call: Call,
+    sink?: { emit(d: StreamDelta): void; onFail(): void },
+  ): Promise<Message> {
     const errors: string[] = [];
     const reasons = new Map<string, UnavailableReason>();
     const startedAt = now();
@@ -262,9 +273,14 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
 
     /** Bookkeeping for one failed attempt; throws when the error should surface. */
     const handleFail = (slot: Slot, e: unknown) => {
+      req.signal?.throwIfAborted();
       sink?.onFail();
       redactError(e);
-      if (req.signal?.aborted) throw e;
+      // All AiMagic slots share one account and server. A new model can't fix rejected
+      // inputs, expired sessions, maintenance or account limits (including proxy 429s).
+      if (e instanceof AiMagicError &&
+          ((e.status >= 400 && e.status < 500 && e.status !== 408 && !(e.status === 400 && e.code === "INVALID_MODEL")) ||
+           ["MAINTENANCE_MODE", "GENERATION_DISABLED", "SERVICE_STARTING"].includes(e.code))) throw e;
       if (e instanceof MalformedFunctionCallError) {
         errors.push(`${slot.id}: malformed tool call`);
         st.fallbacks++;
@@ -322,16 +338,17 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
         const a: Attempt = { slot, ac, buf: [], t0: clock(), cancelled: false, done: false, hedge, promise: undefined as any };
         const hooks = {
           delta: (d: StreamDelta) => {
+            if (a.done || a.cancelled || ac.signal.aborted) return;
             if (winner === a) return sink?.emit(d);
-            if (winner || a.cancelled) return;
+            if (winner) return;
             a.buf.push(d);
             if (d.type === "text" || d.type === "thought") claim(a);
           },
-          chunk: () => claim(a),
+          chunk: () => { if (!a.done && !ac.signal.aborted) claim(a); },
         };
         const system = malformed ? `${req.system}\n\n${TOOL_CALL_REPAIR}` : req.system;
         a.promise = guarded(ac.signal, attemptMs, async (signal, touch) => {
-          const reply = await call(slot, { ...req, system, messages, signal }, touch, hooks);
+          const reply = await call(slot, { ...req, system, messages, signal, onFirstChunk: hooks.chunk }, touch, hooks);
           // Even a partial reply with text or calls is invalid when this finish reason is set.
           if (reply.finishReason === "MALFORMED_FUNCTION_CALL") throw new MalformedFunctionCallError();
           return reply;
@@ -359,7 +376,7 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
             hedgeDone = true;
             const t = now();
             const next = ready.find((s) => !used.has(s) && readyAt(s) <= t);
-            if (next && !req.signal?.aborted) { st.hedgesStarted++; start(next, true); }
+            if (next && !req.signal?.aborted && t - startedAt < maxTotal) { st.hedgesStarted++; start(next, true); }
             continue;
           }
           const { a, r } = ev as { a: Attempt; r: Attempt["promise"] extends Promise<infer R> ? R : never };
@@ -385,6 +402,8 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
       const ready = order(slots.filter((s) => readyAt(s) <= t), turn);
       const used = new Set<Slot>();
       for (;;) {
+        req.signal?.throwIfAborted();
+        if (now() - startedAt >= maxTotal) throw unavailable();
         const eligible = ready.filter((slot) => !used.has(slot) && readyAt(slot) <= now());
         const slot = (malformed && eligible.find((candidate) => candidate.model !== malformed?.model)) || eligible[0];
         if (!slot) break;
@@ -497,8 +516,13 @@ export function aimagicPoolFromEnv(env = process.env, pool: PoolOptions = {}): P
   };
   const make = () => aimagicPool({ token, baseUrl, models: models.length ? models : undefined }, opts);
   if (pool.onFallback || pool.now || pool.sleep || pool.clock) return make();
-  const id = JSON.stringify(["aimagic", token.slice(-8), baseUrl, models, opts]);
-  return pools.get(id) ?? (pools.set(id, make()), pools.get(id)!);
+  const id = JSON.stringify(["aimagic", createHash("sha256").update(token).digest("hex"), baseUrl, models, opts]);
+  const cached = pools.get(id);
+  if (cached) return cached;
+  const provider = make();
+  if (pools.size >= 8) pools.delete(pools.keys().next().value!);
+  pools.set(id, provider);
+  return provider;
 }
 
 /**
@@ -515,6 +539,7 @@ export function prewarm(host = `${normalizeBaseUrl(process.env.AIMAGIC_BASE_URL 
     const ac = new AbortController();
     const t = setTimeout(() => ac.abort(), 5000);
     t.unref?.();
-    fetch(host, { method: "GET", signal: ac.signal }).then(() => clearTimeout(t), () => clearTimeout(t));
+    fetch(host, { method: "GET", signal: ac.signal })
+      .then(res => res.arrayBuffer()).catch(() => {}).finally(() => clearTimeout(t));
   } catch { /* best effort */ }
 }

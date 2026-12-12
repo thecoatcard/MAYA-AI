@@ -170,10 +170,12 @@ export class HeadTail {
 // ---------------------------------------------------------------- process-tree kill
 
 /** Kill a process and all of its children. */
-export function killTree(pid: number | undefined): void {
+export async function killTree(pid: number | undefined): Promise<void> {
   if (!pid) return;
   if (isWin) {
-    execFile("taskkill", ["/pid", String(pid), "/T", "/F"], { windowsHide: true }, () => {});
+    await new Promise<void>((resolve) => {
+      execFile("taskkill", ["/pid", String(pid), "/T", "/F"], { windowsHide: true, timeout: 3000 }, () => resolve());
+    });
   } else {
     try { process.kill(-pid, "SIGKILL"); } catch { try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } }
   }
@@ -430,6 +432,14 @@ export function executeCommand(command: string, o: ExecOptions): Promise<ExecRes
       if (!batchTimer) batchTimer = setTimeout(flushEmit, BATCH_MS);
     };
 
+    let termination: Promise<void> | undefined;
+    const terminate = () => {
+      // The shell can exit before taskkill finishes. A process starting during the kill can still hold the workspace open.
+      termination ??= killTree(child.pid).then(() => {
+        if (isWin && Date.now() - t0 < 15_000) return sweepOrphans(child.pid);
+      });
+    };
+
     const onData = (stream: "stdout" | "stderr") => (buf: Buffer) => {
       // Once the tree is being killed (timeout / abort) whatever it still prints comes from a dying process: taskkill /T may end a child
       // before its parent, and the parent's next command ("ping ... & echo never") then runs in that window. Never report it.
@@ -438,7 +448,7 @@ export function executeCommand(command: string, o: ExecOptions): Promise<ExecRes
       if (rawBytes > MAX_RAW_BYTES && !flooded) {
         flooded = true;
         notes.push("[output flood: more than 128 MB produced; process tree killed]");
-        killTree(child.pid);
+        terminate();
       }
       if (binary) { binBytes += buf.length; return; }
       if (buf.includes(0)) { binary = true; binBytes += buf.length; return; }
@@ -462,6 +472,7 @@ export function executeCommand(command: string, o: ExecOptions): Promise<ExecRes
       if (binary) notes.push(`[binary output detected; ${binBytes} bytes suppressed]`);
       clearTimeout(batchTimer);
       flushEmit();
+      if (termination) await termination;
 
       let code: number | string = rawCode;
       if (st) {
@@ -492,9 +503,10 @@ export function executeCommand(command: string, o: ExecOptions): Promise<ExecRes
     };
 
     const kill = (why: "timeout" | "abort") => {
+      if (done || timedOut || aborted) return;
       if (why === "timeout") { timedOut = true; notes.push(`[timed out after ${o.timeoutMs / 1000}s; process tree killed]`); }
       else { aborted = true; notes.push("[aborted; process tree killed]"); }
-      killTree(child.pid);
+      terminate();
       killTimer = setTimeout(() => void finish(why === "timeout" ? "timeout" : "aborted"), 800);
     };
     const onAbort = () => kill("abort");

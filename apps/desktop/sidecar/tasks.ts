@@ -5,6 +5,7 @@ import { redactSecrets } from "@coatcard/tools-fs";
 import { webStepSummary } from "@coatcard/tools-web";
 import { describeError, isPermissionMode, logDetail, type ApprovedBy, type ImagePart, type PermissionMode, type UserError } from "@coatcard/core";
 import { atomicWriteFile, KeyedQueue } from "./fsutil.js";
+import { PROMPT_LIMITS } from "../shared/promptLimits.js";
 
 export type TaskStatus = "queued" | "running" | "waiting-input" | "done" | "failed" | "cancelled";
 export interface TaskTodo { content: string; status: "pending" | "in_progress" | "completed" }
@@ -54,7 +55,7 @@ export interface TaskAgentHandlers {
 
 export const MAX_RUNNING_TASKS = 3;
 export const MAX_STORED_TASKS = 50;
-export const TASK_LIMITS = { prompt: 20_000, title: 120, result: 8000, output: 20_000, steps: 100, summary: 160 };
+export const TASK_LIMITS = { prompt: PROMPT_LIMITS.task, title: 120, result: 8000, output: 20_000, steps: 100, summary: 160 };
 const queue = new KeyedQueue();
 const ORPHAN = "Interrupted: the app was closed while this task was running.";
 const ACTIVE = new Set<TaskStatus>(["running", "waiting-input"]);
@@ -267,11 +268,13 @@ export class TaskManager {
           onTodos: (todos) => { task.todos = todos.map((t) => ({ content: String(t.content).slice(0, 300), status: t.status })).slice(0, 50); this.changed(task); },
         });
         const images: ImagePart[] = this.o.loadImages && task.images?.length ? await this.o.loadImages(task) : [];
+        if (state.cancelled) return;
         let text = task.prompt;
         if (this.o.expandPrompt && /(^|[\s([{,;=])@|^\s*\//.test(task.prompt)) { // plain prompts skip the async hop
           const ex = await this.o.expandPrompt(task.prompt, task.id);
           if (typeof ex === "string") text = ex; else { text = ex.text; images.push(...(ex.images ?? [])); }
         }
+        if (state.cancelled) return;
         const out = await (images.length ? state.agent.send(text, { images }) : state.agent.send(text));
         if (state.cancelled) return this.finish(task, "cancelled");
         task.result = redactSecrets(out || "(no output)").slice(0, TASK_LIMITS.result);

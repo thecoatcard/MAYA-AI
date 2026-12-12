@@ -1,6 +1,20 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { getAuthApi, type AuthSession } from "../lib/auth.js";
 import { SpinnerIcon } from "./Icons.js";
+import { WindowControls } from "./TitleBar.js";
+import { APP_NAME } from "../lib/appName.js";
+
+function SignInWindow({ children }: { children: React.ReactNode }) {
+  return <div className="shell" style={{ gridTemplateRows: "var(--titlebar-h) minmax(0, 1fr)" }}>
+    <header className="titlebar">
+      <div className="tb-title"><strong>{APP_NAME}</strong></div>
+      <div className="tb-spacer" /><WindowControls />
+    </header>
+    <div style={{ display: "grid", placeItems: "center", overflow: "auto", padding: 24, background: "var(--bg)", color: "var(--fg)" }}>
+      {children}
+    </div>
+  </div>;
+}
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const RESEND_SECONDS = 60;
@@ -19,19 +33,17 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!auth) return;
     let alive = true;
-    void auth.status().then((s) => { if (alive) setSession(s); }).catch(() => {
-      if (alive) setSession({ authenticated: false, email: null, role: null, plan: null, baseUrl: "https://aimagicbackend.onrender.com", quota: null });
-    });
-    const off = auth.onSessionChanged((s) => {
+    let changed = false;
+    const showSession = (s: AuthSession) => {
       if (!alive) return;
       setSession(s);
-      if (s.authenticated) {
-        setStep("email");
-        setOtp("");
-        setError(null);
-      } else if (s.expired) {
-        setError("Your session ended. Sign in again to continue.");
-      }
+      setStep("email"); setOtp(""); setReferral(""); setCooldown(0);
+      setEmail(s.email ?? "");
+      setError(s.authenticated ? null : s.warning || (s.expired ? "Your session ended. Sign in again to continue." : null));
+    };
+    const off = auth.onSessionChanged((s) => { changed = true; showSession(s); });
+    void auth.status().then((s) => { if (!changed) showSession(s); }).catch(() => {
+      if (alive && !changed) showSession({ authenticated: false, email: null, role: null, plan: null, baseUrl: "", quota: null, warning: "Could not restore your session. Please sign in again." });
     });
     return () => { alive = false; off(); };
   }, [auth]);
@@ -46,12 +58,12 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
 
   if (session === null) {
     return (
-      <div style={{ display: "grid", placeItems: "center", height: "100vh", background: "var(--bg)", color: "var(--fg)" }}>
+      <SignInWindow>
         <div style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 13.5, opacity: 0.8 }}>
           <SpinnerIcon size={16} className="spin" />
           <span>Restoring AiMagic session…</span>
         </div>
-      </div>
+      </SignInWindow>
     );
   }
 
@@ -75,7 +87,10 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
       }
       setEmail(res.email || trimmed);
       setStep("code");
+      setOtp("");
       setCooldown(RESEND_SECONDS);
+    } catch {
+      setError("Could not request a verification code. Please try again.");
     } finally {
       setBusy(false);
     }
@@ -103,18 +118,15 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
         return;
       }
       if (res.session) setSession(res.session);
+    } catch {
+      setError("Could not verify this code. Please try again.");
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <div style={{
-      position: "fixed", inset: 0, zIndex: 9999,
-      display: "grid", placeItems: "center", padding: 24,
-      background: "var(--bg)", color: "var(--fg)",
-      fontFamily: "var(--font-sans, Inter, system-ui, sans-serif)",
-    }}>
+    <SignInWindow>
       <main style={{
         width: "100%", maxWidth: 392, padding: 30,
         background: "var(--panel)",
@@ -122,7 +134,7 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
         borderRadius: 14, boxShadow: "var(--shadow)",
       }}>
         <div style={{ fontWeight: 600, fontSize: 15, marginBottom: 18, letterSpacing: "-0.02em" }}>
-          Coatcard AI <span style={{ opacity: 0.55, fontWeight: 400 }}>· AiMagic</span>
+          {APP_NAME} <span style={{ opacity: 0.55, fontWeight: 400 }}>· AiMagic</span>
         </div>
 
         {step === "email" ? (
@@ -210,6 +222,6 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
           </p>
         )}
       </main>
-    </div>
+    </SignInWindow>
   );
 }

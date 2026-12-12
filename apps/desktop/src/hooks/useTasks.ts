@@ -7,6 +7,10 @@ import type { TaskModeParams } from "../lib/taskMode.js";
 import { setModeParams } from "../lib/taskMode.js";
 import type { Mode } from "../lib/modes.js";
 import { EMPTY_PLANS, normalizePlan, reducePlans, canRevise, type PlanDecision, type PlanEntry } from "./usePlans.js";
+import type { ComposioConnectReq } from "../components/ComposioConnectCard.js";
+import { replyOnce } from "./approval.js";
+
+export interface TaskConnectRequest extends ComposioConnectReq { taskId: string }
 
 /**
  * Task store, mounted once at the App level so events that arrive while another page is open are not lost.
@@ -31,7 +35,7 @@ export function useTasks(tp: Transport) {
       else if (ev === "task.step") dispatch({ type: "step", taskId: String(d?.taskId ?? ""), step: d?.step });
       else if (ev === "agent.step" && d?.taskId) dispatch({ type: "agentStep", taskId: String(d.taskId), step: d });
       else if (ev === "task.output") dispatch({ type: "output", taskId: String(d?.taskId ?? ""), text: String(d?.text ?? "") });
-      else if (ev === "workspace") void reload();
+      else if (ev === "workspace" || ev === "transport.ready") void reload();
     });
   }, [tp, reload]);
 
@@ -103,22 +107,25 @@ export interface TaskInbox {
   perms: Perm[];
   questions: QEntry[];
   plans: PlanEntry[];
-  /** pending approvals per task id (permissions + questions + plans) */
+  connectRequests: TaskConnectRequest[];
+  /** pending approvals and connection prompts per task id */
   counts: Record<string, number>;
   replyPerm: (p: Perm, decision: string) => void;
   previewPerm: (id: string, patch: any) => Promise<unknown>;
   revisePerm: (p: Perm, feedback: any) => Promise<void>;
   answerQuestion: (id: string, a: QAnswer) => void;
   replyPlan: (id: string, d: PlanDecision, feedback?: string) => void;
+  replyConnect: (id: string, connected: boolean) => void;
   error: string | null;
 }
 
-export function countsByTask(perms: Perm[], questions: QEntry[], plans: PlanEntry[]): Record<string, number> {
+export function countsByTask(perms: Perm[], questions: QEntry[], plans: PlanEntry[], connects: TaskConnectRequest[] = []): Record<string, number> {
   const c: Record<string, number> = {};
   const add = (id?: string) => { if (id) c[id] = (c[id] ?? 0) + 1; };
   perms.forEach((p) => add(p.taskId));
   questions.forEach((q) => { if (q.status === "pending") add(q.req.taskId); });
   plans.forEach((p) => { if (p.status === "pending") add(p.req.taskId); });
+  connects.forEach((r) => add(r.taskId));
   return c;
 }
 
@@ -126,6 +133,7 @@ export function useTaskInbox(tp: Transport): TaskInbox {
   const [perms, setPerms] = useState<Perm[]>([]);
   const [qs, dq] = useReducer(reduceQuestions, EMPTY_QUESTIONS);
   const [ps, dp] = useReducer(reducePlans, EMPTY_PLANS);
+  const [connectRequests, setConnectRequests] = useState<TaskConnectRequest[]>([]);
   const [error, setError] = useState<string | null>(null);
   const inflight = useRef(new Set<string>());
 
@@ -137,14 +145,19 @@ export function useTaskInbox(tp: Transport): TaskInbox {
       case "question.cancel": if (typeof d?.id === "string") dq({ type: "cancel", id: d.id }); break;
       case "plan.request": { const r = normalizePlan(d); if (r?.taskId) dp({ type: "request", req: r }); break; }
       case "plan.cancel": if (typeof d?.id === "string") dp({ type: "cancel", id: d.id }); break;
-      case "workspace": setPerms([]); dq({ type: "reset" }); dp({ type: "reset" }); break;
+      case "composio.connect.request": if (d?.taskId && d?.id && d?.toolkit) setConnectRequests((p) => p.some((x) => x.id === d.id) ? p : [...p, d as TaskConnectRequest]); break;
+      case "composio.connect.cancel": if (typeof d?.id === "string") setConnectRequests((p) => p.filter((x) => x.id !== d.id)); break;
+      case "workspace":
+        if (d?.trustOnly) break;
+        // fall through
+      case "transport.disconnected":
+        setPerms([]); setConnectRequests([]); dq({ type: "reset" }); dp({ type: "reset" }); setError(null); break;
     }
   }), [tp]);
 
   const replyPerm = useCallback((p: Perm, decision: string) => {
-    tp.request("permission.reply", decision === "allow-prefix" && p.prefix ? { id: p.id, decision, prefix: p.prefix } : { id: p.id, decision })
-      .catch((e) => setError(friendlyTaskError(e)));
-    setPerms((x) => x.filter((y) => y.id !== p.id));
+    void replyOnce(inflight.current, tp, "permission.reply", { id: p.id, decision, ...(decision === "allow-prefix" && p.prefix ? { prefix: p.prefix } : {}) },
+      () => { setPerms((x) => x.filter((y) => y.id !== p.id)); setError(null); }, (e) => setError(friendlyTaskError(e)));
   }, [tp]);
   const previewPerm = useCallback(async (id: string, patch: unknown) => (await tp.request("permission.preview", { id, patch }))?.preview, [tp]);
   const revisePerm = useCallback(async (p: Perm, feedback: unknown) => {
@@ -174,5 +187,10 @@ export function useTaskInbox(tp: Transport): TaskInbox {
       .finally(() => inflight.current.delete(id));
   }, [tp]);
 
-  return { perms, questions: qs.entries, plans: ps.entries, counts: countsByTask(perms, qs.entries, ps.entries), replyPerm, previewPerm, revisePerm, answerQuestion, replyPlan, error };
+  const replyConnect = useCallback((id: string, connected: boolean) => {
+    void replyOnce(inflight.current, tp, "composio.connect.reply", { id, connected, cancelled: !connected },
+      () => { setConnectRequests((p) => p.filter((x) => x.id !== id)); setError(null); }, (e) => setError(friendlyTaskError(e)));
+  }, [tp]);
+
+  return { perms, questions: qs.entries, plans: ps.entries, connectRequests, counts: countsByTask(perms, qs.entries, ps.entries, connectRequests), replyPerm, previewPerm, revisePerm, answerQuestion, replyPlan, replyConnect, error };
 }

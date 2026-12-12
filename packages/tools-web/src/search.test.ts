@@ -109,7 +109,7 @@ describe("provider chain", () => {
     expect(r.results).toHaveLength(2);
   });
   it("falls back to native when ddgs missing, errors or returns nothing", async () => {
-    for (const exec of [fakeExec({ installed: false }), async (f: string, a: string[]) => (a.some((x) => x.includes("ddgs-ok")) ? OK("ddgs-ok 1") : { code: 1, stdout: "", stderr: "RatelimitException 202" }), fakeExec({ out: "[]" })] as ExecFn[]) {
+    for (const exec of [fakeExec({ installed: false }), async (_f: string, a: string[]) => (a.some((x) => x.includes("ddgs-ok")) ? OK("ddgs-ok 1") : { code: 1, stdout: "", stderr: "RatelimitException 202" }), fakeExec({ out: "[]" })] as ExecFn[]) {
       const e = new SearchEngine({ exec, resolve: pub, hop: hopOf(200, ddgHtml(2)), sleep: noSleep, env: {} });
       const r = await e.search({ query: "x", max: 5, kind: "text" });
       expect(r.backend).toBe("native");

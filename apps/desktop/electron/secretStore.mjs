@@ -34,7 +34,6 @@ const SERVICE_NAMES = {
   github: ["GITHUB_TOKEN"],
   notion: ["NOTION_TOKEN"],
 };
-export const MAX_GEMINI_KEYS = 10;
 export const MAIL_PROVIDERS = {
   gmail: { imapHost: "imap.gmail.com", imapPort: 993, smtpHost: "smtp.gmail.com", smtpPort: 465 },
   outlook: { imapHost: "outlook.office365.com", imapPort: 993, smtpHost: "smtp.office365.com", smtpPort: 587 },
@@ -52,7 +51,6 @@ export const maskSecret = (v) => { const s = String(v ?? "").trim(); return s.le
 // ---- validation (strict: unknown fields are rejected) ----
 const HOST = /^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
 const NOCTL = /^[^\u0000-\u001f\u007f]*$/;
-const apiKey = z.string().trim().regex(/^[A-Za-z0-9._-]{20,200}$/);
 const modelName = z.string().trim().regex(/^[A-Za-z0-9._:/-]{1,80}$/);
 const modelList = z.array(modelName).max(12).nullable();
 const token = z.string().trim().regex(/^[A-Za-z0-9_.-]{20,255}$/);

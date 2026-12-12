@@ -1,6 +1,6 @@
 // Real-filesystem operations on workspace files shown on the Artifacts page: rename, delete (recoverable), reveal, preview.
 // Every operation re-validates the path (realpath inside the workspace) and refuses protected names.
-import { lstat, mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import { basename, dirname, extname, join, relative, sep } from "node:path";
 import { redactSecrets, resolveInside } from "@coatcard/tools-fs";
@@ -54,25 +54,39 @@ export async function resolveArtifact(cwd: string, p: unknown): Promise<Resolved
 const resolveGiven = (cwd: string, p: string) => (/^([a-zA-Z]:)?[\\/]/.test(p) ? p : join(cwd, p));
 
 const indexFile = (cwd: string) => join(cwd, ".coatcard", "artifacts.json");
+async function requireDirectory(dir: string, create = false) {
+  if (create) await mkdir(dir).catch((err) => { if (err.code !== "EEXIST") throw err; });
+  const st = await lstat(dir);
+  if (!st.isDirectory() || st.isSymbolicLink() || relative(dir, realpathSync.native(dir)) !== "") {
+    throw new Error("Refusing to use a linked artifact directory");
+  }
+}
+
 /** Best-effort index maintenance (the index only feeds artifacts.list, which re-validates anyway). */
 async function patchIndex(cwd: string, from: string, to: string | null): Promise<void> {
-  await queue.run(cwd, async () => {
-    try {
-      const j = JSON.parse(await readFile(indexFile(cwd), "utf8"));
-      if (!Array.isArray(j?.items)) return;
-      j.items = j.items.flatMap((x: any) => (x?.path === from ? (to ? [{ ...x, path: to }] : []) : [x]));
-      await atomicWriteFile(indexFile(cwd), JSON.stringify(j, null, 1));
-    } catch { /* no index */ }
-  });
+  try {
+    await requireDirectory(dirname(indexFile(cwd)));
+    if (!(await lstat(indexFile(cwd))).isFile()) return;
+    const j = JSON.parse(await readFile(indexFile(cwd), "utf8"));
+    if (!Array.isArray(j?.items)) return;
+    j.items = j.items.flatMap((x: any) => (x?.path === from ? (to ? [{ ...x, path: to }] : []) : [x]));
+    await atomicWriteFile(indexFile(cwd), JSON.stringify(j, null, 1));
+  } catch { /* no index */ }
 }
 
 export async function renameArtifact(cwd: string, path: string, newName: string): Promise<{ path: string; name: string }> {
+  const root = realpathSync.native(cwd);
+  return queue.run(root, () => renameInWorkspace(root, path, newName));
+}
+
+async function renameInWorkspace(cwd: string, path: string, newName: string) {
   const name = validateName(newName);
   const src = await resolveArtifact(cwd, path);
   if (name === src.name) throw new Error("the new name is the same as the current name");
   const dest = join(dirname(src.abs), name);
-  const existing = await lstat(dest).catch(() => null);
+  const existing = await lstat(dest).catch((err) => { if (err.code !== "ENOENT") throw err; return null; });
   if (existing) {
+    if (existing.isSymbolicLink()) throw new Error("Refusing to rename onto a link");
     const same = await stat(src.abs).then((a) => stat(dest).then((b) => a.ino !== 0 && a.ino === b.ino && a.dev === b.dev)).catch(() => false);
     if (!same || name.toLowerCase() !== src.name.toLowerCase()) throw new Error(`"${name}" already exists`); // case-only rename of the same file is allowed
   }
@@ -85,26 +99,51 @@ export async function renameArtifact(cwd: string, path: string, newName: string)
 export type DeleteMethod = "coatcard-trash" | "electron-trash";
 /** Moves the file into <cwd>/.coatcard/trash (recoverable). The Electron main process may offer shell.trashItem instead; this sidecar only does the local trash. */
 export async function deleteArtifact(cwd: string, path: string, now = new Date()): Promise<{ ok: true; method: DeleteMethod; trashPath: string }> {
-  const src = await resolveArtifact(cwd, path);
-  const trashDir = join(realpathSync.native(cwd), ".coatcard", "trash");
-  await mkdir(trashDir, { recursive: true });
-  const stamp = now.toISOString().replace(/[:.]/g, "-");
-  let dest = join(trashDir, `${stamp}__${src.name}`);
-  for (let i = 1; await lstat(dest).catch(() => null); i++) dest = join(trashDir, `${stamp}-${i}__${src.name}`);
-  await rename(src.abs, dest);
-  await writeFile(`${dest}.json`, JSON.stringify({ original: src.rel, deletedAt: now.toISOString() })).catch(() => {});
-  await patchIndex(cwd, src.rel, null);
-  await pruneTrash(trashDir);
-  return { ok: true, method: "coatcard-trash", trashPath: posix(relative(realpathSync.native(cwd), dest)) };
+  const root = realpathSync.native(cwd);
+  return queue.run(root, () => moveToTrash(root, path, now));
 }
 
-/** Keep at most 200 trashed files (oldest removed from the listing's perspective only when far over the cap). */
+async function moveToTrash(cwd: string, path: string, now: Date) {
+  const src = await resolveArtifact(cwd, path);
+  const trashDir = join(cwd, ".coatcard", "trash");
+  await requireDirectory(dirname(trashDir), true);
+  await requireDirectory(trashDir, true);
+  const stamp = now.toISOString().replace(/[:.]/g, "-");
+  const entries = new Set((await readdir(trashDir)).map(n => n.toLowerCase()));
+  let name = `${stamp}__${src.name}`;
+  for (let i = 1; entries.has(name.toLowerCase()) || entries.has(name.toLowerCase() + ".json"); i++) {
+    name = `${stamp}-${i}__${src.name}`;
+  }
+  const dest = join(trashDir, name);
+  const note = dest + ".json";
+  await writeFile(note, JSON.stringify({ original: src.rel, deletedAt: now.toISOString() }), { flag: "wx" });
+  try { await rename(src.abs, dest); }
+  catch (error) { await unlink(note).catch(() => {}); throw error; }
+  await patchIndex(cwd, src.rel, null);
+  if (entries.size >= 400) await pruneTrash(trashDir);
+  return { ok: true, method: "coatcard-trash", trashPath: posix(relative(cwd, dest)) } as const;
+}
+
+/** Count only regular files with a matching restore note, including JSON artifacts. */
 async function pruneTrash(dir: string): Promise<void> {
   try {
-    const names = (await readdir(dir)).filter((n) => !n.endsWith(".json"));
-    if (names.length <= 200) return;
-    const { rm } = await import("node:fs/promises");
-    for (const n of names.sort().slice(0, names.length - 200)) { await rm(join(dir, n), { force: true }); await rm(join(dir, `${n}.json`), { force: true }); }
+    const files = new Set((await readdir(dir, { withFileTypes: true })).filter(f => f.isFile()).map(f => f.name));
+    const candidates = [...files].filter(n => files.has(n + ".json") && /^\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z(?:-\d+)?__/.test(n));
+    if (candidates.length <= 200) return;
+    let kept = 0;
+    for (const name of candidates.sort().reverse()) {
+      const file = join(dir, name);
+      const note = file + ".json";
+      try {
+        if ((await lstat(note)).size > 32_768) continue;
+        const meta = JSON.parse(await readFile(note, "utf8"));
+        if (basename(meta.original) !== name.slice(name.indexOf("__") + 2) ||
+            !name.startsWith(new Date(meta.deletedAt).toISOString().replace(/[:.]/g, "-"))) continue;
+        if (++kept <= 200) continue;
+        await unlink(file);
+        await unlink(note);
+      } catch { /* preserve unknown files and malformed pairs */ }
+    }
   } catch { /* ignore */ }
 }
 

@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { geminiPoolFromEnv } from "@coatcard/models";
+import { aimagicPoolFromEnv } from "@coatcard/models";
 import { z } from "zod";
 import { metaClient } from "./meta.js";
 import { InstagramQueue } from "./queue.js";
@@ -9,6 +9,7 @@ import { webhookServer } from "./webhook.js";
 import { inboxWorker } from "./worker.js";
 
 const config = z.object({
+  AIMAGIC_TOKEN: z.string().trim().min(1),
   COATCARD_INSTAGRAM_ACCOUNT_ID: z.string().regex(/^\d{1,32}$/),
   COATCARD_INSTAGRAM_GRAPH_VERSION: z.string().regex(/^v\d{1,3}\.\d+$/),
   COATCARD_INSTAGRAM_ACCESS_TOKEN: z.string().trim().min(1),
@@ -28,7 +29,7 @@ async function main() {
     return;
   }
   const env = parsed.data;
-  const model = geminiPoolFromEnv();
+  const model = aimagicPoolFromEnv();
   const owner = env.COATCARD_INSTAGRAM_ACCOUNT_ID;
   mkdirSync(env.COATCARD_INSTAGRAM_DATA_DIR, { recursive: true, mode: 0o700 });
   const queue = new InstagramQueue(join(env.COATCARD_INSTAGRAM_DATA_DIR, "queue.sqlite"), owner);
@@ -65,6 +66,6 @@ async function main() {
 }
 
 void main().catch(() => {
-  console.error("Instagram worker could not start. Check Gemini configuration, port and storage permissions.");
+  console.error("Instagram worker could not start. Check AiMagic configuration, port and storage permissions.");
   process.exitCode = 1;
 });

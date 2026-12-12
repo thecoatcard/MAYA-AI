@@ -162,6 +162,65 @@ describe("connections.test (read-only, mocked network)", () => {
 });
 
 describe("live agent refresh", () => {
+  it("drops live context, late callbacks and queued sends on sign-out without deleting saved history", async () => {
+    const events: any[] = [];
+    const abort = vi.fn();
+    let finish!: () => void;
+    const late = new Promise<void>((resolve) => { finish = resolve; });
+    const rpc = new Rpc({
+      workspace: new Workspace({ cwd: tmp(), explicit: true }), env: {},
+      makeAgent: (h) => ({
+        history: [], abort,
+        async send(text) {
+          this.history!.push({ role: "user", parts: [{ type: "text", text }] });
+          if (text === "paused") {
+            await late;
+            h.onDelta({ type: "text", text: "stale" });
+            h.onText("stale");
+            return "stale";
+          }
+          return text;
+        },
+      }),
+      startVoice: async () => ({ sendAudio() {}, sendText() {}, close() {} }),
+    }, (event, data) => events.push({ event, data }));
+    const send = (text: string) => rpc.handle({ method: "chat.send", params: { text } });
+    rpc.secrets.apply({ env: { AIMAGIC_TOKEN: K1 } });
+    await send("first");
+    await vi.waitFor(() => expect(events.some(e => e.event === "chat.done")).toBe(true));
+    const original = rpc.sessionId;
+    await send("paused");
+    await send("queued");
+    rpc.secrets.apply({ env: { AIMAGIC_TOKEN: null } });
+    expect(rpc.sessionId).toBeUndefined();
+    expect(abort).toHaveBeenCalled();
+    rpc.secrets.apply({ env: { AIMAGIC_TOKEN: K2 } });
+    events.length = 0;
+    await send("second");
+    finish();
+    await vi.waitFor(() => expect(events.some(e => e.event === "chat.done")).toBe(true));
+    expect(rpc.sessionId).not.toBe(original);
+    expect(events.filter(e => e.event === "text" || e.event === "text.delta").map(e => e.data.text)).toEqual(["second"]);
+    const list = (await rpc.handle({ method: "sessions.list" })).result as any[];
+    expect(list.find(s => s.id === original)?.messageCount).toBe(1);
+    expect(list.find(s => s.id === rpc.sessionId)?.messageCount).toBe(1);
+    await rpc.shutdown();
+  });
+  it("stops preparation before agent dispatch on chat.abort", async () => {
+    const s = setup({});
+    let unblock!: () => void;
+    const delayed = new Promise<void>((resolve) => { unblock = resolve; });
+    const prepare = s.rpc.mentions.prepare.bind(s.rpc.mentions);
+    const spy = vi.spyOn(s.rpc.mentions, "prepare").mockImplementation(async (...args) => { await delayed; return prepare(...args); });
+    const outgoing = s.call("chat.send", { text: "delayed" });
+    await vi.waitFor(() => expect(spy).toHaveBeenCalled());
+    expect((await s.call("sessions.new")).error).toMatch(/finish sending/);
+    await s.ok("chat.abort");
+    unblock();
+    expect((await outgoing).error).toMatch(/cancelled/);
+    expect(s.events.some(e => e.event === "chat.user")).toBe(false);
+    await s.rpc.shutdown();
+  });
   it("applying secrets rebuilds the chat agent before the next turn, keeping the conversation", async () => {
     const built: any[] = [];
     const env: NodeJS.ProcessEnv = {};

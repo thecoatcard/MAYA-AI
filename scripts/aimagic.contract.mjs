@@ -10,7 +10,7 @@ import { synthesizeSpeech } from "../packages/voice/src/speech.ts";
 
 const path = process.env.AIMAGIC_TEST_FIXTURE;
 assert.ok(path, "Set AIMAGIC_TEST_FIXTURE to the disposable server's clients.json");
-const { base: baseUrl, mailbox } = JSON.parse(await readFile(path, "utf8"));
+const { base: baseUrl, mailbox, tokens } = JSON.parse(await readFile(path, "utf8"));
 assert.match(baseUrl, /^http:\/\/127\.0\.0\.1:\d+$/);
 
 test("Coatcard SDK and current AiMagicBackend", { timeout: 60_000 }, async t => {
@@ -102,7 +102,23 @@ test("Coatcard SDK and current AiMagicBackend", { timeout: 60_000 }, async t => 
       assert.equal((await res.json()).code, "COMPOSIO_UNAVAILABLE");
     }
   });
+  await t.test("daily limit returns a typed 429 on both paths without extra charges", async () => {
+    const limit = (await api.getQuota(account)).used_today;
+    assert.ok(limit > 0);
+    const saved = await fetch(baseUrl + "/v1/users/" + encodeURIComponent(email) + "/limits", {
+      method: "PATCH", redirect: "error", signal: AbortSignal.timeout(5000),
+      headers: { authorization: "Bearer " + tokens["admin-mobile"], "content-type": "application/json" },
+      body: JSON.stringify({ max_requests_per_day: limit }),
+    });
+    assert.equal(saved.status, 200);
+    assert.equal((await saved.json()).updated, true);
+    const model = api.aimagicModel(account);
+    const atLimit = e => e.status === 429 && e.code === "DAILY_LIMIT_EXCEEDED" && e.limit === limit && e.retryAfterMs > 0;
+    await assert.rejects(model.generate(req), atLimit);
+    await assert.rejects(model.stream(req, () => {}), atLimit);
+    assert.equal((await api.getQuota(account)).used_today, limit);
+  });
   await api.logoutSession(account);
   signedOut = true;
-  await assert.rejects(api.getQuota(account), unauthorized);
+  await assert.rejects(api.getQuota(account), e => unauthorized(e) && e.reason === "session_superseded");
 });

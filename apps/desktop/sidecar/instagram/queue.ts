@@ -20,6 +20,7 @@ export class InstagramQueue {
           PRIMARY KEY (owner, mid)
         ) STRICT;
         CREATE INDEX IF NOT EXISTS instagram_due ON instagram_inbox(owner, status, due);
+        CREATE INDEX IF NOT EXISTS instagram_thread ON instagram_inbox(owner, sender, timestamp);
       `);
     } catch (error) {
       this.db.close();
@@ -29,9 +30,20 @@ export class InstagramQueue {
 
   enqueue(events: IncomingDm[], now: number) {
     const insert = this.db.prepare("INSERT OR IGNORE INTO instagram_inbox(owner, mid, sender, timestamp, due) VALUES (?, ?, ?, ?, ?)");
+    // Graph can lag the webhook. Invalidate an older pending draft before it can reserve a send.
+    const supersede = this.db.prepare(`
+      UPDATE instagram_inbox SET status='skipped'
+      WHERE owner=? AND sender=? AND status='pending' AND timestamp < (
+        SELECT MAX(timestamp) FROM instagram_inbox WHERE owner=? AND sender=?
+      )
+    `);
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      for (const event of events) insert.run(this.owner, event.mid, event.sender, event.timestamp, now + 1500);
+      for (const event of events) {
+        if (insert.run(this.owner, event.mid, event.sender, event.timestamp, now + 1500).changes) {
+          supersede.run(this.owner, event.sender, this.owner, event.sender);
+        }
+      }
       this.db.exec("COMMIT");
     } catch (error) {
       this.db.exec("ROLLBACK");

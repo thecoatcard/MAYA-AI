@@ -18,9 +18,10 @@ const initialTab = (): Tab => {
 export function ExtensionsPage({ onRunAgent }: { onRunAgent: (prompt: string) => Promise<string | null> }) {
   const { extTab } = useIntents();
   const tab: Tab = extTab?.tab ?? initialTab();
-  const skills = useRequest<SkillsList>("skills.list", { refresh: true });
-  const mcp = useRequest<McpList>("mcp.list", { refresh: true });
-  const agents = useRequest<AgentsList>("agents.list", { refresh: true });
+  const skills = useRequest<SkillsList>("skills.list", { refresh: true }, [], tab === "skills");
+  // Agent creation uses the active MCP tool list, so load it for either relevant tab.
+  const mcp = useRequest<McpList>("mcp.list", { refresh: true }, [], tab === "mcp" || tab === "agents");
+  const agents = useRequest<AgentsList>("agents.list", { refresh: true }, [], tab === "agents");
   useEffect(() => { if (extTab) { try { localStorage.setItem(STORE, extTab.tab); } catch { /* storage unavailable */ } } }, [extTab]);
   const reloadAll = () => { skills.reload(); mcp.reload(); agents.reload(); };
 

@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "build": "tsc -b",
+    "lint": "tsc --noEmit --noUnusedLocals --noUnusedParameters && tsc --noEmit --noUnusedLocals --noUnusedParameters -p apps/desktop/tsconfig.json",
     "test": "vitest run",
     "test:aimagic": "node --import tsx --test scripts/aimagic.contract.mjs",
     "cli": "tsx apps/cli/src/main.ts",

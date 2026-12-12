@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useTransport } from "../../hooks/useTransport.js";
 import { useIntents } from "../../lib/sidebar/intents.js";
-import { previewStore, usePreviewTarget } from "../../lib/workbench/bus.js";
+import { clearPreview, usePreviewTarget } from "../../lib/workbench/bus.js";
 import { isMarkdown } from "../../lib/artifacts.js";
 import { formatSize } from "../../lib/format.js";
 import { Markdown } from "../../lib/markdown.js";
@@ -49,7 +49,7 @@ export function PreviewPanel() {
         <span className="pn-place" title={path}>{name}{p && "size" in p && p.size ? ` · ${formatSize(p.size)}` : ""}</span>
         <span className="grow" />
         {canOpen && <button type="button" className="icon-btn small" aria-label={`Open ${name} in its own app`} title="Open" onClick={() => void open()}><ExternalIcon size={14} /></button>}
-        <button type="button" className="icon-btn small" aria-label="Close preview" title="Close preview" onClick={() => previewStore.set(null)}><CloseIcon size={14} /></button>
+        <button type="button" className="icon-btn small" aria-label="Close preview" title="Close preview" onClick={clearPreview}><CloseIcon size={14} /></button>
       </div>
       <div className="pn-scroll pn-pad pv-body" data-autofocus tabIndex={-1}>
         {err ? <p className="q-error" role="alert">{err}</p>

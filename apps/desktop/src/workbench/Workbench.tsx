@@ -10,6 +10,7 @@ import { StatusBar } from "../components/StatusBar.js";
 import { ChatView } from "../components/ChatView.js";
 import { KeepMounted } from "./KeepMounted.js";
 import { useApp } from "./appContext.js";
+import { clearPreview } from "../lib/workbench/bus.js";
 import { WorkbenchProvider, useWorkbench } from "./useWorkbench.js";
 import { ActivityBar } from "./ActivityBar.js";
 import { Zone } from "./Zone.js";
@@ -51,12 +52,13 @@ const PAGE_RESET: Record<Exclude<Page, "chat">, () => void> = { tasks: tasksLazy
 /** The editor area: the page of the active activity. */
 function EditorContent() {
   const { chat, mode, jobs, checkpoints, voice, ws, taskStore, taskInbox } = useApp();
+  useLayoutEffect(() => clearPreview, [ws.workspace?.cwd]);
   const wb = useWorkbench();
   return (
     <>
       <KeepMounted active={wb.page === "chat"} className="editor-chat">
         <ErrorBoundary scope="page" name="Chat">
-        <ChatView chat={chat} mode={mode} jobs={jobs} checkpoints={checkpoints} workspaceName={ws.workspace?.name} onManage={wb.openWorkspace} onNewConversation={wb.newConversation} hidden={wb.page !== "chat"}
+        <ChatView chat={chat} mode={mode} jobs={jobs} checkpoints={checkpoints} workspaceName={ws.workspace?.name} workspaceTrusted={ws.workspace?.trusted} onToggleTrust={(t) => void ws.setWorkspaceTrust(t)} onManage={wb.openWorkspace} onNewConversation={wb.newConversation} hidden={wb.page !== "chat"}
           voiceOn={voice.voiceOn} voiceLive={voice.live} voiceTalking={voice.talking && !voice.muted} onToggleVoice={() => void voice.toggleVoice()} muted={voice.muted} onToggleMute={voice.toggleMute} onRunTask={wb.runTask} />
         </ErrorBoundary>
       </KeepMounted>

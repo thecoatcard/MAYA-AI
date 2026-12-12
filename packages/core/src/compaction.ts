@@ -2,6 +2,9 @@ import type { Message, ModelProvider, Part } from "./types.js";
 import { redactSecrets } from "./redact.js";
 import { SKILL_NOTICE } from "./skills.js";
 
+/** The final user message is sent separately as parts. */
+export const MAX_HISTORY_MESSAGES = 200;
+
 export interface CompactionOptions {
   /** Estimated-token threshold (chars/4) above which older turns are summarized. Default 80000 (history + overheadTokens). */
   thresholdTokens?: number;
@@ -9,6 +12,8 @@ export interface CompactionOptions {
   keepTurns?: number;
   /** Estimated tokens outside the history (system prompt + tool specs) that also count toward the threshold. */
   overheadTokens?: number;
+  /** Whether the session has been tainted by untrusted content (persisted in the continuation record). */
+  tainted?: boolean;
 }
 
 export function estimateTokens(messages: Message[]): number {
@@ -48,6 +53,7 @@ const FILES = "Files read or changed: ";
 const FAILURES = "Tool failures: ";
 const TODO = "Latest todo/plan state: ";
 const QUESTIONS = "Open questions asked: ";
+const TAINTED = "Untrusted content tainted: ";
 
 function splitSummary(text: string) {
   const end = text.endsWith(SUMMARY_END) ? text.length - SUMMARY_END.length : text.indexOf(LEGACY_SKILLS);
@@ -75,10 +81,11 @@ function boundedList(items: string[], count: number, chars: number): string {
 }
 
 /** Deterministic compact state extracted from the history that is about to be dropped. */
-export function continuationRecord(messages: Message[]): string {
+export function continuationRecord(messages: Message[], opts?: { tainted?: boolean }): string {
   const goals: string[] = [], files: string[] = [], failures: string[] = [], questions: string[] = [];
   const asked = new Map<string, string>();
   let todos: unknown;
+  let tainted = opts?.tainted === true;
   const clip = (text: string, chars: number) => redactSecrets(text).replace(/\s+/g, " ").trim().slice(0, chars);
   for (const m of messages) for (const p of m.parts) {
     if (m.role === "user" && p.type === "text") {
@@ -89,6 +96,7 @@ export function continuationRecord(messages: Message[]): string {
         failures.push(...stringField(record, FAILURES));
         questions.push(...stringField(record, QUESTIONS));
         todos = recordField(record, TODO) ?? todos;
+        if (recordField(record, TAINTED) === true) tainted = true;
       } else if (!isSkillNote(p.text) && isTurnStart(m) && p.text.trim()) goals.push(clip(p.text, 350));
     }
     if (p.type === "call") {
@@ -102,13 +110,31 @@ export function continuationRecord(messages: Message[]): string {
     if (p.type === "result") {
       if (p.name === "ask_user" && !p.isError) asked.delete(p.id);
       if (p.isError) failures.push(clip(`${p.name}: ${p.output}`, 250));
+      if (!p.isError && (p.name === "web_search" || p.name === "web_fetch" || p.name === "read_document" || p.name.startsWith("mcp__") || p.name.startsWith("composio_"))) {
+        tainted = true;
+      }
     }
   }
   questions.push(...asked.values());
   const todoJson = JSON.stringify(todos ?? null, (_key, value: unknown) => typeof value === "string" ? redactSecrets(value) : value);
   const todo = todoJson.length <= 1500 ? todoJson : JSON.stringify(todoJson.slice(0, 700) + "…");
   return [RECORD_HEADER, GOALS + boundedList(goals, 12, 1500), FILES + boundedList(files, 50, 1000),
-    FAILURES + boundedList(failures, 10, 750), TODO + todo, QUESTIONS + boundedList(questions, 10, 750)].join("\n");
+    FAILURES + boundedList(failures, 10, 750), TODO + todo, QUESTIONS + boundedList(questions, 10, 750),
+    TAINTED + JSON.stringify(tainted)].join("\n");
+}
+
+/** True if any compaction summary note in `history` records untrusted-content tainting. */
+export function isCompactedHistoryTainted(history: Message[]): boolean {
+  for (const m of history) {
+    if (m.role !== "user") continue;
+    for (const p of m.parts) {
+      if (p.type === "text" && isSummaryNote(p.text)) {
+        const { record } = splitSummary(p.text);
+        if (recordField(record, TAINTED) === true) return true;
+      }
+    }
+  }
+  return false;
 }
 
 /** Reattach the newest successful skill results as bounded, redacted, untrusted guidance. */
@@ -131,12 +157,19 @@ function keptSkillResults(old: Message[]): string[] {
 }
 
 /** Index to cut at: a user turn start, or (inside one huge turn) the start of a model reply that follows a full result set. */
-function findCut(history: Message[], keep: number): number {
+function findCut(history: Message[], keep: number, excess: number): number {
   const starts = history.flatMap((m, i) => (isTurnStart(m) ? [i] : []));
-  if (starts.length > keep) return starts[starts.length - keep];
+  const preferred = starts[starts.length - keep];
+  if (preferred > 0 && preferred >= excess) return preferred;
+  if (excess > 0) {
+    const turn = starts.find(i => i >= excess);
+    if (turn !== undefined) return turn;
+  }
   // Few turns but a huge tool loop: cut after a result batch, never before it.
   const inner = history.flatMap((m, i) => (i > 0 && m.role === "model" && history[i - 1].role === "user" &&
     history[i - 1].parts.some((p) => p.type === "result") ? [i] : []));
+  // A cut at a model reply adds one synthetic user message for the summary.
+  if (excess > 0) return inner.find(i => i > excess) ?? -1;
   return inner.length > keep ? inner[inner.length - keep] : -1;
 }
 
@@ -146,12 +179,13 @@ function findCut(history: Message[], keep: number): number {
  * Returns true if compaction happened.
  */
 export async function compactHistory(history: Message[], model: ModelProvider, o: CompactionOptions = {}, signal?: AbortSignal): Promise<boolean> {
-  if (estimateTokens(history) + (o.overheadTokens ?? 0) <= (o.thresholdTokens ?? 80_000)) return false;
+  const excess = history.length - (history.at(-1)?.role === "user" ? 1 : 0) - MAX_HISTORY_MESSAGES;
+  if (excess <= 0 && estimateTokens(history) + (o.overheadTokens ?? 0) <= (o.thresholdTokens ?? 80_000)) return false;
   const keep = Math.max(1, o.keepTurns ?? 4);
-  const cut = findCut(history, keep);
+  const cut = findCut(history, keep, excess);
   if (cut <= 0) return false;
   const old = history.slice(0, cut);
-  const continuation = continuationRecord(old);
+  const continuation = continuationRecord(old, { tainted: o.tainted });
   const previous = old[0].role === "user" && old[0].parts[0]?.type === "text" && isSummaryNote(old[0].parts[0].text)
     ? splitSummary(old[0].parts[0].text).narrative : "";
   let rendered = redactSecrets(render(old));
@@ -191,7 +225,7 @@ ${rendered}`,
   const note: Part = { type: "text", text: `${SUMMARY_START}${summary.slice(0, narrativeBudget)}\n\n${continuation}${SUMMARY_END}` };
   const skills: Part[] = keptSkillResults(old).map((text) => ({ type: "text", text: `${SKILLS_START}${text}${SKILLS_END}` }));
   const first = history[cut];
-  if (first.role === "user") history.splice(0, cut + 1, { ...first, parts: [note, ...skills, ...first.parts] });
+  if (first.role === "user") history.splice(0, cut + 1, { ...first, raw: undefined, parts: [note, ...skills, ...first.parts] });
   else history.splice(0, cut, { role: "user", parts: [note, ...skills] });
   return true;
 }

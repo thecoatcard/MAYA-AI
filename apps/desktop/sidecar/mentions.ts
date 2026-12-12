@@ -58,8 +58,9 @@ export class MentionHost {
   /** Server-side expansion shared by chat.send, tasks and voice-typed text. Never throws for bad mentions. */
   async prepare(text: string, o: { builtins?: boolean; imageSlots?: number; imageBytes?: number } = {}): Promise<Prepared> {
     const cwd = this.d.cwd();
+    const ctx = { ...this.ctx(), imageSlots: o.imageSlots, imageBytes: o.imageBytes };
     const slash = text.trimStart().startsWith("/") ? await resolveSlash(text.trim(), {
-      ...this.ctx(), env: this.d.env, hostBuiltins: o.builtins === false ? new Set<string>() : DESKTOP_BUILTINS,
+      ...ctx, env: this.d.env, hostBuiltins: o.builtins === false ? new Set<string>() : DESKTOP_BUILTINS,
       skill: (name, args) => {
         const s = this.d.skills.get(cwd, name);
         if (!s) return undefined;
@@ -72,8 +73,8 @@ export class MentionHost {
     }) : { type: "none" as const };
     if (slash.type === "error") return { display: text, mentions: [], warnings: [], command: { name: parseSlash(text)?.name ?? "", ok: false, message: slash.message } };
     if (slash.type === "builtin") return { display: text, mentions: [], warnings: [], command: await this.builtin(slash.name, slash.args) };
-    if (slash.type === "prompt") return { display: text, mentions: slash.mentions, warnings: slash.warnings, send: slash.prompt, ...(slash.shellCommands.length ? { shellCommands: slash.shellCommands } : {}) };
-    const ex = await expandMentions(text, { ...this.ctx(), ...(o.imageSlots !== undefined ? { imageSlots: o.imageSlots } : {}), ...(o.imageBytes !== undefined ? { imageBytes: o.imageBytes } : {}) });
+    if (slash.type === "prompt") return { display: text, mentions: slash.mentions, warnings: slash.warnings, send: slash.prompt, ...(slash.images?.length ? { images: slash.images } : {}), ...(slash.shellCommands.length ? { shellCommands: slash.shellCommands } : {}) };
+    const ex = await expandMentions(text, ctx);
     return { display: text, mentions: ex.mentions, warnings: ex.warnings, send: ex.text, ...(ex.images.length ? { images: ex.images } : {}) };
   }
 

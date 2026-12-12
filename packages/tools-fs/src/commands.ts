@@ -9,7 +9,7 @@
 import { lstatSync, readFileSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { parseFrontmatter, userDataDir } from "@coatcard/core";
+import { parseFrontmatter, userDataDir, type DecodedImage } from "@coatcard/core";
 import { expandMentions, type MentionContext, type MentionMeta } from "./mentions.js";
 
 export const COMMAND_LIMITS = { files: 300, fileBytes: 32 * 1024, depth: 4, argsBytes: 8 * 1024 } as const;
@@ -22,7 +22,7 @@ export const BUILTIN_COMMANDS: readonly BuiltinCommand[] = [
   { name: "help", description: "List commands", surface: "both" },
   { name: "clear", description: "Start a fresh session", surface: "both", aliases: ["new"] },
   { name: "new", description: "Start a fresh session (alias of /clear)", surface: "desktop" },
-  { name: "mode", description: "Permission mode: manual | auto-edit | allow-all | plan", argumentHint: "[manual|auto-edit|plan]", surface: "both" },
+  { name: "mode", description: "Permission mode: manual | auto-edit | allow-all | plan", argumentHint: "[manual|auto-edit|allow-all|plan]", surface: "both" },
   { name: "undo", description: "Restore the files changed by the latest turn (asks first)", surface: "both" },
   { name: "checkpoints", description: "List saved checkpoints", surface: "both" },
   { name: "project", description: "Show the project context the model sees", argumentHint: "[refresh]", surface: "cli" },
@@ -168,6 +168,7 @@ export interface ExpandedCommand {
   prompt: string;
   warnings: string[];
   mentions: MentionMeta[];
+  images: DecodedImage[];
   /** `!` shell commands found in the template, NOT executed. The prompt tells the model to run them via the bash tool. */
   shellCommands: string[];
   ignored: string[];
@@ -186,7 +187,7 @@ export async function expandCommand(cmd: CustomCommand, args: string, ctx: Menti
   }
   if (cmd.ignored.length) warnings.push(`/${cmd.name}: ignored frontmatter (${cmd.ignored.join(", ")}); commands cannot change tools or permissions.`);
   const ex = await expandMentions(text, ctx);
-  return { prompt: ex.text, warnings: [...warnings, ...ex.warnings], mentions: ex.mentions, shellCommands, ignored: cmd.ignored };
+  return { prompt: ex.text, warnings: [...warnings, ...ex.warnings], mentions: ex.mentions, images: ex.images, shellCommands, ignored: cmd.ignored };
 }
 
 // ---------------------------------------------------------------- slash line resolution
@@ -271,7 +272,7 @@ export function suggestCommands(o: CommandSuggestOptions): { items: CommandItem[
 export type SlashResolution =
   | { type: "none" }
   | { type: "builtin"; name: string; args: string }
-  | { type: "prompt"; label: string; prompt: string; warnings: string[]; mentions: MentionMeta[]; shellCommands: string[] }
+  | { type: "prompt"; label: string; prompt: string; warnings: string[]; mentions: MentionMeta[]; images?: DecodedImage[]; shellCommands: string[] }
   | { type: "error"; message: string };
 
 export interface ResolveSlashOptions extends MentionContext {
@@ -298,5 +299,5 @@ export async function resolveSlash(line: string, o: ResolveSlashOptions): Promis
   const cmd = cachedScanCommands({ cwd: o.cwd, userDir: o.userDir, home: o.home, env: o.env }).commands.find((c) => c.name === p.name);
   if (!cmd) return { type: "none" };
   const r = await expandCommand(cmd, p.args, o);
-  return { type: "prompt", label: `/${cmd.name}`, prompt: r.prompt, warnings: r.warnings, mentions: r.mentions, shellCommands: r.shellCommands };
+  return { type: "prompt", label: `/${cmd.name}`, prompt: r.prompt, warnings: r.warnings, mentions: r.mentions, images: r.images, shellCommands: r.shellCommands };
 }

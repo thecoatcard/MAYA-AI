@@ -1,4 +1,4 @@
-import { redactError, redactSecrets, registerSecret, type Permissions, ToolContext, ToolRegistry } from "@coatcard/core";
+import { applyPatch, PLAN_ONLY_TOOLS, redactError, redactSecrets, registerSecret, type Outcome, type Permissions, type ToolContext, ToolRegistry } from "@coatcard/core";
 import { LiveSlotPicker, type LiveSlot } from "./picker.js";
 import { geminiTransport, type LiveTransport, type ToolCallReq, type ToolResp, type TransportFactory } from "./transport.js";
 
@@ -12,7 +12,7 @@ export interface LiveEvents {
 }
 export interface LiveOptions {
   keys: string[]; models: string[];
-  system: string;
+  system: string | (() => string);
   tools: ToolRegistry; permissions: Permissions; ctx: ToolContext;
   events: LiveEvents;
   /** Test/advanced hooks (optional). */
@@ -32,6 +32,13 @@ const MAX_TURNS = 20;
 /** Per-turn transcript cap (a long monologue must not grow without bound); the reconnect summary only uses the first 500 chars anyway. */
 const MAX_TURN_CHARS = 2000;
 const CONNECT_TIMEOUT_MS = 20_000;
+const MAX_AUTO_CONTINUES = 8;
+const CONTINUE_PROMISE_RE = /\b(proceed|will now|moving on|notify you|as soon as|remaining|continue working)\b/i;
+const AUTO_CONTINUE_PROMPT =
+  "[System: Nothing runs in the background after you speak. Execute the next pending todo step using tools right now (e.g. create_pdf, write_file, spawn_agent, todo_write). Do not speak progress updates until all todos are completed or you need ask_user.]";
+const DENIED = "User denied this action.";
+const reviseText = (scope: string, text: string) =>
+  `The user did NOT approve sending yet and asked for changes (scope: ${scope}): "${text}". Revise the email accordingly - for design/theme changes keep the content, for content changes keep the style unless told otherwise - then call gmail_preview again and request approval with gmail_send. Do not send without a new approval.`;
 const errText = (e: unknown) => redactSecrets(e instanceof Error ? e.message : String(e));
 
 export class LiveSession {
@@ -42,6 +49,14 @@ export class LiveSession {
   private closed = false;
   private connecting = false;
   private pendingReconnect?: { gen: number; reason: string };
+  private pendingModeRefresh = false;
+  private unsubMode?: () => void;
+  private incompleteTodos = false;
+  private inFlightCalls = 0;
+  private ranExecutionToolThisTurn = false;
+  private askedUserThisTurn = false;
+  private autoContinueCount = 0;
+  private modelTextThisTurn = "";
   private handle?: string;
   private turns: Turn[] = [];
   private timer?: ReturnType<typeof setTimeout>;
@@ -51,13 +66,22 @@ export class LiveSession {
     o.keys.forEach(registerSecret);
     this.picker = new LiveSlotPicker(o.keys, o.models, o.now);
     this.factory = o.transport ?? geminiTransport;
+    this.unsubMode = o.permissions.modes?.subscribe(() => {
+      if (this.closed) return;
+      this.pendingModeRefresh = true;
+      this.reconnect(this.gen, "permission mode changed");
+    });
   }
 
   static async start(opts: LiveOptions): Promise<LiveSession> {
     if (!opts.keys.length || !opts.models.length) throw new Error("No Gemini keys/models configured");
     const s = new LiveSession(opts);
     const ok = await s.connect("start", false);
-    if (!ok) throw new Error("Could not open a Gemini Live session on any key/model");
+    if (!ok) {
+      s.unsubMode?.();
+      s.unsubMode = undefined;
+      throw new Error("Could not open a Gemini Live session on any key/model");
+    }
     return s;
   }
 
@@ -65,16 +89,28 @@ export class LiveSession {
     try { this.transport?.sendAudio(pcm16k); } catch (e) { this.onFailure(this.gen, e); }
   }
   sendText(text: string) {
+    this.autoContinueCount = 0;
+    this.modelTextThisTurn = "";
     this.record("user", text);
     try { this.transport?.sendText(text); } catch (e) { this.onFailure(this.gen, e); }
+  }
+  setIncompleteTodos(hasIncomplete: boolean): void {
+    this.incompleteTodos = hasIncomplete;
+    if (!hasIncomplete) this.autoContinueCount = 0;
   }
   close() {
     if (this.closed) return;
     this.closed = true;
     this.gen++;
     clearTimeout(this.timer);
+    this.unsubMode?.();
+    this.unsubMode = undefined;
     this.transport?.close();
     this.o.events.onClose("closed");
+  }
+
+  private resolveSystem(): string {
+    return typeof this.o.system === "function" ? this.o.system() : this.o.system;
   }
 
   private record(role: "user" | "model", text: string) {
@@ -95,6 +131,8 @@ export class LiveSession {
     const prevModel = this.slot?.model;
     const sleep = this.o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
     const maxWait = this.o.maxWaitMs ?? 30_000;
+    const modeRefresh = this.pendingModeRefresh;
+    this.pendingModeRefresh = false;
     let waited = 0;
     for (;;) {
       if (this.closed) return false;
@@ -107,10 +145,12 @@ export class LiveSession {
         continue;
       }
       const gen = ++this.gen;
-      const useHandle = this.handle && slot.model === prevModel ? this.handle : undefined;
+      const useHandle = !modeRefresh && this.handle && slot.model === prevModel ? this.handle : undefined;
+      const plan = this.o.permissions.modes?.get() === "plan";
+      const tools = this.o.tools.specs().filter((s) => plan || !PLAN_ONLY_TOOLS.includes(s.name));
       try {
         const t = await this.openTransport({
-          key: slot.key, model: slot.model, system: this.o.system, tools: this.o.tools.specs(), resumeHandle: useHandle,
+          key: slot.key, model: slot.model, system: this.resolveSystem(), tools, resumeHandle: useHandle,
           handlers: this.handlers(gen),
         });
         if (this.closed || gen !== this.gen) { t.close(); return false; }
@@ -165,6 +205,9 @@ export class LiveSession {
     clearTimeout(this.timer);
     const old = this.transport;
     this.transport = undefined;
+    this.ranExecutionToolThisTurn = false;
+    this.askedUserThisTurn = false;
+    this.modelTextThisTurn = "";
     this.gen++; // invalidate old transport events
     this.connecting = true;
     void (async () => {
@@ -188,9 +231,34 @@ export class LiveSession {
     const ev = this.o.events;
     return {
       onAudio: (b: Uint8Array) => { if (live()) ev.onAudio(b); },
-      onText: (t: string, r: "user" | "model") => { if (!live()) return; this.record(r, t); ev.onText(t, r); },
+      onText: (t: string, r: "user" | "model") => {
+        if (!live()) return;
+        if (r === "user") {
+          this.autoContinueCount = 0;
+          this.modelTextThisTurn = "";
+        } else {
+          this.modelTextThisTurn += t;
+        }
+        this.record(r, t);
+        ev.onText(t, r);
+      },
       onInterrupted: () => { if (live()) ev.onInterrupted(); },
-      onTurnComplete: () => {},
+      onTurnComplete: () => {
+        if (!live()) return;
+        const shouldContinue =
+          this.inFlightCalls === 0 &&
+          !this.askedUserThisTurn &&
+          this.incompleteTodos &&
+          (!this.ranExecutionToolThisTurn || CONTINUE_PROMISE_RE.test(this.modelTextThisTurn)) &&
+          this.autoContinueCount < MAX_AUTO_CONTINUES;
+        this.ranExecutionToolThisTurn = false;
+        this.askedUserThisTurn = false;
+        this.modelTextThisTurn = "";
+        if (shouldContinue) {
+          this.autoContinueCount++;
+          try { this.transport?.sendText(AUTO_CONTINUE_PROMPT); } catch (e) { this.onFailure(gen, e); }
+        }
+      },
       onToolCalls: (calls: ToolCallReq[]) => { if (live()) void this.runCalls(gen, calls); },
       onResumeHandle: (h: string) => { if (live()) this.handle = h; },
       onGoAway: () => this.reconnect(gen, "server goAway"),
@@ -201,13 +269,18 @@ export class LiveSession {
 
   private async runCalls(gen: number, calls: ToolCallReq[]) {
     const results: ToolResp[] = [];
-    for (const c of calls) results.push(await this.runCall(c));
+    this.inFlightCalls++;
+    try {
+      for (const c of calls) results.push(await this.runCall(c));
+    } finally {
+      this.inFlightCalls = Math.max(0, this.inFlightCalls - 1);
+    }
     if (gen !== this.gen || this.closed) return; // session replaced; response would be orphaned
     try { this.transport?.sendToolResponses(results); } catch (e) { this.onFailure(gen, e); }
   }
 
   private async runCall(c: ToolCallReq): Promise<ToolResp> {
-    const { tools, permissions, ctx, events } = this.o;
+    const { tools, permissions, events } = this.o;
     const fail = (output: string, status: "denied" | "error"): ToolResp => {
       events.onToolStatus?.(c.name, status);
       return { id: c.id, name: c.name, output, isError: true };
@@ -216,12 +289,61 @@ export class LiveSession {
     if (!tool) return fail(`Unknown tool: ${c.name}`, "error");
     const parsed = tool.schema.safeParse(c.args);
     if (!parsed.success) return fail(`Invalid arguments: ${parsed.error.message}`, "error");
+    if (PLAN_ONLY_TOOLS.includes(tool.name) && permissions.modes?.get() !== "plan") {
+      return fail(`${tool.name} is only available in plan mode.`, "error");
+    }
+    const ctx: ToolContext = {
+      ...this.o.ctx,
+      trustedWorkspace: this.o.ctx.trustedWorkspace ?? permissions.trustedWorkspace,
+      markUntrusted: (source) => {
+        permissions.markTainted(source);
+        this.o.ctx.markUntrusted?.(source);
+      },
+    };
     try {
-      if (!(await permissions.check(tool, parsed.data))) return fail("User denied this action.", "denied");
+      const outcome: Outcome = await permissions.decide(tool, parsed.data, undefined, ctx);
+      if (!outcome.allowed) {
+        if (outcome.blocked) return fail(outcome.blocked, "error");
+        if (outcome.revise) {
+          return { id: c.id, name: c.name, output: reviseText(outcome.revise.scope, outcome.revise.text) };
+        }
+        return fail(DENIED, "denied");
+      }
+      let args = parsed.data;
+      let edited = "";
+      if (outcome.patch) {
+        const ap = applyPatch(tool, parsed.data, outcome.patch);
+        if (!ap.ok) return fail(ap.error, "error");
+        args = ap.args;
+        edited = `\n[Approved with the user's edits; final ${(tool.editable ?? []).filter((k) => (args as any)[k] !== undefined).map((k) => `${k}=${(args as any)[k]}`).join(", ")}.]`;
+      }
+      if (tool.name === "ask_user" || tool.name === "exit_plan_mode") {
+        this.askedUserThisTurn = true;
+      }
       events.onToolStatus?.(c.name, "run");
-      const output = await tool.run(parsed.data, ctx);
+      const output = await tool.run(args, ctx);
+      if (tool.name === "todo_write" && Array.isArray((args as any)?.todos)) {
+        const hasIncomplete = (args as { todos: Array<{ status?: string }> }).todos.some((t) => t?.status !== "completed");
+        this.setIncompleteTodos(hasIncomplete);
+      } else if (tool.name !== "todo_write" && tool.name !== "display_notes" && tool.name !== "ask_user" && tool.name !== "exit_plan_mode") {
+        this.ranExecutionToolThisTurn = true;
+      }
+      if (
+        tool.untrusted ||
+        tool.risk === "external" ||
+        tool.name === "web_search" ||
+        tool.name === "web_fetch" ||
+        tool.name === "read_document" ||
+        tool.name.startsWith("mcp__") ||
+        tool.name.startsWith("composio_") ||
+        tool.name.startsWith("gmail_") ||
+        tool.name.startsWith("gh_") ||
+        tool.name.startsWith("notion_")
+      ) {
+        ctx.markUntrusted?.(tool.name);
+      }
       events.onToolStatus?.(c.name, "done");
-      return { id: c.id, name: c.name, output };
+      return { id: c.id, name: c.name, output: output + edited };
     } catch (e) {
       return fail(errText(e), "error");
     }

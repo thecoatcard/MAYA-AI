@@ -59,8 +59,13 @@ export function describeError(e: unknown): UserError {
     return mk({ kind: "timeout", title: "Took too long", message: "The AI did not respond in time.", hint: "Try again. If this keeps happening, check your connection.", retryable: true });
   if (/ENOTFOUND|ECONNREFUSED|ECONNRESET|EAI_AGAIN|ENETUNREACH|fetch failed|network|offline|getaddrinfo/i.test(msg))
     return mk({ kind: "network", title: "Can't reach AiMagic", message: "Looks like you're offline or the connection dropped.", hint: "Check your internet connection and try again.", retryable: true });
-  if (x?.status === 401 || x?.status === 403 || x?.code === "session_superseded" || /UNAUTHENTICATED|PERMISSION_DENIED|AIMAGIC_TOKEN|Sign in to AiMagic/i.test(msg))
-    return mk({ kind: "auth", title: "Sign in required", message: x?.code === "session_superseded" ? "You signed in on another device, so this session ended." : "Your AiMagic session is missing or expired.", hint: "Sign in to AiMagic again to continue.", retryable: false });
+  const ended = x?.reason === "session_superseded" || x?.code === "session_superseded" || x?.code === "SESSION_SUPERSEDED";
+  if (x?.status === 401 || x?.status === 403 || ended || /UNAUTHENTICATED|PERMISSION_DENIED|AIMAGIC_TOKEN|Sign in to AiMagic/i.test(msg))
+    return mk({ kind: "auth", title: "Sign in required", message: ended ? "Your AiMagic session ended or was replaced." : "Your AiMagic session is missing or expired.", hint: "Sign in to AiMagic again to continue.", retryable: false });
+  if (["SERVICE_STARTING", "GENERATION_DISABLED", "MAINTENANCE_MODE"].includes(x?.code)) {
+    const retryAfterMs = typeof x.retryAfterMs === "number" ? x.retryAfterMs : undefined;
+    return mk({ kind: "models_unavailable", title: "AiMagic is temporarily unavailable", message: "AiMagic cannot process requests right now.", hint: retryAfterMs ? `Try again in ${fmtWait(retryAfterMs)}.` : "Try again later.", retryAfterMs, retryable: true });
+  }
   if (x?.status === 429 || x?.code === "DAILY_LIMIT_EXCEEDED" || x?.code === "RATE_LIMIT_EXCEEDED" || /RESOURCE_EXHAUSTED|quota|rate limit/i.test(msg)) {
     const retryAfterMs = typeof x?.retryAfterMs === "number" ? x.retryAfterMs : 60_000;
     const isDaily = x?.code === "DAILY_LIMIT_EXCEEDED" || /daily/i.test(msg);

@@ -42,7 +42,7 @@ export function useCheckpoints(tp: Transport) {
   useEffect(() => {
     void reload();
     // A finished turn / task creates a checkpoint, a workspace switch loads another list.
-    return tp.onEvent((ev) => { if (ev === "chat.done" || ev === "workspace" || ev === "task.update") void reload(); });
+    return tp.onEvent((ev) => { if (ev === "chat.done" || ev === "workspace" || ev === "task.update" || ev === "transport.ready") void reload(); });
   }, [tp, reload]);
 
   const restore = useCallback(async (id: string): Promise<string[]> => {

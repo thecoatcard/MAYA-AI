@@ -43,7 +43,7 @@ function InstagramDraft({ initialText, onClose }: { initialText: string; onClose
       setDraft(result.draft);
       setGenerated(true);
     } catch {
-      setError("Maya couldn’t generate a draft. Try again or check your Gemini connection in Settings.");
+      setError("Maya couldn’t generate a draft. Try again or check your AiMagic sign-in in Settings.");
     } finally {
       setBusy(false);
     }
@@ -64,7 +64,7 @@ function InstagramDraft({ initialText, onClose }: { initialText: string; onClose
 
   return (
     <Dialog open title="Draft an Instagram reply" onClose={onClose} busy={busy} error={error}
-      description="Review the message and any earlier chat you pasted. Generate draft shares both with your configured Gemini service. The draft stays in this dialog."
+      description="Generating a draft shares the message and any earlier chat you pasted with AiMagic. Review the draft here before copying it to Instagram."
       footer={<>
         <Button variant="secondary" disabled={busy} onClick={onClose}>Close</Button>
         {generated && <Button variant="secondary" disabled={busy || !draft.trim()} onClick={() => void copy()}>Copy draft</Button>}

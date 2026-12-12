@@ -250,13 +250,8 @@ function cmdName(w: string, fam: Fam): { name: string; plain: boolean } {
   return { name: base, plain: !m || SAFE_DIRS.test(dir) };
 }
 
-function flagsOf(args: string[]): string[] { return args.filter((a) => /^[-/][A-Za-z?]/.test(a) || a.startsWith("--")); }
 function hasShort(args: string[], ch: string): boolean {
   return args.some((a) => /^-[A-Za-z]+$/.test(a) && a.includes(ch));
-}
-function hasAny(args: string[], names: string[]): boolean {
-  const l = args.map(lc);
-  return names.some((n) => l.includes(n));
 }
 /** PowerShell parameter match by unambiguous prefix, e.g. -r/-rec/-recurse for "recurse". */
 function psParam(args: string[], full: string, min = 1): boolean {
@@ -396,7 +391,7 @@ function dockerLike(name: string, args: string[]): R | null {
   return null;
 }
 
-function removeRisk(name: string, args: string[], fam: Fam): R {
+function removeRisk(name: string, args: string[]): R {
   const lows = args.map(lc);
   if (args.some((a) => REG_PATH.test(a))) return mk("destructive", "deletes registry keys");
   if (name === "del" || name === "erase" || name === "rd" || name === "rmdir") {
@@ -440,7 +435,7 @@ function classifyWords(name: string, plain: boolean, words: string[], fam: Fam, 
   if (name === "eval" || name === "source" || name === "." || name === "exec") return mk("write", `${name} runs arbitrary code`);
 
   // destructive families
-  if (REMOVE_CMDS.has(name)) return removeRisk(name, args, fam);
+  if (REMOVE_CMDS.has(name)) return removeRisk(name, args);
   if (name.startsWith("mkfs")) return mk("destructive", "mkfs formats a filesystem");
   if (DESTRUCTIVE_CMDS.has(name)) {
     if (name === "cipher") return la.some((a) => a === "/w" || a.startsWith("/w:")) ? mk("destructive", "cipher /w wipes free space") : mk("write", "cipher");

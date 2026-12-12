@@ -5,9 +5,9 @@ export interface ModeInfo { id: Mode; label: string; short: string; desc: string
 
 export const MODES: ModeInfo[] = [
   { id: "manual", label: "Manual", short: "Manual", desc: "Reading is automatic. Every edit and command asks first." },
-  { id: "auto-edit", label: "Auto-edit", short: "Auto-edit", desc: "Edits inside the folder run on their own. Commands still ask unless they only read." },
+  { id: "auto-edit", label: "Auto-edit", short: "Auto-edit", desc: "Edits inside the folder and authorized connected app actions run on their own. Commands still ask unless they only read." },
   { id: "plan", label: "Plan", short: "Plan", desc: "Read-only. The assistant explores, then proposes a plan for you to approve." },
-  { id: "allow-all", label: "Allow all", short: "Allow all", desc: "Most tool calls run without approval prompts. Connected app actions still require review unless you trust a reviewed read-only action.", warn: true },
+  { id: "allow-all", label: "Allow all", short: "Allow all", desc: "All tool calls, including authorized connected app actions, run without approval prompts.", warn: true },
 ];
 
 export const MODE_IDS = MODES.map((m) => m.id);
@@ -22,7 +22,7 @@ export function nextMode(m: Mode): Mode {
 }
 
 export const ALLOW_ALL_POINTS = [
-  "Maya can run external browser actions, send email, and delete files without asking. Connected app actions still require review unless trusted as read-only.",
+  "Maya can run external browser actions, authorized connected app actions, send email, and delete files without asking.",
   "Allow all resets when the app restarts.",
 ];
 

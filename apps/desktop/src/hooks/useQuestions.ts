@@ -122,14 +122,18 @@ export function useQuestions(tp: Transport) {
     else if (ev === "question.cancel" && typeof d?.id === "string") dispatch({ type: "cancel", id: d.id });
   }), [tp]);
 
-  const answer = useCallback((id: string, a: QAnswer) => {
-    if (inflight.current.has(id)) return;
+  const answer = useCallback(async (id: string, a: QAnswer) => {
+    if (inflight.current.has(id)) return false;
     inflight.current.add(id);
     dispatch({ type: "sending", id, answer: a });
-    tp.request("question.reply", { id, answer: a })
-      .then(() => dispatch({ type: "answered", id, answer: a }))
-      .catch((e) => dispatch({ type: "failed", id, message: String(e?.message ?? e ?? "request failed") }))
-      .finally(() => inflight.current.delete(id));
+    try {
+      await tp.request("question.reply", { id, answer: a });
+      dispatch({ type: "answered", id, answer: a });
+      return true;
+    } catch (e: any) {
+      dispatch({ type: "failed", id, message: String(e?.message ?? e ?? "request failed") });
+      return false;
+    } finally { inflight.current.delete(id); }
   }, [tp]);
 
   const reset = useCallback(() => { inflight.current.clear(); dispatch({ type: "reset" }); }, []);

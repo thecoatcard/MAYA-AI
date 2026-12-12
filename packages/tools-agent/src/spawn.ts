@@ -109,7 +109,16 @@ export function makeSpawnAgentTool(d: SpawnAgentDeps): Tool {
             "If an action is refused or denied, do not retry it or look for a way around it; report it in your final answer."],
         });
       },
-      ctx: { cwd, signal, ask: ctx.ask, checkpoint: ctx.checkpoint },
+      ctx: {
+        cwd,
+        signal,
+        ask: ctx.ask,
+        checkpoint: ctx.checkpoint,
+        markUntrusted: (source) => {
+          d.permissions.markTainted(source);
+          ctx.markUntrusted?.(source);
+        },
+      },
       maxSteps: Math.min(def.maxSteps ?? d.maxSteps ?? AGENT_LIMITS.defaultSteps, AGENT_LIMITS.maxSteps),
       onTool: (tool, args, status) => { try { d.onStep?.({ agent: def.name, tool, args, status }); } catch { /* host callback must not break the child */ } },
     });
@@ -124,6 +133,11 @@ export function makeSpawnAgentTool(d: SpawnAgentDeps): Tool {
       if (/max steps/i.test(msg)) return frameAgentResult(def.name, `[partial: step limit]${partial ? `\n${partial}` : ""}`);
       if (signal.aborted) return frameAgentResult(def.name, `[partial: time limit]${partial ? `\n${partial}` : ""}`);
       throw e;
+    } finally {
+      if (permissions.isTainted()) {
+        d.permissions.markTainted("subagent");
+        ctx.markUntrusted?.("subagent");
+      }
     }
   }
 
@@ -146,11 +160,28 @@ export function makeSpawnAgentTool(d: SpawnAgentDeps): Tool {
           model: d.model,
           tools: d.registry.subset(names),
           permissions: d.permissions,
-          system: d.system ?? "You are a focused sub-agent. Complete the task and reply with a concise final report.",
-          ctx: { cwd: d.cwd, signal: ctx.signal, ask: ctx.ask, checkpoint: ctx.checkpoint },
+          system: d.system ?? buildSystemPrompt({
+            cwd: ctx.cwd ?? d.cwd,
+            persona: "a focused sub-agent working for Coatcard",
+            dynamic: [
+              "Complete the delegated task and reply with a concise final report; the delegating assistant sees only that.",
+              "If an action is refused or denied, do not retry it or look for a way around it; report it in your final answer.",
+            ],
+          }),
+          ctx: {
+            cwd: ctx.cwd ?? d.cwd,
+            signal: ctx.signal,
+            ask: ctx.ask,
+            checkpoint: ctx.checkpoint,
+            markUntrusted: (source) => {
+              d.permissions.markTainted(source);
+              ctx.markUntrusted?.(source);
+            },
+          },
           maxSteps: d.maxSteps ?? 15,
         });
-        return (await child.send(context?.trim() ? `${context.trim()}\n\n${task}` : task)) || "(sub-agent returned no text)";
+        const out = (await child.send(context?.trim() ? `${context.trim()}\n\n${task}` : task)) || "(sub-agent returned no text)";
+        return frameAgentResult("sub-agent", out);
       } finally {
         gate.release();
       }

@@ -12,6 +12,81 @@ const isTextInput = (t: EventTarget | null) => {
 };
 const isEditable = (t: EventTarget | null) => isTextInput(t) || ["BUTTON", "A"].includes((t as HTMLElement | null)?.tagName ?? "");
 
+class VoiceStartError extends Error {
+  constructor(public readonly source: "mic" | "backend", cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause));
+  }
+}
+
+export interface StartVoiceAttemptDeps {
+  tp: Pick<Transport, "request" | "call" | "mock">;
+  audio: Pick<AudioEngine, "startMic" | "stopMic">;
+  controller: AbortController;
+  onUnavailable: (message: string) => void;
+}
+
+/**
+ * Start backend session (`voice.start`) and microphone capture (`audio.startMic`) in parallel.
+ * `AudioEngine.muted` starts `true` until `setTalking(true)` resolves, so no audio leaves early.
+ */
+export async function startVoiceAttempt({ tp, audio, controller, onUnavailable }: StartVoiceAttemptDeps): Promise<boolean> {
+  const { signal } = controller;
+  const startBackend = async () => {
+    try {
+      const response = await tp.request<{ ok: boolean }>("voice.start", {}, 45_000);
+      if (!response?.ok) throw new Error("Voice connection closed");
+    } catch (error) {
+      throw new VoiceStartError("backend", error);
+    }
+  };
+  const startMic = async () => {
+    if (tp.mock) return;
+    try {
+      await audio.startMic((pcmBase64) => tp.call("voice.audio", { pcmBase64 }), signal);
+    } catch (error) {
+      throw new VoiceStartError("mic", error);
+    }
+  };
+
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_, reject) => {
+    const rejectAbort = () => reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+    if (signal.aborted) rejectAbort();
+    else {
+      onAbort = rejectAbort;
+      signal.addEventListener("abort", rejectAbort, { once: true });
+    }
+  });
+  const all = Promise.all([startBackend(), startMic()]);
+  all.catch(() => {});
+
+  try {
+    await Promise.race([all, aborted]);
+    if (signal.aborted) {
+      audio.stopMic();
+      return false;
+    }
+    return true;
+  } catch (error) {
+    if (!signal.aborted) {
+      controller.abort();
+      tp.call("voice.stop");
+      audio.stopMic();
+      const isMicFailure = error instanceof VoiceStartError && error.source === "mic";
+      onUnavailable(
+        isMicFailure
+          ? "Couldn’t start your microphone. Check microphone permissions and try again."
+          : "Couldn’t connect to Gemini Live. Check Settings → Plugin Marketplace and try again.",
+      );
+    } else {
+      audio.stopMic();
+    }
+    return false;
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
 /**
  * Live voice session: hands-free toggle ("Voice on"), push-to-talk with Space, transcripts into the chat.
  * Mute (button or M): the session stays connected and the model can still speak, but no microphone audio is sent.
@@ -39,6 +114,14 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
   // One place decides whether mic audio flows.
   useEffect(() => { audio.setOpen(micOpen({ talking, userMuted: muted, handsFree, pttHeld })); }, [audio, talking, muted, handsFree, pttHeld]);
 
+  const resetLocalState = useCallback((nextStatus: string) => {
+    talkRequested.current = false; pttRequested.current = false;
+    liveRef.current = false; handsFreeRef.current = false;
+    setLive(false); setTalking(false); setHandsFree(false); setMuted(false); setPttHeld(false);
+    audio.stopMic(); audio.flush();
+    setStatus(nextStatus);
+  }, [audio]);
+
   useEffect(() => tp.onEvent((ev, d) => {
     if (ev === "voice.audio") {
       setStatus("speaking");
@@ -49,50 +132,47 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
     else if (ev === "voice.transcript") { if (tp.mock && d.role !== "user") sim.current.speakUntil = performance.now() + 2400; onT.current(d.role === "user" ? "user" : "model", String(d.text ?? "")); }
     else if (ev === "voice.interrupted") { audio.flush(); setStatus("listening"); }
     else if (ev === "voice.reconnect") setStatus(`reconnecting ${d.from} -> ${d.to}`);
-    else if (ev === "voice.closed") {
+    else if (ev === "voice.closed" || ev === "transport.disconnected") {
       attempt.current?.abort();
-      talkRequested.current = false; pttRequested.current = false;
-      liveRef.current = false; handsFreeRef.current = false;
-      setLive(false); setTalking(false); setHandsFree(false); setMuted(false); setPttHeld(false); audio.stopMic(); audio.flush(); setStatus("disconnected");
+      starting.current = null;
+      resetLocalState("disconnected");
     }
-  }), [tp, audio]);
+  }), [tp, audio, resetLocalState]);
 
   const stopSession = useCallback(() => {
     attempt.current?.abort();
-    talkRequested.current = false; pttRequested.current = false;
-    tp.call("voice.stop"); audio.stopMic(); audio.flush();
-    liveRef.current = false; handsFreeRef.current = false;
-    setLive(false); setTalking(false); setHandsFree(false); setMuted(false); setPttHeld(false); setStatus("idle");
-  }, [tp, audio]);
+    starting.current = null;
+    tp.call("voice.stop");
+    resetLocalState("idle");
+  }, [tp, resetLocalState]);
 
-  const ensureVoice = useCallback(() => (starting.current ??= (async () => {
-    if (liveRef.current) return true;
-    const controller = new AbortController();
-    attempt.current = controller;
-    setStatus("connecting");
-    let connected = false;
-    try {
-      const response = await tp.request<{ ok: boolean }>("voice.start", {}, 45_000);
-      if (controller.signal.aborted) return false;
-      if (!response?.ok) throw new Error("Voice connection closed");
-      connected = true;
-      if (!tp.mock) await audio.startMic((pcmBase64) => tp.call("voice.audio", { pcmBase64 }), controller.signal);
-      if (controller.signal.aborted) return false;
-      liveRef.current = true; setLive(true); setStatus("listening");
-      return true;
-    } catch {
-      if (!controller.signal.aborted) {
-        stopSession();
-        setStatus("unavailable");
-        notify.push({ tone: "error", key: "voice-start", text: connected
-          ? "Couldn’t start your microphone. Check microphone permissions and try again."
-          : "Couldn’t connect to Gemini Live. Check Settings → Plugin Marketplace and try again." });
+  const ensureVoice = useCallback(() => {
+    if (starting.current) return starting.current;
+    const p = (async () => {
+      if (liveRef.current) return true;
+      const controller = new AbortController();
+      attempt.current = controller;
+      setStatus("connecting");
+      try {
+        const ok = await startVoiceAttempt({
+          tp,
+          audio,
+          controller,
+          onUnavailable: (text) => {
+            starting.current = null;
+            resetLocalState("unavailable");
+            notify.push({ tone: "error", key: "voice-start", text });
+          },
+        });
+        if (!ok || controller.signal.aborted) return false;
+        liveRef.current = true; setLive(true); setStatus("listening");
+        return true;
+      } finally {
+        if (attempt.current === controller) attempt.current = null;
       }
-      return false;
-    } finally {
-      if (attempt.current === controller) attempt.current = null;
-    }
-  })().finally(() => { starting.current = null; })), [tp, audio, stopSession]);
+    })().finally(() => { if (starting.current === p) starting.current = null; });
+    return (starting.current = p);
+  }, [tp, audio, resetLocalState]);
 
   const open = useCallback(async (on: boolean) => {
     talkRequested.current = on;

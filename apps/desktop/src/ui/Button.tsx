@@ -1,6 +1,5 @@
 import { forwardRef, useCallback, useEffect, useRef, useState, type ButtonHTMLAttributes, type MouseEvent, type ReactNode } from "react";
 import { CheckIcon } from "../components/Icons.js";
-import { cx } from "./cx.js";
 import { buttonState, guardClick, type ButtonVariant, type ControlSize } from "./state.js";
 import { Spinner, useDelayedFlag } from "./Spinner.js";
 import { Tooltip } from "./Tooltip.js";

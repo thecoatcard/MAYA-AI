@@ -133,8 +133,12 @@ export function DataSection() {
   const wipe = async () => {
     setBusy(true);
     let failed = 0;
-    for (const s of ws.sessions) { try { await tp.request("sessions.delete", { id: s.id }); } catch { failed++; } }
-    chat.reset();
+    for (const s of ws.sessions) {
+      try {
+        await tp.request("sessions.delete", { id: s.id });
+        if (s.id === chat.sessionId) chat.reset();
+      } catch { failed++; }
+    }
     ws.refreshSessions();
     setBusy(false); setConfirm(false);
     notify.push({ text: failed ? `Deleted ${n - failed} of ${n} conversations (${failed} could not be deleted).` : `Deleted ${n} conversation${n === 1 ? "" : "s"}.`, tone: failed ? "warn" : "ok", key: "wipe-sessions" });

@@ -9,8 +9,9 @@ import { fmtClock } from "../../lib/message.js";
 import { hasUnsavedChanges } from "./formState.js";
 import type { SettingsInfo } from "../../lib/types.js";
 import { Banner, Input } from "../../ui/index.js";
-import { Group, Row } from "./ui.js";
+import { Row } from "./ui.js";
 import { ComposioSection } from "./ComposioSection.js";
+import { InstagramSection } from "./InstagramSection.js";
 
 /* ---------------- data ---------------- */
 
@@ -133,9 +134,9 @@ function AiMagicCard({ d }: { d: Data }) {
       const s = await auth.status();
       setSession(s);
       setQuota(s.quota);
-      if (s.email && !email) setEmail(s.email);
-    } catch { /* ignore */ }
-  }, [auth, email]);
+      if (s.email) setEmail(current => current || s.email || "");
+    } catch { setAuthMsg({ tone: "error", text: "Could not check your AiMagic account." }); }
+  }, [auth]);
 
   useEffect(() => {
     void refreshAuth();
@@ -186,10 +187,12 @@ function AiMagicCard({ d }: { d: Data }) {
     setAuthBusy(true); setAuthMsg(null);
     try {
       const r = await auth.logout();
+      if (!r.ok) { setAuthMsg({ tone: "error", text: r.error || "Sign-out failed. Try again." }); return; }
       if (r.session) { setSession(r.session); setQuota(null); }
       setAuthMsg({ tone: "ok", text: r.warning || "Signed out." });
       d.refresh();
-    } finally { setAuthBusy(false); }
+    } catch { setAuthMsg({ tone: "error", text: "Sign-out failed. Try again." }); }
+    finally { setAuthBusy(false); }
   };
 
   const refreshQuota = async () => {
@@ -261,7 +264,7 @@ function AiMagicCard({ d }: { d: Data }) {
         </div>
       ) : auth ? (
         <form className="set-form" onSubmit={(e) => void (otpSent ? verifyOtp(e) : sendOtp(e))} style={{ paddingTop: 8 }}>
-          <p className="set-hint">Sign in with your AiMagic email to route all AI models, voice, and embeddings through AiMagic Backend (no Gemini API keys needed).</p>
+          <p className="set-hint">Sign in for chat, Speak and cloud embeddings. Live microphone conversations also require a Gemini API key.</p>
           <Row label="Email" htmlFor="am-email">
             <Input id="am-email" className="field" type="email" value={email} disabled={authBusy} onChange={(e) => setEmail(e.target.value)} placeholder="you@company.com" />
           </Row>
@@ -302,13 +305,12 @@ function AiMagicCard({ d }: { d: Data }) {
   );
 }
 
-/* ---------------- Mail ---------------- */
-
 export function ConnectionsSection() {
   const d = useConnectionsData();
   return <>
     <ComposioSection />
     <RequestStatus r={d.conns} what="AiMagic account" />
     {d.conns.data && <AiMagicCard d={d} />}
+    <InstagramSection />
   </>;
 }

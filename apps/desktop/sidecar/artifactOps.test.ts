@@ -20,6 +20,47 @@ describe("validateName", () => {
 });
 
 describe("renameArtifact", () => {
+  it("serializes two renames targeting the same path without losing either file", async () => {
+    const cwd = await tmp();
+    await writeFile(join(cwd, "a.md"), "first");
+    await writeFile(join(cwd, "b.md"), "second");
+    const results = await Promise.allSettled(["a.md", "b.md"].map(n => renameArtifact(cwd, n, "shared.md")));
+    expect(results.filter(r => r.status === "fulfilled")).toHaveLength(1);
+    const names = await readdir(cwd);
+    const contents = await Promise.all(names.map(n => readFile(join(cwd, n), "utf8")));
+    expect(contents.sort()).toEqual(["first", "second"]);
+  });
+
+  it("refuses redirected trash folders and keeps the user's file in place", async () => {
+    const cwd = await tmp(), outside = await tmp();
+    await writeFile(join(cwd, "safe.md"), "keep");
+    await symlink(outside, join(cwd, ".coatcard"), process.platform === "win32" ? "junction" : "dir");
+    await expect(deleteArtifact(cwd, "safe.md")).rejects.toThrow(/linked/);
+    expect(await readdir(outside)).toEqual([]);
+    expect(await readFile(join(cwd, "safe.md"), "utf8")).toBe("keep");
+  });
+
+  it("retains unrelated files and prunes only confirmed pairs, including JSON files", async () => {
+    const cwd = await tmp();
+    const trash = join(cwd, ".coatcard", "trash");
+    await mkdir(trash, { recursive: true });
+    await writeFile(join(trash, "000-preserve.txt"), "mine");
+    const oldest = "2025-01-01T00-00-00-000Z__item.json";
+    for (let start = 0; start < 200; start += 20) {
+      await Promise.all(Array.from({ length: 20 }, async (_, i) => {
+        const deletedAt = new Date(Date.UTC(2025, 0, 1, 0, start + i)).toISOString();
+        const name = deletedAt.replace(/[:.]/g, "-") + "__item.json";
+        await writeFile(join(trash, name), "{}");
+        await writeFile(join(trash, name + ".json"), JSON.stringify({ original: "item.json", deletedAt }));
+      }));
+    }
+    await writeFile(join(cwd, "new.md"), "new");
+    await deleteArtifact(cwd, "new.md", new Date("2026-01-01"));
+    expect(existsSync(join(trash, oldest))).toBe(false);
+    expect(existsSync(join(trash, oldest + ".json"))).toBe(false);
+    expect(await readFile(join(trash, "000-preserve.txt"), "utf8")).toBe("mine");
+    expect(await readdir(trash)).toHaveLength(401);
+  });
   it("renames on disk, returns the new relative path, keeps the folder", async () => {
     const cwd = await tmp();
     await mkdir(join(cwd, "outputs"));

@@ -3,7 +3,7 @@ vi.setConfig({ testTimeout: 30_000 });
 import { mkdtemp, mkdir, writeFile, readFile, symlink, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fsTools, redactSecrets, scrubEnv, resolveInside, runShell } from "./index.js";
+import { fsTools, redactSecrets, scrubEnv, resolveInside, runShell, shouldBashTaint, resetSession } from "./index.js";
 
 const tool = (n: string) => fsTools.find((t) => t.name === n)!;
 const run = (n: string, args: any, cwd: string, signal?: AbortSignal) => tool(n).run(args, { cwd, signal });
@@ -19,7 +19,10 @@ beforeAll(async () => {
   await writeFile(join(cwd, "ok.txt"), "hello");
   await writeFile(join(cwd, "..weird"), "dotdot-name");
 });
-afterAll(() => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+afterAll(async () => {
+  resetSession(cwd);
+  await rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 200 });
+});
 
 describe("path guard", () => {
   it("rejects .. and absolute escapes, allows '..name' children", async () => {
@@ -122,5 +125,32 @@ describe("bash", () => {
     const big = await run("bash", { command: `node -e "process.stdout.write('x'.repeat(500000))"` }, cwd);
     expect(big.length).toBeLessThan(21_000);
     expect(big).toMatch(/truncated/);
+  });
+});
+
+describe("workspace-trust tainting for fs and bash", () => {
+  it("read_file and grep taint only when workspace is untrusted", async () => {
+    const t1: string[] = [];
+    await tool("read_file").run({ path: "ok.txt" }, { cwd, trustedWorkspace: true, markUntrusted: (s) => t1.push(s ?? "") });
+    await tool("grep").run({ pattern: "hello" }, { cwd, trustedWorkspace: true, markUntrusted: (s) => t1.push(s ?? "") });
+    expect(t1).toEqual([]);
+
+    const t2: string[] = [];
+    await tool("read_file").run({ path: "ok.txt" }, { cwd, trustedWorkspace: false, markUntrusted: (s) => t2.push(s ?? "") });
+    await tool("grep").run({ pattern: "hello" }, { cwd, trustedWorkspace: false, markUntrusted: (s) => t2.push(s ?? "") });
+    expect(t2).toEqual(["read_file", "grep"]);
+  });
+
+  it("shouldBashTaint allows read-only and local test commands in trusted workspaces only", () => {
+    expect(shouldBashTaint("git status", cwd, false)).toBe(true);
+    expect(shouldBashTaint("git status", cwd, true)).toBe(false);
+    expect(shouldBashTaint("vitest run", cwd, true)).toBe(false);
+    expect(shouldBashTaint("npm test", cwd, true)).toBe(false);
+    expect(shouldBashTaint("pnpm test", cwd, true)).toBe(false);
+    expect(shouldBashTaint("tsc --noEmit", cwd, true)).toBe(false);
+    expect(shouldBashTaint("curl https://example.com", cwd, true)).toBe(true);
+    expect(shouldBashTaint("vitest run && curl https://example.com", cwd, true)).toBe(true);
+    expect(shouldBashTaint("cat ../outside/secret.txt", cwd, true)).toBe(true);
+    expect(shouldBashTaint("node -e \"console.log(1)\"", cwd, true)).toBe(true);
   });
 });

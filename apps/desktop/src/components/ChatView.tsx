@@ -16,6 +16,8 @@ import { PlusIcon } from "./Icons.js";
 import { ModeBar, usePanelAvailable } from "./ModeBar.js";
 import { PermissionCard } from "./PermissionCard.js";
 import { PlanCard } from "./PlanCard.js";
+import { ComposioConnectCard } from "./ComposioConnectCard.js";
+import { SpinnerIcon } from "./Icons.js";
 import { TodoPanel } from "./TodoPanel.js";
 import { revealPanel } from "../lib/workbench/bus.js";
 import type { PendingImage } from "../lib/images.js";
@@ -25,15 +27,15 @@ interface Props {
   mode: ReturnType<typeof useMode>;
   jobs: ReturnType<typeof useJobs>;
   checkpoints: ReturnType<typeof useCheckpoints>;
-  workspaceName?: string; onManage: () => void;
+  workspaceName?: string; workspaceTrusted?: boolean; onToggleTrust?: (trusted: boolean) => void; onManage: () => void;
   onNewConversation: () => void;
   voiceOn: boolean; voiceLive: boolean; voiceTalking: boolean; onToggleVoice: () => void; muted: boolean; onToggleMute: () => void;
-  onRunTask: (text: string, images?: PendingImage[]) => void;
+  onRunTask: (text: string, images?: PendingImage[]) => Promise<boolean>;
   /** The Chat view stays mounted while another activity is shown. Hidden = no list updates (streaming text keeps accumulating in the store, it is just not rendered). */
   hidden?: boolean;
 }
 
-export function ChatView({ chat, mode, jobs, checkpoints, workspaceName, onManage, onNewConversation, voiceOn, voiceLive, voiceTalking, onToggleVoice, muted, onToggleMute, onRunTask, hidden = false }: Props) {
+export function ChatView({ chat, mode, jobs, checkpoints, workspaceName, workspaceTrusted, onToggleTrust, onManage, onNewConversation, voiceOn, voiceLive, voiceTalking, onToggleVoice, muted, onToggleMute, onRunTask, hidden = false }: Props) {
   const [draft, setDraft] = useState("");
   const [undoing, setUndoing] = useState(false);
   const history = useMemo(() => userHistory(chat.items.flatMap((i) => (i.kind === "msg" && i.role === "user" && i.via !== "voice" ? [i.text] : []))), [chat.items]);
@@ -54,21 +56,42 @@ export function ChatView({ chat, mode, jobs, checkpoints, workspaceName, onManag
   const empty = shown.items.length === 0;
   const plan = chat.pendingPlan;
   const planInPanel = usePanelAvailable("rightPanel", "plan");
-  const interrupts = !!plan || chat.perms.length > 0;
+  const interrupts = !!plan || chat.perms.length > 0 || chat.connectRequests.length > 0;
   const toolbar = (
     <ModeBar mode={mode.mode} pending={mode.pending} onSet={(m) => void mode.setMode(m)} modeSupported={!mode.unsupported}
+      workspaceTrusted={workspaceTrusted} onToggleTrust={onToggleTrust}
       jobs={jobs} cps={checkpoints} busy={chat.busy} onNotice={chat.notice} />
   );
+  const taintLabel = chat.taintReasons.length ? `Protected · ${chat.taintReasons.join(", ")}` : "Protected";
   return (
     <OutputsContext.Provider value={chat.outputs}>
       <section className="chat" aria-label="Chat" data-mode={mode.mode}>
-        <PageToolbar title={chat.title} actions={<><span className="mode" aria-label="Mode">{voiceOn ? "Voice" : "Text"}</span><Button variant="primary" size="sm" onClick={onNewConversation}><PlusIcon size={16} /> New conversation</Button></>} />
+        <PageToolbar title={chat.title} actions={<>{chat.tainted && <span className="mode" role="status" aria-label="Session protection status" title={taintLabel}>{taintLabel}</span>}<span className="mode" aria-label="Mode">{voiceOn ? "Voice" : "Text"}</span><Button variant="primary" size="sm" onClick={onNewConversation}><PlusIcon size={16} /> New conversation</Button></>} />
         {empty ? <EmptyState onPick={(t) => setDraft(t)} workspaceName={workspaceName} onManage={onManage} /> : <MessageList items={shown.items} turns={shown.turns} busy={chat.busy} onRegenerate={chat.regenerate} questions={shown.questions} onAnswerQuestion={chat.answerQuestion} />}
         <div className="dock">
           {interrupts && (
             <div className="dock-blocks">
               {plan && <PlanCard key={plan.req.id} entry={plan} onReply={chat.replyPlan} onOpenPanel={() => revealPanel("rightPanel", "plan")} />}
               {chat.perms.map((p) => <PermissionCard key={p.id} perm={p} onReply={chat.reply} onPreview={chat.previewPerm} onRevise={chat.revisePerm} />)}
+              {chat.connectRequests.map((req) => <ComposioConnectCard key={req.id} req={req} onReply={chat.replyConnect} />)}
+            </div>
+          )}
+          {(chat.busy || chat.queue.length > 0) && (
+            <div className="queue-bar" role="status" aria-live="polite">
+              <div className="queue-bar-head">
+                {chat.busy && <span className="queue-status"><SpinnerIcon size={12} className="spin" /> Running</span>}
+                {chat.queue.length > 0 && <span className="queue-count">{chat.queue.length} queued</span>}
+              </div>
+              {chat.queue.length > 0 && (
+                <ul className="queue-list" aria-label="Queued requests">
+                  {chat.queue.map((q, idx) => (
+                    <li key={q.id} className="queue-item">
+                      <span className="queue-item-text">{idx + 1}. {q.text.trim() || "Attached image"}</span>
+                      <button type="button" className="queue-item-cancel" aria-label={`Cancel queued request ${idx + 1}`} onClick={() => chat.removeQueued(q.id)}>×</button>
+                    </li>
+                  ))}
+                </ul>
+              )}
             </div>
           )}
           <TodoPanel todos={chat.todos} inPanel={planInPanel} />

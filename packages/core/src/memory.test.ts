@@ -15,7 +15,7 @@ describe("MemoryStore", () => {
     const a = m.add({ text: "Prefers metric units", source: "user" }).entry;
     const b = m.add({ text: "Works in TypeScript", source: "agent", tags: ["Lang", "lang", "x"] }).entry;
     expect(a.id).toMatch(/^m_[0-9a-f]{8}$/);
-    expect(m.list().map((e) => e.text)).toEqual(["Works in TypeScript", "Prefers metric units"].sort((x, y) => (m.list()[0].text === x ? -1 : 1)));
+    expect(m.list().map((e) => e.text)).toEqual(["Works in TypeScript", "Prefers metric units"].sort((x) => (m.list()[0].text === x ? -1 : 1)));
     expect(b).toMatchObject({ source: "agent", tags: ["lang", "x"] });
     expect(JSON.parse(readFileSync(m.file, "utf8")).memories.length).toBe(2);
     expect(m.add({ text: "prefers METRIC units" }).duplicate).toBe(true);

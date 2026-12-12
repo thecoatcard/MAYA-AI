@@ -37,7 +37,7 @@ export function useMode(tp: Transport, onError?: (m: string) => void) {
     void load();
     const off = tp.onEvent((ev, d) => {
       if (ev === "mode") dispatch({ type: "event", mode: d?.mode, reason: d?.reason });
-      else if (ev === "workspace") void load(); // each workspace has its own mode
+      else if (ev === "workspace" || ev === "transport.ready") void load();
     });
     return () => { alive = false; off(); };
   }, [tp]);

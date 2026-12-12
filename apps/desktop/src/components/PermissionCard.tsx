@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { Perm } from "../lib/types.js";
-import { canAlwaysAllow, showArgs } from "../lib/format.js";
+import { canAlwaysAllow } from "../lib/format.js";
 import { canAllowPrefix, prefixLabel } from "../lib/permissions.js";
 import { isEmailPreview, type EmailPreviewData } from "../lib/emailPreview.js";
 import { baselinePatch, createStaleGuard, mergePatch, revisionLine, sendLabel, type DesignPatch, type Feedback } from "../lib/emailRevise.js";

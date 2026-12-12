@@ -25,7 +25,7 @@ beforeAll(async () => {
   await mkdir(ws);
 });
 afterEach(async () => { await shutdownJobs(); });
-afterAll(async () => { await shutdownJobs(); resetSession(); await sleep(500); await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }).catch(() => {}); }, 60_000);
+afterAll(async () => { await shutdownJobs(); resetSession(); await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 }); }, 60_000);
 
 describe("shell info", () => {
   it("names the shell and gives syntax hints", () => {
@@ -163,8 +163,9 @@ describe("timeout and abort", () => {
     expect(Date.now() - t0).toBeLessThan(15_000);
     const { readFileSync } = await import("node:fs");
     const pids = ["child.pid", "grand.pid"].map((f) => Number(readFileSync(join(ws, f), "utf8")));
-    await sleep(800);
-    for (const p of pids) expect(alive(p), `pid ${p} should be dead`).toBe(false);
+    await vi.waitFor(() => {
+      for (const p of pids) expect(alive(p), `pid ${p} should be dead`).toBe(false);
+    }, { timeout: 3000 });
   }, 30_000);
   it("abort signal kills the command and reports it", async () => {
     const ac = new AbortController();
@@ -186,13 +187,14 @@ describe("background jobs", () => {
       const start = await bash(ticker, { run_in_background: true });
       const id = /job\d+/.exec(start)![0];
       expect(start).toMatch(/Started background job/);
-      expect(start).toContain("tick");
-      await sleep(900);
-      const out1 = await tool("bash_output").run({ job_id: id }, ctx());
-      expect(out1).toMatch(/tick/);
+      const out1 = await vi.waitFor(async () => {
+        const output = await tool("bash_output").run({ job_id: id }, ctx());
+        expect(output).toMatch(/tick/);
+        return output;
+      }, { timeout: 10_000 });
       expect(out1).toMatch(/status: running; cursor: \d+/);
       const cursor = Number(/cursor: (\d+)/.exec(out1)![1]);
-      await sleep(700);
+      await vi.waitFor(() => expect(jobOutput(id, cursor)?.text).toContain("tick"), { timeout: 5000 });
       const out2 = await tool("bash_output").run({ job_id: id, since: cursor }, ctx());
       expect(out2).toMatch(/tick/);
       expect(await tool("bash_jobs").run({}, ctx())).toContain(id);
@@ -207,11 +209,9 @@ describe("background jobs", () => {
   }, 30_000);
   it("reports exit code of a job that ends by itself", async () => {
     const start = await bash(`node -e "console.log('bye');process.exit(5)"`, { run_in_background: true });
-    expect(start).toContain("bye");
     const id = /job\d+/.exec(start)![0];
-    await sleep(500);
-    expect(jobOutput(id)!.status).toBe("exited");
-    expect(jobOutput(id, 0)!.exitCode).toBe(5);
+    await vi.waitFor(() => expect(jobOutput(id, 0)?.status).toBe("exited"), { timeout: 12_000 });
+    expect(jobOutput(id, 0)).toMatchObject({ text: expect.stringContaining("bye"), exitCode: 5 });
   }, 20_000);
   it("caps concurrent jobs per workspace", async () => {
     const ids: string[] = [];

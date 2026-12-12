@@ -20,6 +20,30 @@ const compact = async (summary?: string): Promise<string> => {
 };
 
 describe("compaction continuation record", () => {
+  it("counts even short messages against the history limit and leaves the current user turn separate", async () => {
+    const history = Array.from({ length: 201 }, (_, n) => n % 2 ? modelText(String(n)) : userText(String(n)));
+    expect(await compactHistory(history, offline)).toBe(false);
+    history.push(modelText("201"), userText("202"));
+    expect(await compactHistory(history, offline)).toBe(true);
+    expect(history.length - 1).toBeLessThanOrEqual(200);
+    expect(history.at(-1)).toEqual(userText("202"));
+  });
+
+  it("compacts a single long tool loop without splitting calls from their results", async () => {
+    const history = [userText("begin")];
+    for (let n = 0; n < 101; n++) {
+      history.push({ role: "model", parts: [{ type: "call", id: String(n), name: "test", args: {} }] },
+        { role: "user", parts: [{ type: "result", id: String(n), name: "test", output: "checked" }] });
+    }
+    expect(await compactHistory(history, offline)).toBe(true);
+    expect(history.length - 1).toBeLessThanOrEqual(200);
+    expect(history[0].parts[0]).toMatchObject({ type: "text" });
+    for (let i = 1; i < history.length; i += 2) {
+      expect(history[i].parts[0]).toMatchObject({ type: "call" });
+      expect(history[i + 1].parts[0]).toMatchObject({ type: "result", id: (history[i].parts[0] as any).id });
+    }
+  });
+
   it("preserves goals, files, failures, todos, and open questions on summary failure and success", async () => {
     const record = continuationRecord(old);
     for (const text of ["finish the migration", "src/a.ts", "read_file", "finish migration", "Which API version?"]) expect(record).toContain(text);

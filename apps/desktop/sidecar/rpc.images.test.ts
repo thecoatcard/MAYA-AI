@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -109,10 +109,16 @@ describe("chat.send with images", () => {
     expect(s.sends[0].text).not.toContain(PNG_B64.slice(0, 24));
   });
 
-  it("pasted + mentioned images together respect the per-message cap of 4", async () => {
+  it.each(["chat", "custom command"])("pasted + mentioned images respect the per-message cap of 4 in %s", async (source) => {
     const s = setup();
     for (let i = 0; i < 3; i++) writeFileSync(join(s.cwd, `m${i}.png`), pngOf(20 + i));
-    await s.ok("chat.send", { text: "@m0.png @m1.png @m2.png", images: [img(30), img(31)] });
+    let text = "@m0.png @m1.png @m2.png";
+    if (source === "custom command") {
+      mkdirSync(join(s.cwd, ".coatcard", "commands"), { recursive: true });
+      writeFileSync(join(s.cwd, ".coatcard", "commands", "compare.md"), "Compare $ARGUMENTS");
+      text = `/compare ${text}`;
+    }
+    await s.ok("chat.send", { text, images: [img(30), img(31)] });
     await until(() => s.of("chat.done").length === 1);
     expect(s.sends[0].images).toHaveLength(4);
     expect(s.of("notice").some((n) => /at most 4 images/.test(n.message))).toBe(true);

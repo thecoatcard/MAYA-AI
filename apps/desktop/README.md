@@ -1,7 +1,7 @@
 # @coatcard/desktop
 
 Voice-first desktop app. Electron shell + React/Vite UI + Node sidecar hosting the TS core.
-The sidecar owns all API keys (`GEMINI_API_KEYS` from env or `.env`); the renderer never sees them.
+Electron main handles AiMagic email sign-in and protects the account token with safeStorage. The sidecar uses that token for chat, speech synthesis and Instagram drafts. Direct Gemini Live microphone sessions separately require `GEMINI_API_KEYS` or `GEMINI_API_KEY`. See the [IPC and backend map](../../docs/coatcard-audit.md).
 
 ```
 renderer (React) <-- preload bridge (window.coatcard) / IPC --> Electron main --stdio JSON lines--> sidecar/server.ts --> core + voice
@@ -203,7 +203,7 @@ Desktop UI: the **Extensions** sidebar page has three tabs, Skills (`skills.*`),
 |---|---|---|
 | `connections.status` | `{}` | `[{id:"gemini"\|"github"\|"notion"\|"gmail",name,configured,detail}]` from env presence only (`"3 keys"`, `"token set"`, `"user@example.com configured"`; never a secret) |
 | `connections.test` | `{id}` | `{ok,message}`: a read-only call (gemini tiny generate; `gh_list_repos` limit 1; `notion_search` limit 1; `gmail_search` limit 1) with a 15 s timeout; messages are fixed strings or redacted errors, never remote data |
-| `settings.get` | `{}` | `{models,liveModels,keyCount}` (from `COATCARD_MODELS`, `COATCARD_LIVE_MODELS`, `GEMINI_API_KEYS`; never key values) |
+| `settings.get` | `{}` | `{models,liveModels,keyCount,signedIn,email}` from `COATCARD_MODELS`, `COATCARD_LIVE_MODELS` and the AiMagic account. `keyCount` is 1 when an AiMagic token is set and 0 otherwise. |
 | `activity.list` | `{}` | ring buffer (200), oldest first: `[{ts,kind:"tool"\|"task"\|"voice"\|"error"\|"session",title,status}]`; tool args are summarised and redacted (file contents never included). Event `activity {item}` for each new item. |
 
 ### Voice
@@ -220,14 +220,14 @@ Bridge hardening: loopback only, Host/Origin allowlist (localhost/127.0.0.1 on t
 
 ## Desktop (Electron)
 1. `pnpm install`. If the Electron binary is missing (pnpm skips postinstall scripts), run `node apps/desktop/node_modules/electron/install.js`.
-2. Put `GEMINI_API_KEYS=...` in `.env` (apps/desktop or repo root).
+2. Sign in with your email when the window opens. For a local backend, export `AIMAGIC_BASE_URL=http://127.0.0.1:3001` before starting Electron. An existing session can also be supplied via `AIMAGIC_TOKEN` at launch.
 3. `cd apps/desktop`, then `pnpm dev` (Vite on :1420 + Electron window) or `pnpm start` (builds `dist/`, runs Electron on it via a privileged `app://coatcard` scheme).
 
 Main process (`electron/main.mjs`) spawns `node --import tsx sidecar/server.ts` (override dir with `COATCARD_DESKTOP_DIR`), forwards its stdout lines to the renderer, handles `rpc_send`, restarts the sidecar up to 3 times if it dies (and surfaces an `error` event), and kills it on quit.
 The window is frameless (`frame:false`, min 900x600, size/position remembered in `userData/window-state.json`); the renderer draws the title bar.
-Preload (`electron/preload.cjs`) exposes only `window.coatcard = { send(line), onLine(cb), pickFolder(), openPath(path), openExternal(url), win }`: `pickFolder(): Promise<string|null>` (directory dialog), `openPath(path): Promise<void>`, `openExternal(url): Promise<void>` (only `http:`, `https:` and `mailto:` URLs, at most 2048 chars, parsed with `URL`, no credentials, no whitespace/control characters; the main process validates and calls `shell.openExternal`, anything else rejects) and `win = { minimize(), toggleMaximize(), close(), isMaximized(): Promise<boolean>, onMaximizeChange(cb): unsubscribe }`. `openPath` only acts on paths inside the current workspace (realpath containment; the main process asks the sidecar for the workspace). Folders and inert document/image types are opened; anything else (executables, scripts, shortcuts, installers, html/svg, macro Office files, unknown types) is only revealed with `showItemInFolder`. All IPC channels check the sender (`trustedSender`) and cap their inputs. In `dev:web` none of these window/dialog APIs exist; type a path into `workspace.set` instead.
+Preload (`electron/preload.cjs`) exposes `window.coatcard` with RPC, file, window, auth, secrets, Instagram, terminal, update and version APIs. These include `pickFolder(): Promise<string|null>` (directory dialog), `openPath(path): Promise<void>`, `openExternal(url): Promise<void>` (only `http:`, `https:` and `mailto:` URLs, at most 2048 chars, parsed with `URL`, no credentials, no whitespace/control characters; the main process validates and calls `shell.openExternal`, anything else rejects) and `win = { minimize(), toggleMaximize(), close(), isMaximized(): Promise<boolean>, onMaximizeChange(cb): unsubscribe }`. `openPath` only acts on paths inside the current workspace (realpath containment; the main process asks the sidecar for the workspace). Folders and inert document/image types are opened; anything else (executables, scripts, shortcuts, installers, html/svg, macro Office files, unknown types) is only revealed with `showItemInFolder`. All IPC channels check the sender (`trustedSender`) and cap their inputs. In `dev:web` none of these window/dialog APIs exist; type a path into `workspace.set` instead.
 Hardening: contextIsolation, sandbox, no nodeIntegration, CSP set via session headers (self + Vite dev origin in dev), navigation and new windows blocked, permissions: only `media` (microphone) for the app's own origin; everything else denied. IPC is accepted only from the main window.
-Smoke check: `COATCARD_SMOKE=1 pnpm exec electron .` (after `pnpm build`; set `VITE_DEV_SERVER_URL=http://localhost:1420` with Vite running to test dev mode) opens a hidden window, verifies the bridge and context isolation, calls `workspace.get`, `sessions.list` and `connections.status` over IPC, checks the preload API shape and that `openPath` refuses paths outside the workspace, does a `chat.send` round trip when a Gemini key is configured, and exits 0/1.
+Run `COATCARD_SMOKE=1 pnpm exec electron .` after `pnpm build`. For Vite dev mode also set `VITE_DEV_SERVER_URL=http://localhost:1420`. A hidden window checks the bridge, context isolation, workspace, sessions, connections, preload API and path policy. Set `COATCARD_SMOKE_CHAT=1` with an AiMagic session to include a real chat request that can use quota.
 
 ## Windows installer
 Run `pnpm --filter @coatcard/desktop package:win` from the repository root on Windows. The script builds the renderer, deploys production dependencies to a temporary stage, creates one offline NSIS installer EXE in `apps/desktop/release/`, installs it silently in an isolated temporary directory, smoke-tests the installed app, and uninstalls it. The sidecar runs under Electron's Node mode with `tsx`; the Composio master key stays on AiMagicBackend. The installer is unsigned, so Windows may show an unknown publisher warning.

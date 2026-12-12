@@ -6,9 +6,9 @@ import { z } from "zod";
 import { TrustStore, guardConfigDirs, projectKey, redactSecrets, registerSecret, sha256Hex, userDataDir, type Tool, type ToolRegistry } from "@coatcard/core";
 import {
   DEFAULTS, MCP_LIMITS, addServer, entryHash, configPaths, entryVars, loadConfig, maskEntry, parseDotenv, removeServer, resolveEntry, transportOf,
-  looksSecretName, type LoadedConfig, type MaskedEntry, type McpEntry, type McpScope, type McpSource, type RawServer, type Transport,
+  looksSecretName, type LoadedConfig, type MaskedEntry, type McpScope, type McpSource, type RawServer, type Transport,
 } from "./config.js";
-import { SdkConnection, type ConnectionFactory, type McpConnection, type RawTool } from "./connection.js";
+import { SdkConnection, listTreePids, type ConnectionFactory, type McpConnection, type RawTool } from "./connection.js";
 import { TOOL_PREFIX, exposedNames, globMatch } from "./names.js";
 import { clip, formatContent, frameResult, shortError } from "./result.js";
 import { sanitizeSchema } from "./schema.js";
@@ -203,6 +203,7 @@ export class McpManager {
   private config(refresh = false): LoadedConfig {
     if (this.cfg && !refresh && this.filesChanged()) { refresh = true; queueMicrotask(() => { this.loadCaches(); this.syncAll(); }); }
     if (!this.cfg || refresh) {
+      const initial = !this.cfg;
       this.cfgSig = this.fileSig(); this.cfgCheckedAt = Date.now();
       this.cfg = loadConfig(this.cwd, this.userDir);
       // entries that changed or vanished: stop their processes
@@ -210,6 +211,7 @@ export class McpManager {
         const raw = this.cfg.servers.find((s) => s.name === name);
         if (!raw || raw.hash !== rt.hash || !this.usable(raw)) { void this.stopRt(name, "stopped"); if (!raw) this.rts.delete(name); }
       }
+      if (initial) this.loadCaches();
     }
     return this.cfg;
   }
@@ -345,6 +347,7 @@ export class McpManager {
           name: t.exposedName!,
           description: `[MCP ${server}${raw.scope === "project" ? ", project" : ""}] ${t.description || "(no description)"}`,
           risk: t.readOnly ? "read" : "external",
+          untrusted: true,
           schema: z.record(z.string(), z.unknown()),
           jsonSchema,
           undoable: false,
@@ -563,7 +566,7 @@ export class McpManager {
       if (!pid) continue;
       try {
         if (process.platform === "win32") spawnSync("taskkill", ["/T", "/F", "/PID", String(pid)], { stdio: "ignore", windowsHide: true, timeout: 3000 });
-        else process.kill(pid, "SIGKILL");
+        else for (const p of listTreePids(pid)) { try { process.kill(p, "SIGKILL"); } catch { /* already gone */ } }
       } catch { /* already gone */ }
     }
   }

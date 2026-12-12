@@ -39,11 +39,11 @@ createServer((req, res) => {
   }
   if (req.method === "OPTIONS") return void res.writeHead(204).end();
   if (req.url === "/events" && req.method === "GET") {
+    if (clients.size >= 8) return fail(429, "too many clients");
     res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
     res.write(": ok\n\n");
-    if (clients.size >= 8) return fail(429, "too many clients");
     clients.add(res);
-    return void req.on("close", () => {
+    return void res.on("close", () => {
       clients.delete(res);
       // Nobody left to answer permission cards: make the sidecar deny everything pending.
       if (clients.size === 0) child.stdin!.write(JSON.stringify({ method: "client.gone" }) + "\n");

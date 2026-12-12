@@ -19,7 +19,7 @@ export function useEvent(event: string, cb: (data: any) => void) {
 export interface RequestState<T> { data: T | undefined; error: string | null; unsupported: boolean; loading: boolean; reload: () => void; setData: (v: T | ((p: T | undefined) => T)) => void }
 
 /** Load data via request(); unknown/unsupported methods and failures become a state, never a crash. */
-export function useRequest<T>(method: string, params?: unknown, deps: DependencyList = []): RequestState<T> {
+export function useRequest<T>(method: string, params?: unknown, deps: DependencyList = [], enabled = true): RequestState<T> {
   const tp = useTransport();
   const [data, setData] = useState<T | undefined>();
   const [error, setError] = useState<string | null>(null);
@@ -29,6 +29,7 @@ export function useRequest<T>(method: string, params?: unknown, deps: Dependency
   const paramsRef = useRef(params);
   paramsRef.current = params;
   useEffect(() => {
+    if (!enabled) { setLoading(false); return; }
     let alive = true;
     setLoading(true);
     tp.request<T>(method, paramsRef.current).then(
@@ -37,7 +38,7 @@ export function useRequest<T>(method: string, params?: unknown, deps: Dependency
     );
     return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tp, method, tick, ...deps]);
+  }, [tp, method, tick, enabled, ...deps]);
   const reload = useCallback(() => setTick((n) => n + 1), []);
   return { data, error, unsupported, loading, reload, setData: setData as RequestState<T>["setData"] };
 }

@@ -1,10 +1,23 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { replyOnce } from "./approval.js";
 import { countsByTask } from "./useTasks.js";
 import { normalizeRequest, reduceQuestions, EMPTY_QUESTIONS } from "./useQuestions.js";
 import { normalizePlan, reducePlans, EMPTY_PLANS } from "./usePlans.js";
 import { EMPTY_JOBS, reduceJobs } from "./useJobs.js";
 
 describe("task approvals inbox", () => {
+  it.each(["permission.reply", "composio.connect.reply"] as const)("waits for %s acknowledgement and allows explicit retry", async (method) => {
+    const request = vi.fn().mockRejectedValueOnce(new Error("offline")).mockResolvedValue({});
+    const pending = new Set<string>(), accepted = vi.fn(), failed = vi.fn();
+    const submit = () => replyOnce(pending, { request }, method, { id: "p" }, accepted, failed);
+    await Promise.all([submit(), submit()]);
+    expect(request).toHaveBeenCalledOnce();
+    expect(accepted).not.toHaveBeenCalled();
+    expect(failed).toHaveBeenCalledOnce();
+    await submit();
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(accepted).toHaveBeenCalledOnce();
+  });
   it("counts pending permission / question / plan requests per task", () => {
     const q = reduceQuestions(EMPTY_QUESTIONS, { type: "request", req: normalizeRequest({ id: "q1", taskId: "t1", question: "Which?", options: [{ label: "A" }] })! });
     const p = reducePlans(EMPTY_PLANS, { type: "request", req: normalizePlan({ id: "p1", taskId: "t2", plan: "1. do" })! });
@@ -20,6 +33,11 @@ describe("task approvals inbox", () => {
     expect(normalizeRequest({ id: "q", taskId: "t9", question: "?" })!.taskId).toBe("t9");
     expect(normalizePlan({ id: "p", taskId: "t9", plan: "x" })!.taskId).toBe("t9");
     expect(normalizePlan({ id: "p", plan: "x" })!.taskId).toBeUndefined();
+  });
+
+  it("counts a pending Composio connection prompt as task input", () => {
+    const counts = countsByTask([], [], [], [{ id: "c1", taskId: "t1", toolkit: "slack", appName: "Slack" }]);
+    expect(counts).toEqual({ t1: 1 });
   });
 });
 

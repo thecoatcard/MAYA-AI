@@ -239,7 +239,7 @@ export interface AiMagicEmbedderOptions {
 export function aimagicEmbedder(o: AiMagicEmbedderOptions): Embedder {
   const token = o.token.trim();
   if (token) registerSecret(token);
-  const baseUrl = (o.baseUrl ?? "https://aimagicbackend.onrender.com").trim().replace(/\/+$/, "");
+  const baseUrl = (o.baseUrl?.trim() || "https://aimagicbackend.onrender.com").replace(/\/+$/, "");
   const model = o.model ?? "gemini-embedding-2-preview";
   const timeout = o.attemptTimeoutMs ?? 30_000;
   const f = o.fetch ?? fetch;
@@ -275,12 +275,16 @@ export function aimagicEmbedder(o: AiMagicEmbedderOptions): Embedder {
         }
         const data = await res.json() as any;
         const rawVectors: number[][] = Array.isArray(data?.embeddings)
-          ? data.embeddings.map((e: any) => e?.values ?? [])
+          ? data.embeddings.map((e: any) => e?.values)
           : data?.embedding?.values
             ? [data.embedding.values]
             : [];
         if (rawVectors.length !== texts.length || !rawVectors[0]?.length) {
           throw new EmbedUnavailableError(`AiMagic embeddings returned ${rawVectors.length} vectors for ${texts.length} inputs`);
+        }
+        const width = rawVectors[0].length;
+        if (!rawVectors.every(v => Array.isArray(v) && v.length === width && v.every(Number.isFinite))) {
+          throw new EmbedUnavailableError("AiMagic embeddings contained invalid or mismatched vectors.");
         }
         let vectors = rawVectors.map((v) => Float32Array.from(v));
         if (o.dim && vectors[0]!.length > o.dim) {

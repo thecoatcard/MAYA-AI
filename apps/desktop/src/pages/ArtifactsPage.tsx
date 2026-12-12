@@ -12,7 +12,7 @@ import type { ArtifactInfo } from "../lib/types.js";
 import { bumpData, intents, useDataRev, useIntents } from "../lib/sidebar/intents.js";
 import { flash as flashEl } from "../workbench/usePageIntents.js";
 import { notify } from "../lib/workbench/notify.js";
-import { openPreview } from "../lib/workbench/bus.js";
+import { openPreview, updateArtifactPath } from "../lib/workbench/bus.js";
 import { Button, EmptyState, IconButton, Input, Select, Table } from "../ui/index.js";
 
 const ICON = { doc: DocIcon, slides: SlidesIcon, sheet: TableIcon, pdf: PdfIcon, image: ImageIcon, code: CodeIcon, md: MarkdownIcon, other: FileIcon } as const;
@@ -120,19 +120,18 @@ export function ArtifactsPage() {
   const [editing, setEditing] = useState<string | null>(null);
   const [editErr, setEditErr] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<ArtifactInfo | null>(null);
-  const [preview, setPreview] = useState<ArtifactInfo | null>(null);
   const [note, setNote] = useState<{ tone: "ok" | "bad"; text: string } | null>(null);
   const list = useRef<HTMLUListElement>(null);
   const all = r.data ?? [];
   // The side bar asked for a file: preview it (when asked) and bring its card into view.
-  const { artifact: artIntent } = useIntents();
+  const { artifact: artIntent, selArtifact } = useIntents();
   const handledIntent = useRef(0);
   useEffect(() => {
     if (!artIntent || !r.data || handledIntent.current === artIntent.nonce) return;
     const a = r.data.find((x) => x.path === artIntent.path);
     if (!a) return;
     handledIntent.current = artIntent.nonce;
-    if (artIntent.preview) { setPreview(a); openPreview(a.path); }
+    if (artIntent.preview) openPreview(a.path);
     requestAnimationFrame(() => {
       const li = Array.from(list.current?.children ?? []).find((c) => (c as HTMLElement).dataset.path === a.path) as HTMLElement | undefined;
       li?.scrollIntoView?.({ block: "nearest" });
@@ -163,7 +162,7 @@ export function ArtifactsPage() {
       const res = await tp.request<{ ok: boolean; path: string; name: string }>("artifacts.rename", { path: a.path, newName: next });
       const guess = renamedPath(a.path, next);
       if (res?.path && res.name && (res.path !== guess || res.name !== next)) r.setData((l) => (l ?? []).map((x) => (x.path === guess ? { ...x, path: res.path, name: res.name } : x)));
-      if (preview?.path === a.path) setPreview(null);
+      updateArtifactPath(a.path, res.path || guess);
       flash("ok", `Renamed to ${res?.name ?? next}.`);
       bumpData("artifacts");
     } catch (e) {
@@ -182,14 +181,13 @@ export function ArtifactsPage() {
   const del = async (a: ArtifactInfo) => {
     const prev = r.data ?? [];
     setConfirm(null);
-    if (preview?.path === a.path) setPreview(null);
     const req = tp.request<{ ok: boolean; trashPath?: string }>("artifacts.delete", { path: a.path }).then((v) => ({ v }), (e) => ({ e }));
     await exit(a.path);
     capture();
     r.setData((l) => withoutPath(l ?? [], a.path)); // optimistic
     const res = await req;
     if ("e" in res) { capture(); r.setData(prev); flash("bad", `Could not delete ${a.name}: ${msg(res.e)}`); }
-    else { flash("ok", `${a.name} was moved to .coatcard/trash in your folder.`); bumpData("artifacts"); }
+    else { updateArtifactPath(a.path, null); flash("ok", `${a.name} was moved to .coatcard/trash in your folder.`); bumpData("artifacts"); }
   };
 
   const toggleType = (t: ArtType) => { capture(); setTypes((s) => { const n = new Set(s); if (n.has(t)) n.delete(t); else n.add(t); return n; }); };
@@ -228,15 +226,15 @@ export function ArtifactsPage() {
                 ? <EmptyState icon={<SearchIcon size={20} />} title="No files match" text="Try a different search or clear the type filters." action={<Button size="sm" onClick={() => { setQ(""); setTypes(new Set()); }}>Clear filters</Button>} />
                 : view === "grid" ? (
                   <ul ref={list} className="grid art-grid" aria-label="Artifacts">
-                    {shown.map((a) => <ArtifactItem key={a.path} a={a} view="grid" canOpen={canOpen} selected={preview?.path === a.path}
+                    {shown.map((a) => <ArtifactItem key={a.path} a={a} view="grid" canOpen={canOpen} selected={selArtifact === a.path}
                       editing={editing === a.path} error={editing === a.path ? editErr : null}
-                      onPreview={() => { setPreview(a); intents.setSelArtifact(a.path); openPreview(a.path); }} onOpen={() => void open(a)}
+                      onPreview={() => { intents.setSelArtifact(a.path); openPreview(a.path); }} onOpen={() => void open(a)}
                       onStartRename={() => { setEditErr(null); setEditing(a.path); }} onRename={(n) => void rename(a, n)} onCancelRename={() => { setEditing(null); setEditErr(null); }} onDelete={() => setConfirm(a)} />)}
                   </ul>
                 ) : (
                   <Table caption="Artifacts" className="art-table"><thead><tr><th scope="col">Name</th><th scope="col">Kind</th><th scope="col" className="ui-num">Size</th><th scope="col">Modified</th><th scope="col">Actions</th></tr></thead><tbody>
                     {shown.map((a) => <ArtifactTableRow key={a.path} a={a} canOpen={canOpen} editing={editing === a.path} error={editing === a.path ? editErr : null}
-                      onPreview={() => { setPreview(a); intents.setSelArtifact(a.path); openPreview(a.path); }} onOpen={() => void open(a)}
+                      onPreview={() => { intents.setSelArtifact(a.path); openPreview(a.path); }} onOpen={() => void open(a)}
                       onStartRename={() => { setEditErr(null); setEditing(a.path); }} onRename={(n) => void rename(a, n)} onCancelRename={() => { setEditing(null); setEditErr(null); }} onDelete={() => setConfirm(a)} />)}
                   </tbody></Table>
                 )}
