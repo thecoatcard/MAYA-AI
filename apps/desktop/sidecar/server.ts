@@ -1,7 +1,11 @@
 // Node sidecar: newline-delimited JSON-RPC over stdio. Owns all secrets.
 import { createInterface } from "node:readline";
 import { existsSync } from "node:fs";
+<<<<<<< HEAD
 import { Agent, MemoryStore, Permissions, RuleStore, SkillManager, AgentManager, desktopMemoryDir, buildSystemPrompt, cachedProjectContext, loadProjectInstructions, loadWorkspaceTrust, modeNote, type ModeController } from "@coatcard/core";
+=======
+import { Agent, MemoryStore, Permissions, RuleStore, SkillManager, AgentManager, desktopMemoryDir, buildSystemPromptBounded, cachedProjectContext, loadProjectInstructions, modeNote, type ModeController } from "@coatcard/core";
+>>>>>>> ec20a82 (feat(prompt): section-aware overflow and user-visible notice)
 import { geminiPoolFromEnv, prewarm } from "@coatcard/models";
 import { redactSecrets } from "@coatcard/tools-fs";
 import { DECISION_GUIDANCE, MEMORY_GUIDANCE } from "@coatcard/tools-agent";
@@ -32,8 +36,18 @@ const workspace = new Workspace({ cwd: process.env.COATCARD_CWD ?? process.cwd()
  * System prompt, rebuilt on every model call so edits to COATCARD.md (memory) apply to a running agent.
  * Stable text first, dynamic (project instructions, task hint) last: keeps the cacheable prefix byte-identical.
  */
-const systemFor = (cwd: string, modes: ModeController, extra = "") => () =>
-  buildSystemPrompt({ cwd, persona: "a careful, concise voice-first software and office assistant", guidance: [DECISION_GUIDANCE, MEMORY_GUIDANCE], dynamic: [loadProjectInstructions(cwd, { trusted: loadWorkspaceTrust(cwd) }), cachedProjectContext(cwd), modeNote(modes.get()), userMemory.promptBlock(), skills.catalogue(cwd), agents.catalogue(cwd), webGuidance(), extra] });
+const systemFor = (cwd: string, modes: ModeController, extra = "", onNotice?: (msg: string) => void) => {
+  let lastDroppedKey = "";
+  return () => {
+    const { system, dropped } = buildSystemPromptBounded({ cwd, persona: "a careful, concise voice-first software and office assistant", modeNote: modeNote(modes.get()), guidance: [DECISION_GUIDANCE, MEMORY_GUIDANCE], dynamic: [loadProjectInstructions(cwd, { trusted: loadWorkspaceTrust(cwd) }), cachedProjectContext(cwd), userMemory.promptBlock(), skills.catalogue(cwd), agents.catalogue(cwd), webGuidance(), extra] });
+    const key = dropped.join("|");
+    if (dropped.length > 0 && key !== lastDroppedKey) {
+      lastDroppedKey = key;
+      onNotice?.(`System prompt exceeded limit; dropped/truncated: ${dropped.join(", ")}`);
+    }
+    return system;
+  };
+};
 
 const TASK_HINT = "You are running as an autonomous background task: work independently, use todo_write for multi-step work, and finish with a concise report of what you did and where any files are.";
 
@@ -58,12 +72,12 @@ const deps: Deps = {
   rag: ragApi,
   sessions: diskSessionStore,
   probes: realProbes(() => workspace.cwd),
-  makeAgent({ ask, askUser, showPreview, cwd, modes, reviewPlan, checkpoints, onText, onDelta, onTool, onToolStart, onToolEnd, onThought, onUsage, onTodos, onOutput, thinking, onAgentStep }) {
+  makeAgent({ ask, askUser, showPreview, cwd, modes, reviewPlan, checkpoints, onText, onDelta, onTool, onToolStart, onToolEnd, onThought, onUsage, onTodos, onOutput, thinking, onAgentStep, onNotice }) {
     const model = geminiPoolFromEnv();
     const trustedWorkspace = loadWorkspaceTrust(cwd);
     const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd, trustedWorkspace });
     if (!trustedWorkspace && loadProjectInstructions(cwd)) permissions.markTainted("project_instructions");
-    const base = systemFor(cwd, modes);
+    const base = systemFor(cwd, modes, "", onNotice);
     return new Agent({
       model,
       tools: buildRegistry({ cwd, model, permissions, scope, modes, memory: userMemory, skills, agents, mcp, onAgentStep }),
@@ -83,12 +97,12 @@ const deps: Deps = {
       onTodos,
     });
   },
-  makeTaskAgent({ taskId, ask, askUser, showPreview, reviewPlan, cwd, modes, checkpoints, onTool, onToolStart, onToolEnd, onText, onDelta, onTodos, onOutput, onAgentStep }) {
+  makeTaskAgent({ taskId, ask, askUser, showPreview, reviewPlan, cwd, modes, checkpoints, onTool, onToolStart, onToolEnd, onText, onDelta, onTodos, onOutput, onAgentStep, onNotice }) {
     const model = geminiPoolFromEnv();
     const trustedWorkspace = loadWorkspaceTrust(cwd);
     const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd, trustedWorkspace });
     if (!trustedWorkspace && loadProjectInstructions(cwd)) permissions.markTainted("project_instructions");
-    const taskSystem = systemFor(cwd, modes, TASK_HINT);
+    const taskSystem = systemFor(cwd, modes, TASK_HINT, onNotice);
     return new Agent({
       model,
       tools: buildRegistry({ cwd, model, permissions, scope: () => `task-${taskId}`, modes, memory: userMemory, skills, agents, mcp, onAgentStep }),

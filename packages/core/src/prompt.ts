@@ -33,6 +33,8 @@ export interface SystemPromptParts {
   cwd: string;
   /** One-line persona/role tail, e.g. "a careful software and office assistant". */
   persona?: string;
+  /** Mode note placed in the stable head so it is never dropped or demoted. */
+  modeNote?: string;
   /** Static guidance blocks (e.g. DECISION_GUIDANCE). Order is preserved. */
   guidance?: string[];
   /** Dynamic text (project instructions, memory, task/mode hints). Always placed after the stable part. */
@@ -44,17 +46,66 @@ export interface SystemPromptParts {
  * so providers with implicit prefix caching can reuse as much of the prompt as possible. No timestamps or ids.
  */
 export function buildSystemPrompt(p: SystemPromptParts): string {
-  return [
+  return buildSystemPromptBounded(p, Infinity).system;
+}
+
+/**
+ * Section-aware bounded system prompt builder.
+ * Keeps head (identity, UNTRUSTED_NOTICE, modeNote, style, guidance, cwd) whole.
+ * Drops low-priority dynamic tail sections from the end; if the first dynamic section
+ * (e.g. COATCARD.md) still exceeds maxChars, truncates it at a paragraph boundary.
+ */
+export const MAX_SYSTEM_INSTRUCTION_CHARS = 8192;
+
+export function buildSystemPromptBounded(
+  p: SystemPromptParts,
+  maxChars = MAX_SYSTEM_INSTRUCTION_CHARS,
+): { system: string; dropped: string[] } {
+  const head = [
     `You are Maya AI, ${p.persona ?? "a careful software and office assistant"}. Use tools to inspect before changing things.`,
     UNTRUSTED_NOTICE,
+    p.modeNote,
     RESPONSE_STYLE,
     ASK_GUIDANCE,
     EMAIL_GUIDANCE,
     ...(p.guidance ?? []),
     `Working directory: ${p.cwd}`,
     NATIVE_FEATURES_GUIDANCE,
-    ...(p.dynamic ?? []),
-  ].filter(Boolean).join("\n\n");
+  ].filter(Boolean) as string[];
+
+  const tail = (p.dynamic ?? []).filter(Boolean) as string[];
+  const dropped: string[] = [];
+  const join = (parts: string[]) => parts.join("\n\n");
+
+  while (tail.length > 1 && join([...head, ...tail]).length > maxChars) {
+    const removed = tail.pop()!;
+    dropped.push(removed.split(/\r?\n/)[0]?.slice(0, 40) || "dynamic-section");
+  }
+
+  if (tail.length === 1 && join([...head, ...tail]).length > maxChars) {
+    const headLen = join(head).length + 2;
+    const budget = Math.max(0, maxChars - headLen - 90);
+    const paras = tail[0].split(/\n\n+/);
+    let kept = "";
+    for (const para of paras) {
+      if ((kept ? kept.length + 2 : 0) + para.length <= budget) {
+        kept = kept ? `${kept}\n\n${para}` : para;
+      } else break;
+    }
+    if (kept) {
+      tail[0] = `${kept}\n\n[Truncated at paragraph boundary to fit ${maxChars}-char limit.]`;
+    } else {
+      tail.pop();
+    }
+    dropped.push("project-instructions(truncated)");
+  }
+
+  let system = join([...head, ...tail]);
+  if (dropped.length > 0 && !system.includes("[Truncated at paragraph boundary")) {
+    const note = `\n\n[Note: dropped ${dropped.length} low-priority section(s) to fit ${maxChars}-char limit.]`;
+    if (system.length + note.length <= maxChars) system += note;
+  }
+  return { system, dropped };
 }
 
 const SMALL_TALK = /^(hi|hello|hey|hiya|yo|howdy|thanks|thank you|thx|ty|cheers|good (morning|afternoon|evening|night)|how are you|how's it going|what's up|who are you|what can you do|bye|goodbye|see you|lol|haha)( there| again| coatcard)?[.!?\s]*$/i;
