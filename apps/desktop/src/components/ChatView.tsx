@@ -27,13 +27,13 @@ interface Props {
   checkpoints: ReturnType<typeof useCheckpoints>;
   workspaceName?: string; onManage: () => void;
   onNewConversation: () => void;
-  voiceOn: boolean; voiceLive: boolean; voiceTalking: boolean; onToggleVoice: () => void; muted: boolean; onToggleMute: () => void;
+  voiceOn: boolean; voiceLive: boolean; voiceMicActive: boolean; voiceStatus: string; onToggleVoice: () => void; muted: boolean; onToggleMute: () => void;
   onRunTask: (text: string, images?: PendingImage[]) => void;
   /** The Chat view stays mounted while another activity is shown. Hidden = no list updates (streaming text keeps accumulating in the store, it is just not rendered). */
   hidden?: boolean;
 }
 
-export function ChatView({ chat, mode, jobs, checkpoints, workspaceName, onManage, onNewConversation, voiceOn, voiceLive, voiceTalking, onToggleVoice, muted, onToggleMute, onRunTask, hidden = false }: Props) {
+export function ChatView({ chat, mode, jobs, checkpoints, workspaceName, onManage, onNewConversation, voiceOn, voiceLive, voiceMicActive, voiceStatus, onToggleVoice, muted, onToggleMute, onRunTask, hidden = false }: Props) {
   const [draft, setDraft] = useState("");
   const [undoing, setUndoing] = useState(false);
   const history = useMemo(() => userHistory(chat.items.flatMap((i) => (i.kind === "msg" && i.role === "user" && i.via !== "voice" ? [i.text] : []))), [chat.items]);
@@ -73,7 +73,7 @@ export function ChatView({ chat, mode, jobs, checkpoints, workspaceName, onManag
           )}
           <TodoPanel todos={chat.todos} inPanel={planInPanel} />
           <Composer value={draft} onChange={setDraft} workspaceName={workspaceName} onManage={onManage}
-            busy={chat.busy} waitingForAnswer={!!chat.pendingQuestion || !!plan} answering={!!chat.pendingQuestion?.req.allowFreeText} voiceOn={voiceOn} voiceConnecting={voiceOn && !voiceLive} voiceTalking={voiceTalking} onToggleVoice={onToggleVoice} muted={muted} onToggleMute={onToggleMute}
+            busy={chat.busy} waitingForAnswer={!!chat.pendingQuestion || !!plan} answering={!!chat.pendingQuestion?.req.allowFreeText} voiceOn={voiceOn} voiceLive={voiceLive} voiceMicActive={voiceMicActive} voiceStatus={voiceStatus} onToggleVoice={onToggleVoice} muted={muted} onToggleMute={onToggleMute}
             history={history} toolbar={toolbar} onCycleMode={mode.unsupported ? undefined : () => void mode.setMode(nextMode(mode.mode))}
             imagesBlocked={voiceLive ? "Pictures are not sent in voice mode. Turn voice off to attach one." : null}
             onSend={(text, thinking, images) => chat.send(text, { thinking, voice: voiceLive, images })} onRunTask={onRunTask} onAbort={chat.abort} onNotice={chat.notice} />

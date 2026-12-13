@@ -148,5 +148,7 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
 
   useEffect(() => () => { attempt.current?.abort(); audio.close(); }, [audio]);
 
-  return { live, talking, voiceOn, handsFree, muted, status, toggleVoice, toggleMute, stopSession, pushToTalk: open, liveRef };
+  // Expose the already-enforced gate to the renderer, including temporary unmute for push-to-talk.
+  const micActive = live && micOpen({ talking, userMuted: muted, handsFree, pttHeld });
+  return { live, talking, voiceOn, handsFree, muted, micActive, status, toggleVoice, toggleMute, stopSession, pushToTalk: open, liveRef };
 }

@@ -319,6 +319,34 @@ try {
     check((await run(`getComputedStyle(document.body).backgroundColor`)) !== "rgb(11, 12, 20)" , `${tag} light theme is applied`);
     await key("Escape"); await clear();
   }
+  // Mock voice: no microphone or hosted audio. Exercise the actual Composer and app motion preference.
+  const voice = () => run(`(() => {
+    const c = document.querySelector('.composer-wrap'), status = c.querySelector('[data-voice-state]'), button = c.querySelector('.wave');
+    return { state: status.dataset.voiceState, label: status.textContent, role: status.getAttribute('role'),
+      pressed: button.getAttribute('aria-pressed'), linked: button.getAttribute('aria-describedby') === status.id,
+      meter: button.querySelectorAll('[data-vfx=bar]').length };
+  })()`);
+  const setMotion = (value) => run(`import('/src/lib/motion.ts').then(m => m.setMotionPref(${JSON.stringify(value)}, false))`);
+  const voiceButton = () => run(`document.querySelector('.composer .wave').click()`);
+  await setMotion("full"); await sleep(100);
+  const off = await voice();
+  check(off.state === "off" && off.role === "status" && off.linked && off.pressed === "false" && off.meter === 0,
+    "voice off is announced and the toggle is linked to its static status");
+  await voiceButton(); await sleep(420);
+  const listening = await voice();
+  check(listening.state === "listening" && listening.pressed === "true" && listening.meter === 7,
+    "connected open mic gate shows Listening with the Full motion meter (mock)");
+  await setMotion("reduced"); await sleep(100);
+  check((await voice()).state === "listening" && (await voice()).meter === 0, "Reduced motion keeps text but removes the meter");
+  await setMotion("off"); await sleep(100);
+  check((await voice()).state === "listening" && (await voice()).meter === 0, "Motion Off keeps text but removes the meter");
+  await setMotion("full"); await sleep(100);
+  check((await voice()).meter === 7, "returning to Full motion restores the active meter");
+  await run(`document.querySelector('.composer .mute').click()`); await sleep(100);
+  check((await voice()).state === "muted" && (await voice()).meter === 0, "muting removes microphone activity without stopping voice");
+  await voiceButton(); await sleep(150);
+  check((await voice()).state === "off" && (await voice()).meter === 0, "stopping voice returns to the static Off state");
+
   await run(`localStorage.removeItem('coatcard.theme')`);
 
   check(consoleErrors.length === 0, `no console errors${consoleErrors.length ? ": " + consoleErrors.slice(0, 3).join(" ; ") : ""}`);

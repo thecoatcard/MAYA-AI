@@ -1,7 +1,9 @@
 import { useEffect, useId, useRef, useState, type DragEvent, type KeyboardEvent, type ReactNode } from "react";
 import { MuteButton } from "./MuteButton.js";
 import { ComposeChips } from "./MentionChips.js";
-import { useVoiceFx } from "../hooks/useVoiceFx.js";
+import { ComposerVoiceMeter } from "./ComposerVoiceMeter.js";
+import { useMotionPref } from "../hooks/useMotion.js";
+import { observesPlayback, trackComposerPlayback, voiceComposerState } from "../lib/voiceComposerState.js";
 import { useSuggest } from "../hooks/useSuggest.js";
 import { useTransport } from "../hooks/useTransport.js";
 import { HIST_START, historyStep, insertMention, workspaceRelative, formatMention, type Edit, type HistState } from "../lib/mentions.js";
@@ -21,7 +23,7 @@ interface Props {
   value: string; onChange: (v: string) => void;
   /** Kept for callers; the working folder line now lives in the empty state and the status bar. */
   workspaceName?: string; onManage?: () => void;
-  busy: boolean; /** a question is pending */ waitingForAnswer?: boolean; /** ...and accepts a typed answer */ answering?: boolean; voiceOn: boolean; voiceConnecting?: boolean; voiceTalking: boolean; onToggleVoice: () => void; muted: boolean; onToggleMute: () => void;
+  busy: boolean; /** a question is pending */ waitingForAnswer?: boolean; /** ...and accepts a typed answer */ answering?: boolean; voiceOn: boolean; voiceLive: boolean; voiceMicActive: boolean; voiceStatus: string; onToggleVoice: () => void; muted: boolean; onToggleMute: () => void;
   onSend: (text: string, thinking: boolean, images: PendingImage[]) => void; onRunTask: (text: string, images: PendingImage[]) => void; onAbort: () => void;
   /** Why pictures cannot be attached right now (voice mode): the attach button is disabled with this tooltip. */
   imagesBlocked?: string | null;
@@ -36,8 +38,17 @@ export function Composer(p: Props) {
   const file = useRef<HTMLInputElement>(null);
   const [thinking, setThinking] = useState(false);
   const [files, setFiles] = useState<Attachment[]>([]);
-  const wave = useRef<HTMLButtonElement>(null);
-  useVoiceFx(wave, p.voiceOn);
+  const voice = { voiceOn: p.voiceOn, live: p.voiceLive, micActive: p.voiceMicActive, muted: p.muted, status: p.voiceStatus };
+  const listenForPlayback = observesPlayback(voice);
+  const [playback, setPlayback] = useState(false);
+  useEffect(() => {
+    setPlayback(false);
+    if (listenForPlayback) return trackComposerPlayback(setPlayback);
+  }, [listenForPlayback]);
+  const voiceView = voiceComposerState(voice, listenForPlayback && playback);
+  const motion = useMotionPref();
+  const showMeter = motion === "full" && (voiceView.state === "listening" || voiceView.state === "speaking");
+  const voiceStateId = useId();
   const tp = useTransport();
   const sg = useSuggest(ta, p.value, p.onChange);
   const hist = useRef<HistState>(HIST_START);
@@ -122,7 +133,7 @@ export function Composer(p: Props) {
   const stopping = p.busy && !(p.answering && hasText);
   const hint = p.waitingForAnswer
     ? (p.answering ? "The assistant is waiting for your answer. Typing here sends it as your answer." : "The assistant is waiting for your answer.")
-    : p.voiceConnecting ? "Connecting to Gemini Live…" : p.voiceOn ? "Voice is on. Click the waveform to stop." : null;
+    : null;
   return (
     <div className="composer-wrap">
       {files.length > 0 && (
@@ -153,7 +164,10 @@ export function Composer(p: Props) {
               }} />
             {sg.ghost}
           </div>
-          <button ref={wave} className={`icon-btn wave ${p.voiceOn ? "on" : ""} ${p.voiceTalking ? "talking" : ""}`} aria-pressed={p.voiceOn} aria-label={p.voiceOn ? "Stop voice" : "Start voice"} title={p.voiceOn ? "Stop voice" : "Start voice"} onClick={p.onToggleVoice}>{p.voiceOn ? <><span className="vp-fx" aria-hidden="true"><i className="vp-ripple" data-vfx="ripple" /><i className="vp-ripple" data-vfx="ripple" /><i className="vp-glow" data-vfx="glow" /></span><span className="bars" aria-hidden="true">{[0, 1, 2, 3, 4, 5, 6].map((i) => <i key={i} data-vfx="bar" />)}</span></> : <WaveformIcon size={16} />}</button>
+          <button className={`icon-btn wave${p.voiceOn ? " on" : ""}`} aria-pressed={p.voiceOn} aria-describedby={voiceStateId}
+            aria-label={p.voiceOn ? "Stop voice" : "Start voice"} title={p.voiceOn ? "Stop voice" : "Start voice"} onClick={p.onToggleVoice}>
+            {showMeter ? <ComposerVoiceMeter /> : <WaveformIcon size={16} />}
+          </button>
           <button className={`send${stopping ? " stop" : ""}`} aria-label={stopping ? "Stop generating" : "Send message"}
             title={stopping ? "Stop generating" : "Send (Enter)"} disabled={!stopping && !canSend} onClick={stopping ? p.onAbort : send}>
             {stopping ? <StopIcon size={14} /> : <ArrowUpIcon size={16} />}
@@ -166,10 +180,11 @@ export function Composer(p: Props) {
             {p.toolbar}
             <button className={`icon-btn think-btn ${thinking ? "on" : ""}`} aria-pressed={thinking} aria-label="Thinking mode" title={thinking ? "Thinking: on" : "Thinking: off"} onClick={() => setThinking((t) => !t)}><BrainIcon size={16} /></button>
             <Button variant="ghost" size="sm" className="task-btn" iconLeading={<TasksIcon size={14} />} disabled={!hasText} aria-label="Run as task" title={hasPics ? "The text and pictures are sent as a task" : "Run this message as a background task"} onClick={task}>Run as task</Button>
-            {p.voiceOn && !p.voiceConnecting && <MuteButton muted={p.muted} voiceOn={p.voiceOn} onToggle={p.onToggleMute} />}
+            {p.voiceOn && p.voiceLive && <MuteButton muted={p.muted} voiceOn={p.voiceOn} onToggle={p.onToggleMute} />}
           </div>
         </div>
       </div>
+      <p className="hint" id={voiceStateId} data-voice-state={voiceView.state} role="status" aria-atomic="true">{voiceView.label}</p>
       {hint && <p className={`hint${p.waitingForAnswer ? " waiting" : ""}`} role={p.waitingForAnswer ? "status" : undefined}>{hint}</p>}
     </div>
   );

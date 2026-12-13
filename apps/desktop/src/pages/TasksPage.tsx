@@ -1,3 +1,4 @@
+import { ProgressGlyph } from "../components/ProgressGlyph.js";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { RefreshButton } from "../components/PageShell.js";
 import { ComposeChips } from "../components/MentionChips.js";
@@ -6,7 +7,7 @@ import { useTransport } from "../hooks/useTransport.js";
 import { formatMention, insertMention, workspaceRelative, type Edit } from "../lib/mentions.js";
 import { PATH_DRAG_TYPE } from "../lib/dragPath.js";
 import { TodoList } from "../components/TodoPanel.js";
-import { AlertIcon, CheckCircleIcon, CheckIcon, CloseIcon, ImageIcon, LockIcon, PencilIcon, PlusIcon, RefreshIcon, SpinnerIcon, TasksIcon, TrashIcon, XCircleIcon } from "../components/Icons.js";
+import { AlertIcon, CheckCircleIcon, CheckIcon, CloseIcon, ImageIcon, LockIcon, PencilIcon, PlusIcon, RefreshIcon, TasksIcon, TrashIcon, XCircleIcon } from "../components/Icons.js";
 import { ConfirmDialog } from "../components/ConfirmDialog.js";
 import { PermissionCard } from "../components/PermissionCard.js";
 import { PlanCard } from "../components/PlanCard.js";
@@ -40,7 +41,7 @@ export function composeTaskPrompt(files: TextAttachment[], prompt: string, hasIm
 }
 
 function StatusIcon({ s, size = 14 }: { s: TaskStatus; size?: number }) {
-  if (s === "running") return <SpinnerIcon size={size} className="spin" />;
+  if (s === "running") return <ProgressGlyph size={size} />;
   if (s === "done") return <CheckCircleIcon size={size} />;
   if (s === "failed") return <XCircleIcon size={size} />;
   if (s === "cancelled") return <CloseIcon size={size} />;
@@ -223,7 +224,7 @@ function TaskCard({ t, selected, pending, store, onSelect, onDelete, onError }: 
 
 /* ---------- detail ---------- */
 
-const STEP_IC = { running: <SpinnerIcon size={14} className="spin" />, done: <CheckIcon size={14} />, error: <XCircleIcon size={14} />, denied: <LockIcon size={14} /> } as const;
+const STEP_IC = { running: <ProgressGlyph />, done: <CheckIcon size={14} />, error: <XCircleIcon size={14} />, denied: <LockIcon size={14} /> } as const;
 
 function StepList({ steps, running, terminal = false }: { steps: TaskStep[]; running: boolean; terminal?: boolean }) {
   const end = useRef<HTMLLIElement>(null);
@@ -233,7 +234,7 @@ function StepList({ steps, running, terminal = false }: { steps: TaskStep[]; run
     <ol className="task-steps" aria-label="Steps">
       {steps.map((s) => (
         <li key={s.id} className={`tstep ${s.status}`}>
-          <span className="tstep-ic" aria-label={terminal && s.status === "running" ? "stopped" : s.status}>{terminal && s.status === "running" ? <CloseIcon size={14} /> : STEP_IC[s.status]}</span>
+          <span className="tstep-ic" role="img" aria-label={terminal && s.status === "running" ? "stopped" : s.status}>{terminal && s.status === "running" ? <CloseIcon size={14} /> : STEP_IC[s.status]}</span>
           <span className="tstep-main"><b className="mono">{s.name}</b>{s.summary ? <span className="muted"> {s.summary}</span> : null}{s.error ? <span className="tstep-err"> {s.error}</span> : null}</span>
           <span className="muted small tstep-ms">{s.ms !== undefined ? fmtDuration(s.ms) : terminal && s.status === "running" ? "stopped" : s.status === "running" ? "running" : ""}</span>
           {s.children?.length ? <div className="tstep-kids"><AgentSteps steps={s.children} /></div> : null}
