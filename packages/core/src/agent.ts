@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { Message, ModelProvider, Part, StreamDelta, ToolContext, ToolSpec, Usage } from "./types.js";
 import type { ToolRegistry } from "./registry.js";
 import type { ApprovedBy, Permissions } from "./permissions.js";
-import { TOOL_DENIED_MESSAGE, ToolExecutor } from "./tool-executor.js";
+import { TOOL_DENIED_MESSAGE, ToolExecutor, type ToolExecution } from "./tool-executor.js";
 import { repairHistory } from "./repair.js";
 import { redactSecrets } from "./redact.js";
 import { compactHistory, type CompactionOptions } from "./compaction.js";
@@ -54,6 +54,8 @@ export interface AgentOptions {
   fastPath?: boolean;
   /** Snapshot files before a file-modifying tool runs (one checkpoint per send()); sub-agents inherit it through ctx.checkpoint. */
   checkpoints?: CheckpointStore;
+  /** Trusted host intercept for a specific surface; never inherited by child agents. */
+  executeTool?: (call: { id: string; name: string; args: unknown }, ctx: ToolContext, onRun: () => void) => Promise<ToolExecution | undefined>;
 }
 
 /** Tools that exist only while plan mode is active (not advertised and refused otherwise). */
@@ -327,7 +329,12 @@ export class Agent {
       this.o.onTodos?.(this.todos);
       return { type: "result", id: c.id, name: c.name, output: `Todos updated (${this.todos.length}).` };
     }
-    const outcome = await this.executor.execute(c, ctx, {
+    const pilot = this.o.executeTool
+      ? await this.o.executeTool(c, ctx, () => this.o.onTool?.(c.name, c.args, "run", c.id)) : undefined;
+    if (pilot && (pilot.status === "denied" || pilot.status === "error")) {
+      this.o.onTool?.(c.name, c.args, pilot.status, c.id);
+    }
+    const outcome = pilot ?? await this.executor.execute(c, ctx, {
       tools,
       permissions,
       blocked: (name) => PLAN_ONLY_TOOLS.includes(name) && permissions.modes?.get() !== "plan"

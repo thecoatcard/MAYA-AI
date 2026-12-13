@@ -77,7 +77,7 @@ function spawnSidecar() {
   const executable = app.isPackaged ? process.execPath : "node";
   const c = spawn(executable, ["--import", "tsx", "sidecar/server.ts"], {
     cwd: desktopDir,
-    env: { ...process.env, ...(app.isPackaged ? { ELECTRON_RUN_AS_NODE: "1" } : {}), COATCARD_USER_DATA: app.getPath("userData") }, // recent-folders list lives there
+    env: { ...process.env, ...(app.isPackaged ? { ELECTRON_RUN_AS_NODE: "1" } : {}), COATCARD_USER_DATA: app.getPath("userData"), COATCARD_NATIVE_DESKTOP: "1" }, // recent-folders list lives there
     stdio: ["pipe", "pipe", "inherit"],
     windowsHide: true,
     shell: false,

@@ -66,6 +66,19 @@ function SimplePerm({ perm, onReply }: Pick<Props, "perm" | "onReply">) {
 }
 
 export function PermissionCard({ perm, onReply, onPreview, onRevise }: Props) {
+  if (perm.fileDiff) {
+    const { path, offset, removed, added } = perm.fileDiff;
+    return <section className="int perm write" data-tone="info" role="alertdialog" aria-label="Approve exact workspace file edit">
+      <div className="int-head"><AlertIcon size={16} /><span className="int-title">Edit <b>{path}</b></span></div>
+      <p>One replacement at offset {offset}. Approving applies this edit once.</p>
+      <strong>Remove</strong><pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{removed === "" ? <em>Empty</em> : removed}</pre>
+      <strong>Add</strong><pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{added === "" ? <em>Empty</em> : added}</pre>
+      <div className="int-actions">
+        <Button variant="primary" size="sm" onClick={() => onReply(perm, "allow")}>Approve this edit</Button>
+        <Button size="sm" onClick={() => onReply(perm, "deny")}>Deny</Button>
+      </div>
+    </section>;
+  }
   if (perm.revised !== undefined) return <RevisionNote perm={perm} />;
   if (isEmailPreview(perm.preview)) return <EmailCard perm={perm} email={perm.preview} onReply={onReply} onPreview={onPreview} onRevise={onRevise} />;
   return <SimplePerm perm={perm} onReply={onReply} />;

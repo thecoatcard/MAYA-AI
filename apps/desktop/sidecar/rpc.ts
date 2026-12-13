@@ -10,6 +10,8 @@ import {
 import { PlanBroker, planReplySchema } from "./plans.js";
 import { QuestionBroker, questionReplySchema, type AskUser } from "./questions.js";
 import { previewField } from "./preview.js";
+import { ChatFilePilot, chatFilePilotEnabled, type FilePilotDiff } from "./chat-file-pilot.js";
+import type { AgentOptions } from "@coatcard/core";
 import { RagManager, type RagApi } from "./rag.js";
 import { redactSecrets, jobOutput, killJob, listJobsFor, onJobEvent, shutdownJobs } from "@coatcard/tools-fs";
 import { ActivityLog, summarizeArgs } from "./activity.js";
@@ -63,6 +65,7 @@ export interface TextAgentLike {
 }
 export interface AgentHandlers {
   ask: AskFn;
+  executeTool?: AgentOptions["executeTool"];
   /** ask_user: routes the model's question to the UI (question.request / question.reply). Resolves {cancelled:true} when abandoned. */
   askUser: AskUser;
   /** Optional: a rendered preview (e.g. gmail_preview) for the UI. */
@@ -247,6 +250,7 @@ const schemas = {
   "mode.set": z.object({ mode: z.enum(PERMISSION_MODES as unknown as [PermissionMode, ...PermissionMode[]]) }),
   "plan.reply": planReplySchema,
   "checkpoint.list": empty,
+  "chat.filePilot.undo": z.object({ id: z.string().min(1).max(100) }).strict(),
   "checkpoint.restore": z.object({ id: z.string().regex(/^[\w.-]{1,80}$/) }),
   "project.info": z.object({ refresh: z.boolean().optional() }),
   "rag.status": empty,
@@ -299,7 +303,9 @@ export class Rpc {
   private checkpoints: CheckpointStore;
   /** Live permission controller of every running task (its OWN mode; the global one never reaches it). */
   private taskModes = new Map<string, ModeController>();
-  private pending = new Map<string, { resolve: (d: Decision | DecisionDetail) => void; origin: Origin; taskId?: string; tool: ToolLike; args: unknown; cwd: string; patch: Record<string, unknown> }>();
+  private pending = new Map<string, { resolve: (d: Decision | DecisionDetail) => void; origin: Origin; taskId?: string; tool: ToolLike; args: unknown; cwd: string; patch: Record<string, unknown>; filePilot?: true }>();
+  private chatFilePilot?: ChatFilePilot;
+  private chatFilePilotRoot?: string;
 
   readonly workspace: Workspace;
   readonly activity: ActivityLog;
@@ -454,6 +460,25 @@ export class Rpc {
     return new Promise<Decision | DecisionDetail>((resolve) => { this.pending.set(id, { resolve, origin, taskId, tool, args, cwd: this.workspace.cwd, patch: {} }); this.refreshWaiting(taskId); });
   };
 
+  private askFilePilot(diff: FilePilotDiff, expiresAt: number): Promise<boolean> {
+    if (this.pending.size >= LIMITS.pendingPermissions || Date.now() >= expiresAt) return Promise.resolve(false);
+    const id = randomUUID();
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (this.pending.delete(id)) {
+          this.emit("permission.cancel", { id });
+          resolve(false);
+        }
+      }, Math.max(0, expiresAt - Date.now()));
+      timer.unref?.();
+      this.pending.set(id, {
+        resolve: (d) => { clearTimeout(timer); resolve(d === "allow" && Date.now() < expiresAt); }, origin: "text", tool: { name: "edit_file", risk: "write" },
+        args: { path: diff.path }, cwd: this.workspace.cwd, patch: {}, filePilot: true,
+      });
+      this.emit("permission.request", { id, tool: "edit_file", risk: "write", args: { path: diff.path }, fileDiff: diff, turnId: this.turn?.id });
+    });
+  }
+
   /** Deny (and tell the UI to drop the card for) every pending request of an origin (optionally of one task). Pending questions are cancelled too. */
   private denyPending(origin?: Origin, taskId?: string) {
     this.questions.cancel(origin, taskId);
@@ -490,8 +515,20 @@ export class Rpc {
   }
 
   private getAgent(): TextAgentLike {
+    if (chatFilePilotEnabled(this.env) && this.chatFilePilotRoot !== this.workspace.cwd) {
+      this.chatFilePilotRoot = this.workspace.cwd;
+      this.chatFilePilot = new ChatFilePilot({
+        root: this.workspace.cwd, userData: desktopMemoryDir(this.env),
+        runId: () => this.turn?.id,
+        isCurrentWorkspace: (root) => this.workspace.cwd === root,
+        canEdit: () => this.modes.get() !== "plan",
+        ask: (diff, expiresAt) => this.askFilePilot(diff, expiresAt),
+        receipt: (receipt) => this.emit("chat.filePilot.receipt", receipt),
+      });
+    }
     return (this.agent ??= this.deps.makeAgent({
       ask: this.askFor("text"),
+      ...(this.chatFilePilot ? { executeTool: this.chatFilePilot.execute } : {}),
       askUser: this.questions.asker("text", { turnId: () => this.turn?.id }),
       showPreview: (p) => this.emit("tool.preview", { turnId: this.turn?.id, ...previewField(p) }),
       cwd: this.workspace.cwd,
@@ -651,6 +688,7 @@ export class Rpc {
           .catch((e) => { this.fail(e); })
           .finally(async () => {
             if (this.pending.size) this.denyPending("text");
+            if (turn) this.chatFilePilot?.cancelRun(turn.id);
             await this.autosave(agent, sid, cwd);
             this.chatsInFlight--;
             this.turn = undefined;
@@ -660,6 +698,7 @@ export class Rpc {
         return { ok: true };
       }
       case "chat.abort":
+        if (this.turn) this.chatFilePilot?.cancelRun(this.turn.id);
         try { this.agent?.abort?.(); } catch { /* ignore */ }
         this.denyPending("text");
         return { ok: true };
@@ -997,6 +1036,11 @@ export class Rpc {
         return { ok: true };
       case "checkpoint.list":
         return { checkpoints: await this.checkpoints.list() };
+      case "chat.filePilot.undo": {
+        this.assertIdle("undo a file edit");
+        if (!this.chatFilePilot || this.chatFilePilotRoot !== cwd) throw new Error("Chat file pilot is not active in this workspace.");
+        return this.chatFilePilot.undo(p.id);
+      }
       case "checkpoint.restore": {
         this.assertIdle("restore a checkpoint");
         const restored = await this.checkpoints.restore(p.id);
@@ -1031,6 +1075,12 @@ export class Rpc {
       case "permission.reply": {
         const r = this.pending.get(p.id);
         if (!r) throw new Error("unknown permission id"); // unknown or already answered (duplicate)
+        if (r.filePilot) {
+          if ((p.decision !== "allow" && p.decision !== "deny") || p.prefix !== undefined || p.feedback !== undefined) throw new Error("This edit accepts only one-time approval or denial.");
+          this.pending.delete(p.id);
+          r.resolve(p.decision);
+          return { ok: true };
+        }
         if (p.decision === "revise") {
           if (!p.feedback?.text) throw new Error("revise requires feedback.text");
           if (r.origin === "voice") throw new Error("revise is not supported for voice requests");
@@ -1117,6 +1167,7 @@ export class Rpc {
     for (const id of this.speechRequests.keys()) this.cancelSpeech(id);
     if (this.voice || this.voiceStarting) this.stopVoice("client closed");
     void this.flushVoiceTranscript();
+    if (this.turn) this.chatFilePilot?.cancelRun(this.turn.id);
     this.denyPending();
   }
 

@@ -71,6 +71,17 @@ export function ChatView({ chat, mode, jobs, checkpoints, workspaceName, onManag
               {chat.perms.map((p) => <PermissionCard key={p.id} perm={p} onReply={chat.reply} onPreview={chat.previewPerm} onRevise={chat.revisePerm} />)}
             </div>
           )}
+          {chat.filePilotReceipt && <div className="dock-blocks">
+            <span>Edited {chat.filePilotReceipt.path}</span>
+            <Button size="sm" disabled={chat.busy || undoing} onClick={async () => {
+              const receipt = chat.filePilotReceipt;
+              if (!receipt) return;
+              setUndoing(true);
+              try { await chat.undoFilePilot(receipt.id); chat.notice(`Restored ${receipt.path}`, "info"); }
+              catch (e) { chat.notice(`Could not undo: ${e instanceof Error ? e.message : String(e)}`); }
+              finally { setUndoing(false); }
+            }}>Undo this edit</Button>
+          </div>}
           <TodoPanel todos={chat.todos} inPanel={planInPanel} />
           <Composer value={draft} onChange={setDraft} workspaceName={workspaceName} onManage={onManage}
             busy={chat.busy} waitingForAnswer={!!chat.pendingQuestion || !!plan} answering={!!chat.pendingQuestion?.req.allowFreeText} voiceOn={voiceOn} voiceConnecting={voiceOn && !voiceLive} voiceTalking={voiceTalking} onToggleVoice={onToggleVoice} muted={muted} onToggleMute={onToggleMute}

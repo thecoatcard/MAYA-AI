@@ -57,7 +57,7 @@ const deps: Deps = {
   rag: ragApi,
   sessions: diskSessionStore,
   probes: realProbes(() => workspace.cwd),
-  makeAgent({ ask, askUser, showPreview, cwd, modes, reviewPlan, checkpoints, onText, onDelta, onTool, onToolStart, onToolEnd, onThought, onUsage, onTodos, onOutput, thinking, onAgentStep }) {
+  makeAgent({ ask, askUser, showPreview, cwd, modes, reviewPlan, checkpoints, executeTool, onText, onDelta, onTool, onToolStart, onToolEnd, onThought, onUsage, onTodos, onOutput, thinking, onAgentStep }) {
     const model = geminiPoolFromEnv();
     const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd });
     const base = systemFor(cwd, modes);
@@ -66,6 +66,7 @@ const deps: Deps = {
       tools: buildRegistry({ cwd, model, permissions, scope, modes, memory: userMemory, skills, agents, mcp, onAgentStep }),
       permissions,
       checkpoints,
+      executeTool,
       // "Thinking" is a real thinking budget (send option), not a system-prompt hint: the prompt stays byte-stable.
       get system() { return base(); },
       ctx: { cwd, ask: askUser, showPreview, reviewPlan, onOutput },

@@ -1,0 +1,97 @@
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { Agent, Permissions, ToolRegistry, type ModelProvider } from "@coatcard/core";
+import { fsTools } from "@coatcard/tools-fs";
+import { Rpc, type AgentHandlers } from "./rpc.js";
+import { Workspace } from "./workspace.js";
+import { chatFilePilotEnabled } from "./chat-file-pilot.js";
+
+const clean: Array<() => Promise<unknown>> = [];
+afterEach(async () => { for (const fn of clean.splice(0).reverse()) await fn(); });
+
+async function setup(enabled = true) {
+  const root = await mkdtemp(join(tmpdir(), "maya-chat-file-pilot-"));
+  clean.push(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  const cwd = join(root, "project");
+  const userData = join(root, "user-data");
+  await mkdir(cwd); await mkdir(userData);
+  const file = join(cwd, "note.txt"), other = join(cwd, "other.txt");
+  await writeFile(file, "before\n");
+  await writeFile(other, "untouched\n");
+  const events: { name: string; data: any }[] = [];
+  let rootHandlers: AgentHandlers | undefined;
+  const rpc = new Rpc({
+    env: { COATCARD_USER_DATA: userData, COATCARD_RAG: "off", COATCARD_NATIVE_DESKTOP: "1", ...(enabled ? { COATCARD_DESKTOP_FILE_PILOT: "1" } : {}) },
+    workspace: new Workspace({ cwd, explicit: true }),
+    makeAgent(h) {
+      rootHandlers = h;
+      let step = 0;
+      const model: ModelProvider = { generate: async () => ({ role: "model", parts: step++ === 0
+        ? [{ type: "call", id: "edit-1", name: "edit_file", args: { path: "note.txt", old_string: "before", new_string: "after" } }]
+        : [{ type: "text", text: "Finished" }] }) };
+      return new Agent({
+        model, tools: new ToolRegistry(fsTools), system: "", fastPath: false, compaction: false,
+        ctx: { cwd }, executeTool: h.executeTool,
+        permissions: new Permissions(h.ask as any, ["read"], { cwd, modes: h.modes }),
+      });
+    },
+    async startVoice() { return { sendAudio() {}, sendText() {}, close() {} }; },
+  }, (name, data) => events.push({ name, data }));
+  clean.push(() => rpc.shutdown());
+  const call = (method: string, params?: Record<string, unknown>) => rpc.handle({ method, params });
+  const event = async (name: string) => {
+    await vi.waitFor(() => expect(events.some((e) => e.name === name)).toBe(true));
+    return events.find((e) => e.name === name)!.data;
+  };
+  return { call, file, other, event, events, handlers: () => rootHandlers };
+}
+
+describe("desktop Chat file pilot", () => {
+  it("requires explicit native desktop opt-in; disabled Chat gets no execution hook", async () => {
+    expect(chatFilePilotEnabled({ COATCARD_DESKTOP_FILE_PILOT: "1" })).toBe(false);
+    expect(chatFilePilotEnabled({ COATCARD_NATIVE_DESKTOP: "1" })).toBe(false);
+    const s = await setup(false);
+    await s.call("chat.send", { text: "Edit the fixture" });
+    const req = await s.event("permission.request");
+    expect(s.handlers()?.executeTool).toBeUndefined();
+    expect(req.fileDiff).toBeUndefined();
+    await s.call("permission.reply", { id: req.id, decision: "deny" });
+    await s.event("chat.done");
+    expect(await readFile(s.file, "utf8")).toBe("before\n");
+  });
+
+  it("shows the complete diff, consumes only one explicit approval, and undoes only its file", async () => {
+    const s = await setup();
+    await s.call("mode.set", { mode: "allow-all" });
+    await s.call("chat.send", { text: "Edit the fixture" });
+    const req = await s.event("permission.request");
+    expect(req.fileDiff).toEqual({ path: "note.txt", offset: 0, removed: "before", added: "after" });
+    expect(req.digest).toBeUndefined();
+    expect((await s.call("permission.preview", { id: req.id, patch: {} })).error).toBeTruthy();
+    expect((await s.call("permission.reply", { id: req.id, decision: "allow-always" })).error).toBeTruthy();
+    expect(await readFile(s.file, "utf8")).toBe("before\n");
+    expect((await s.call("permission.reply", { id: req.id, decision: "allow" })).result).toEqual({ ok: true });
+    const receipt = await s.event("chat.filePilot.receipt");
+    await s.event("chat.done");
+    expect((await s.call("permission.reply", { id: req.id, decision: "allow" })).error).toBeTruthy();
+    expect(await readFile(s.file, "utf8")).toBe("after\n");
+    await writeFile(s.other, "user edit\n");
+    expect((await s.call("chat.filePilot.undo", { id: receipt.id })).error).toBeUndefined();
+    expect(await readFile(s.file, "utf8")).toBe("before\n");
+    expect(await readFile(s.other, "utf8")).toBe("user edit\n");
+  });
+
+  it("withdraws approval on abort with no mutation and rejects a late reply", async () => {
+    const s = await setup();
+    await s.call("chat.send", { text: "Edit the fixture" });
+    const req = await s.event("permission.request");
+    await s.call("chat.abort");
+    expect(await s.event("permission.cancel")).toEqual({ id: req.id });
+    await s.event("chat.done");
+    expect((await s.call("permission.reply", { id: req.id, decision: "allow" })).error).toBeTruthy();
+    expect(await readFile(s.file, "utf8")).toBe("before\n");
+    expect(s.events.some((e) => e.name === "chat.filePilot.receipt")).toBe(false);
+  });
+});

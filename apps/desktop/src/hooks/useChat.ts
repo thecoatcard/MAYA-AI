@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Transport } from "../transport.js";
-import type { ChatItem, ImageRef, Perm, Todo } from "../lib/types.js";
+import type { ChatItem, FilePilotReceipt, ImageRef, Perm, Todo } from "../lib/types.js";
 import { toWire, type PendingImage } from "../lib/images.js";
 import { attachmentCache } from "../lib/attachmentCache.js";
 import type { DesignPatch, Feedback } from "../lib/emailRevise.js";
@@ -27,6 +27,7 @@ export interface UndoRequest { id: string; label: string; files: number; paths: 
 export function useChat(tp: Transport) {
   const [items, setItems] = useState<ChatItem[]>([]);
   const [perms, setPerms] = useState<Perm[]>([]);
+  const [filePilotReceipt, setFilePilotReceipt] = useState<FilePilotReceipt | null>(null);
   const [todos, setTodos] = useState<Todo[]>([]);
   const [turns, setTurns] = useState<TurnsState>({});
   const known = useRef(new Set<string>());
@@ -110,6 +111,7 @@ export function useChat(tp: Transport) {
         });
         break;
       case "todos": setTodos((prev) => reduceTodos(prev, d)); break;
+      case "chat.filePilot.receipt": if (d && typeof d.id === "string" && typeof d.path === "string") setFilePilotReceipt({ id: d.id, path: d.path }); break;
       case "permission.request": if (d?.taskId) break; /* task approvals live on the Tasks page */ setPerms((p) => { const rest = p.filter((x) => !x.revised); return rest.some((x) => x.id === d.id) ? rest : [...rest, d]; }); break;
       case "permission.cancel": setPerms((p) => p.filter((x) => x.id !== d.id || x.revised)); break;
       case "chat.user": {
@@ -236,10 +238,14 @@ export function useChat(tp: Transport) {
   const reset = useCallback((messages: { role: "user" | "model"; text: string; images?: unknown; via?: "voice" }[] = [], id: string | null = null, title: string | null = null) => {
     batcher.current?.cancel();
     setItems(messages.map((m) => { const images = normalizeImages(m.images); return { kind: "msg", id: nid(), role: m.role === "user" ? "user" : "model", text: m.role === "user" && m.via !== "voice" ? stripAttachments(String(m.text)) : String(m.text), ...(m.via === "voice" ? { via: m.via } : {}), ...(images.length ? { images } : {}) }; }));
-    setPerms([]); resetQuestions(); resetPlans(); setOutputs({}); planNoticed.current.clear(); setTodos([]); setTurns({}); known.current.clear(); setBusy(false); setSessionId(id); setSessionTitle(title);
+    setPerms([]); setFilePilotReceipt(null); resetQuestions(); resetPlans(); setOutputs({}); planNoticed.current.clear(); setTodos([]); setTurns({}); known.current.clear(); setBusy(false); setSessionId(id); setSessionTitle(title);
   }, [resetQuestions, resetPlans]);
 
   resetRef.current = reset;
+  const undoFilePilot = useCallback(async (id: string) => {
+    await tp.request("chat.filePilot.undo", { id });
+    setFilePilotReceipt((r) => r?.id === id ? null : r);
+  }, [tp]);
   const clearUndo = useCallback(() => setUndoRequest(null), []);
 
   /** Resend an earlier user message as a fresh turn. */
@@ -247,5 +253,5 @@ export function useChat(tp: Transport) {
 
   const firstUser = items.find((i) => i.kind === "msg" && i.role === "user");
   const title = sessionTitle || (firstUser?.kind === "msg" ? firstUser.text.replace(/\s+/g, " ").slice(0, 60) : "") || "New conversation";
-  return { items, turns, outputs, plans: plans.state, pendingPlan: plans.pending, replyPlan: plans.reply, perms, questions: questions.state, answerQuestion, pendingQuestion: pending, todos, busy, sessionId, title, send, regenerate, abort, reply, undoRequest, clearUndo, previewPerm, revisePerm, addTranscript, reset, notice, setBusy };
+  return { items, turns, outputs, plans: plans.state, pendingPlan: plans.pending, replyPlan: plans.reply, perms, questions: questions.state, answerQuestion, pendingQuestion: pending, todos, busy, sessionId, title, send, regenerate, abort, reply, undoRequest, clearUndo, filePilotReceipt, undoFilePilot, previewPerm, revisePerm, addTranscript, reset, notice, setBusy };
 }
