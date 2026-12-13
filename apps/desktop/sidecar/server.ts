@@ -19,13 +19,13 @@ import { diskSessionStore } from "./sessions.js";
 import { Workspace, defaultStateFile } from "./workspace.js";
 import type { SpeechAudio } from "@coatcard/voice";
 
-for (const f of [".env", "../../.env"]) {
+for (const f of process.env.COATCARD_SMOKE_OFFLINE === "1" ? [] : [".env", "../../.env"]) {
   if (existsSync(f)) {
     try { process.loadEnvFile(f); } catch { /* ignore */ }
   }
 }
 
-prewarm(); // TLS/DNS preconnect so the first request skips the handshake
+if (process.env.COATCARD_SMOKE_OFFLINE !== "1") prewarm(); // TLS/DNS preconnect in normal operation
 
 const workspace = new Workspace({ cwd: process.env.COATCARD_CWD ?? process.cwd(), explicit: !!process.env.COATCARD_CWD, file: defaultStateFile() });
 

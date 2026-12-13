@@ -1,0 +1,32 @@
+name: Harness Phase 4 Windows smoke (artifact only)
+on:
+  push:
+    branches: [review/harness-phase4-worker-boundaries]
+permissions:
+  contents: read
+jobs:
+  windows-package-smoke:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Verify offline smoke isolation
+        run: pnpm exec vitest run apps/desktop/scripts/offline-smoke-env.test.ts
+      - name: Build and smoke-test local installer and uninstaller
+        run: pnpm --filter @coatcard/desktop package:win
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coatcard-phase4-windows-smoke-only
+          path: apps/desktop/release/*.exe
+          if-no-files-found: error
+          retention-days: 7

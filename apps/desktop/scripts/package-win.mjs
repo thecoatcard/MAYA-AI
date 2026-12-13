@@ -5,6 +5,7 @@ import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, 
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { offlineSmokeEnv } from "./offline-smoke-env.mjs";
 
 if (process.platform !== "win32") throw new Error("This package target requires Windows.");
 
@@ -29,6 +30,24 @@ function runPnpm(args) {
   if (result.error || result.status !== 0) throw new Error(`pnpm failed (${result.error?.message ?? result.status}).`);
 }
 
+function smokePackage(exe, cwd, label, guarded = false) {
+  const profile = path.join(stage, "smoke", label);
+  const locations = {
+    profile, workspace: path.join(profile, "workspace"), appData: path.join(profile, "roaming"),
+    localAppData: path.join(profile, "local"), temp: path.join(profile, "tmp"), userData: path.join(profile, "userdata"),
+  };
+  for (const dir of Object.values(locations)) mkdirSync(dir, { recursive: true });
+  const result = spawnSync(exe, [`--user-data-dir=${locations.userData}`], {
+    cwd, env: offlineSmokeEnv(process.env, { ...locations, guarded }), encoding: "utf8",
+    timeout: 90_000, windowsHide: true,
+  });
+  const expected = `SMOKE offline capabilities: workers=${guarded ? "read_file" : "off"}; file pilots=off`;
+  if (result.error || result.status !== 0 || !result.stdout?.includes("SMOKE composio: bridge checked") || !result.stdout.includes(expected)) {
+    throw new Error(`${label} offline package smoke failed (${result.error?.message ?? result.status}): ${(result.stderr ?? "").slice(-600)}`);
+  }
+  console.log(`${label}: ${expected}`);
+}
+
 try {
   runPnpm(["--filter", "@coatcard/desktop", "build"]);
   runPnpm(["--filter", "@coatcard/desktop", "--prod", "deploy", stage]);
@@ -38,16 +57,7 @@ try {
   runPnpm(["--filter", "@coatcard/desktop", "exec", "electron-builder", "--projectDir", stage, "--win", "nsis", "--x64", "--publish", "never"]);
 
   const exe = path.join(stage, "release", "win-unpacked", "Maya AI.exe");
-  const smoke = spawnSync(exe, [], {
-    cwd: stage,
-    env: { ...process.env, COATCARD_SMOKE: "1" },
-    encoding: "utf8",
-    timeout: 90_000,
-    windowsHide: true,
-  });
-  if (smoke.error || smoke.status !== 0 || !smoke.stdout?.includes("SMOKE composio: bridge checked")) {
-    throw new Error(`Packaged smoke check failed (${smoke.error?.message ?? smoke.status}).`);
-  }
+  smokePackage(exe, stage, "unpacked-default");
 
   const installers = readdirSync(path.join(stage, "release")).filter((name) => name.toLowerCase().endsWith(".exe"));
   if (installers.length !== 1) throw new Error("Expected exactly one Windows installer EXE.");
@@ -57,16 +67,8 @@ try {
   if (install.error || install.status !== 0) throw new Error(`Installer smoke check failed (${install.error?.message ?? install.status}).`);
   const installedExe = path.join(installDir, "Maya AI.exe");
   if (!existsSync(installedExe)) throw new Error("Installer did not create Maya AI.exe.");
-  const installedSmoke = spawnSync(installedExe, [], {
-    cwd: installDir,
-    env: { ...process.env, COATCARD_SMOKE: "1" },
-    encoding: "utf8",
-    timeout: 90_000,
-    windowsHide: true,
-  });
-  if (installedSmoke.error || installedSmoke.status !== 0 || !installedSmoke.stdout?.includes("SMOKE composio: bridge checked")) {
-    throw new Error(`Installed app smoke check failed (${installedSmoke.error?.message ?? installedSmoke.status}).`);
-  }
+  smokePackage(installedExe, installDir, "installed-default");
+  smokePackage(installedExe, installDir, "installed-guarded", true);
   const uninstall = readdirSync(installDir).find((name) => /^uninstall.*\.exe$/i.test(name));
   if (!uninstall) throw new Error("Installer did not create an uninstaller.");
   const removed = spawnSync(path.join(installDir, uninstall), ["/S"], { timeout: 300_000, windowsHide: true });

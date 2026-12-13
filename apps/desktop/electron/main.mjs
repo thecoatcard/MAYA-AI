@@ -27,6 +27,13 @@ const isAppUrl = (url) => {
   return devUrl ? u.origin === appOrigin : u.protocol === "app:" && u.host === "coatcard";
 };
 const smoke = process.env.COATCARD_SMOKE === "1";
+const offlineSmoke = smoke && process.env.COATCARD_SMOKE_OFFLINE === "1";
+if (offlineSmoke) {
+  const dir = process.env.COATCARD_SMOKE_USER_DATA;
+  if (!dir || !path.isAbsolute(dir)) throw new Error("Offline package smoke requires an isolated userData directory");
+  app.setPath("userData", dir);
+  app.commandLine.appendSwitch("disable-background-networking");
+}
 const isDurablePilotLaunch = process.env.COATCARD_DESKTOP_DURABLE_PILOT === "1"
   && (process.env.COATCARD_DESKTOP_FILE_PILOT === "1" || process.env.COATCARD_DESKTOP_VOICE_FILE_PILOT === "1");
 const WINDOW_TITLE = "Maya AI";
@@ -195,6 +202,9 @@ function hardenSession(ses) {
     cb(permission === "media" && fromApp(wc, details?.requestingUrl)));
   ses.setPermissionCheckHandler((wc, permission, origin) => permission === "media" && fromApp(wc, origin));
   ses.setDevicePermissionHandler(() => false);
+  if (offlineSmoke) ses.webRequest.onBeforeRequest((request, callback) => {
+    callback({ cancel: /^(?:https?|wss?):/i.test(request.url) });
+  });
   ses.webRequest.onHeadersReceived((d, cb) => {
     cb({ responseHeaders: { ...d.responseHeaders, "Content-Security-Policy": [csp()] } });
   });
@@ -350,6 +360,22 @@ async function runSmoke() {
     const cs = await rpc("connections.status");
     console.log("SMOKE connections.status:", JSON.stringify(cs.result));
     if (!Array.isArray(cs.result) || cs.result.length !== 4 || /AIza|AQ\.|ghp_|ntn_/.test(JSON.stringify(cs.result))) return fail("connections.status");
+    if (offlineSmoke) {
+      if (cs.result.some((c) => c.configured)) return fail("offline smoke found a configured connector");
+      const guarded = process.env.COATCARD_DESKTOP_GUARDED_WORKERS === "1";
+      const worker = (await rpc("agents.workerPolicy")).result;
+      const expected = guarded ? ["read_file"] : [];
+      if (!worker || worker.enabled !== guarded || JSON.stringify(worker.tools) !== JSON.stringify(expected)) {
+        return fail("guarded worker capability mismatch");
+      }
+      const recovery = (await rpc("chat.filePilot.recovery")).result;
+      if (!recovery || recovery.enabled !== false || recovery.blocked !== false || !Array.isArray(recovery.attempts) || recovery.attempts.length) {
+        return fail("durable pilot must be disabled in packaging smoke");
+      }
+      const undo = await rpc("chat.filePilot.undo", { id: "fixture-no-receipt" });
+      if (!/pilot is not active/i.test(String(undo.error ?? ""))) return fail("file pilot Undo must be inactive");
+      console.log(`SMOKE offline capabilities: workers=${guarded ? "read_file" : "off"}; file pilots=off`);
+    }
     const reviewed = await rpc("composio.reviewed");
     if (!Array.isArray(reviewed.result)) return fail("composio.reviewed bridge");
     if (!cs.result.find((c) => c.id === "aimagic")?.configured) {
