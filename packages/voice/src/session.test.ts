@@ -69,6 +69,32 @@ describe("LiveSession", () => {
     expect(d.events.onToolStatus).toHaveBeenCalledWith("echo", "denied");
   });
 
+  it("holds a write until its permission resolves, then returns the original call ID", async () => {
+    const h = harness();
+    let approve!: (value: "allow") => void;
+    const pending = new Promise<"allow">((resolve) => { approve = resolve; });
+    const ask = vi.fn(() => pending);
+    h.o.permissions = new Permissions(ask);
+    const s = await LiveSession.start(h.o);
+    try {
+      h.connects[0].handlers.onToolCalls([{ id: "pending-write", name: "echo", args: { x: 11 } }]);
+      await vi.waitFor(() => expect(ask).toHaveBeenCalledTimes(1));
+      expect(h.ran).not.toHaveBeenCalled();
+      expect(h.sent.tool).toEqual([]);
+      expect(h.events.onToolStatus).not.toHaveBeenCalledWith("echo", "run");
+
+      approve("allow");
+      await vi.waitFor(() => expect(h.sent.tool).toEqual([[{
+        id: "pending-write", name: "echo", output: "got 11",
+      }]]));
+      expect(h.ran).toHaveBeenCalledExactlyOnceWith({ x: 11 }, { cwd: "." });
+      expect(h.events.onToolStatus.mock.calls).toEqual([["echo", "run"], ["echo", "done"]]);
+    } finally {
+      approve("allow");
+      s.close();
+    }
+  });
+
   it("fails over on quota at start, then mid-session with summary", async () => {
     const h = harness({ failConnect: (_a, n) => (n === 1 ? { status: 429, message: "quota" } : undefined) });
     const s = await LiveSession.start(h.o);
