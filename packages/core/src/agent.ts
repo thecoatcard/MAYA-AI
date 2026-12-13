@@ -54,8 +54,8 @@ export interface AgentOptions {
   fastPath?: boolean;
   /** Snapshot files before a file-modifying tool runs (one checkpoint per send()); sub-agents inherit it through ctx.checkpoint. */
   checkpoints?: CheckpointStore;
-  /** Trusted host intercept for a specific surface; never inherited by child agents. */
-  executeTool?: (call: { id: string; name: string; args: unknown }, ctx: ToolContext, onRun: () => void) => Promise<ToolExecution | undefined>;
+  /** Trusted host replacement for all tool execution on a surface; never inherited by child agents. */
+  executeTool?: (call: { id: string; name: string; args: unknown }, ctx: ToolContext, onRun: () => void) => Promise<ToolExecution>;
 }
 
 /** Tools that exist only while plan mode is active (not advertised and refused otherwise). */
@@ -135,7 +135,7 @@ export class Agent {
     const src = this.o.tools.specs();
     const plan = this.o.permissions.modes?.get() === "plan";
     if (this.specCache?.src !== src || this.specCache.plan !== plan) {
-      const specs = [...src.filter((s) => plan || !PLAN_ONLY_TOOLS.includes(s.name)), TODO_SPEC].sort(byName);
+      const specs = [...src.filter((s) => plan || !PLAN_ONLY_TOOLS.includes(s.name)), ...(this.o.executeTool ? [] : [TODO_SPEC])].sort(byName);
       this.specCache = { src, plan, specs, tokens: Math.ceil(JSON.stringify(specs).length / 4) };
     }
     return this.specCache;
@@ -321,7 +321,7 @@ export class Agent {
       this.o.onTool?.(c.name, c.args, status, c.id);
       return { type: "result", id: c.id, name: c.name, output, isError: true };
     };
-    if (c.name === "todo_write" && !tools.get("todo_write")) {
+    if (!this.o.executeTool && c.name === "todo_write" && !tools.get("todo_write")) {
       const p = todoSchema.safeParse(c.args);
       if (!p.success) return fail(`Invalid arguments: ${p.error.message}`, "error");
       this.todos = p.data.todos;
@@ -334,7 +334,7 @@ export class Agent {
     if (pilot && (pilot.status === "denied" || pilot.status === "error")) {
       this.o.onTool?.(c.name, c.args, pilot.status, c.id);
     }
-    const outcome = pilot ?? await this.executor.execute(c, ctx, {
+    const outcome = this.o.executeTool ? (pilot ?? { status: "error" as const, message: "Pilot did not return a result." }) : await this.executor.execute(c, ctx, {
       tools,
       permissions,
       blocked: (name) => PLAN_ONLY_TOOLS.includes(name) && permissions.modes?.get() !== "plan"

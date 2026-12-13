@@ -14,7 +14,11 @@ const ALLOWED_ORIGINS = new Set([
   ...(process.env.BRIDGE_ORIGINS ?? "").split(",").map((s) => s.trim()).filter(Boolean),
 ]);
 
-const child = spawn(process.execPath, ["--import", "tsx", "sidecar/server.ts"], { stdio: ["pipe", "pipe", "inherit"], cwd: process.cwd() });
+const child = spawn(process.execPath, ["--import", "tsx", "sidecar/server.ts"], {
+  stdio: ["pipe", "pipe", "inherit"], cwd: process.cwd(),
+  // The loopback bridge is not the native approval surface, even when it inherits desktop flags.
+  env: { ...process.env, COATCARD_NATIVE_DESKTOP: "0", COATCARD_DESKTOP_FILE_PILOT: "0" },
+});
 const clients = new Set<ServerResponse>();
 createInterface({ input: child.stdout! }).on("line", (l) => {
   for (const c of clients) c.write(`data: ${l}\n\n`);

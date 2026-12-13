@@ -6,12 +6,12 @@ import { Agent, Permissions, ToolRegistry, type ModelProvider } from "@coatcard/
 import { fsTools } from "@coatcard/tools-fs";
 import { Rpc, type AgentHandlers } from "./rpc.js";
 import { Workspace } from "./workspace.js";
-import { chatFilePilotEnabled } from "./chat-file-pilot.js";
+import { buildChatFilePilotRegistry, chatFilePilotEnabled } from "./chat-file-pilot.js";
 
 const clean: Array<() => Promise<unknown>> = [];
 afterEach(async () => { for (const fn of clean.splice(0).reverse()) await fn(); });
 
-async function setup(enabled = true) {
+async function setup(enabled = true, request = "edit_file") {
   const root = await mkdtemp(join(tmpdir(), "maya-chat-file-pilot-"));
   clean.push(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
   const cwd = join(root, "project");
@@ -21,6 +21,8 @@ async function setup(enabled = true) {
   await writeFile(file, "before\n");
   await writeFile(other, "untouched\n");
   const events: { name: string; data: any }[] = [];
+  let offered: string[] = [];
+  let toolResult: unknown;
   let rootHandlers: AgentHandlers | undefined;
   const rpc = new Rpc({
     env: { COATCARD_USER_DATA: userData, COATCARD_RAG: "off", COATCARD_NATIVE_DESKTOP: "1", ...(enabled ? { COATCARD_DESKTOP_FILE_PILOT: "1" } : {}) },
@@ -28,11 +30,16 @@ async function setup(enabled = true) {
     makeAgent(h) {
       rootHandlers = h;
       let step = 0;
-      const model: ModelProvider = { generate: async () => ({ role: "model", parts: step++ === 0
-        ? [{ type: "call", id: "edit-1", name: "edit_file", args: { path: "note.txt", old_string: "before", new_string: "after" } }]
-        : [{ type: "text", text: "Finished" }] }) };
+      const model: ModelProvider = { generate: async ({ tools, messages }) => {
+        if (step++ === 0) {
+          offered = tools.map((tool) => tool.name);
+          return { role: "model", parts: [{ type: "call", id: "edit-1", name: request, args: { path: "note.txt", old_string: "before", new_string: "after" } }] };
+        }
+        toolResult = messages.at(-1)?.parts[0];
+        return { role: "model", parts: [{ type: "text", text: "Finished" }] };
+      } };
       return new Agent({
-        model, tools: new ToolRegistry(fsTools), system: "", fastPath: false, compaction: false,
+        model, tools: h.executeTool ? buildChatFilePilotRegistry() : new ToolRegistry(fsTools), system: "", fastPath: false, compaction: false,
         ctx: { cwd }, executeTool: h.executeTool,
         permissions: new Permissions(h.ask as any, ["read"], { cwd, modes: h.modes }),
       });
@@ -45,7 +52,7 @@ async function setup(enabled = true) {
     await vi.waitFor(() => expect(events.some((e) => e.name === name)).toBe(true));
     return events.find((e) => e.name === name)!.data;
   };
-  return { call, file, other, event, events, handlers: () => rootHandlers };
+  return { call, file, other, event, events, handlers: () => rootHandlers, offered: () => offered, result: () => toolResult };
 }
 
 describe("desktop Chat file pilot", () => {
@@ -59,6 +66,17 @@ describe("desktop Chat file pilot", () => {
     expect(req.fileDiff).toBeUndefined();
     await s.call("permission.reply", { id: req.id, decision: "deny" });
     await s.event("chat.done");
+    expect(await readFile(s.file, "utf8")).toBe("before\n");
+  });
+
+  it.each(["bash", "todo_write", "mcp__unregistered", "spawn_agent"])("does not advertise or execute the non-pilot tool %s", async (name) => {
+    const s = await setup(true, name);
+    await s.call("mode.set", { mode: "allow-all" });
+    await s.call("chat.send", { text: "Try an unavailable tool" });
+    await s.event("chat.done");
+    expect(s.offered()).toEqual(["edit_file", "read_file"]);
+    expect(s.result()).toMatchObject({ type: "result", isError: true, name, output: "Tool unavailable in the workspace pilot." });
+    expect(s.events.some((e) => e.name === "permission.request")).toBe(false);
     expect(await readFile(s.file, "utf8")).toBe("before\n");
   });
 

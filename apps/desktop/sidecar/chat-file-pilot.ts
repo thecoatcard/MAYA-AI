@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { z } from "zod";
-import { redactSecrets, type AgentOptions, type ToolExecution } from "@coatcard/core";
+import { redactSecrets, ToolRegistry, type AgentOptions, type ToolExecution } from "@coatcard/core";
 import { createWorkspaceFilePilot, redactSecrets as redactEnvironmentSecrets } from "@coatcard/tools-fs";
 
 export interface FilePilotDiff { path: string; offset: number; removed: string; added: string }
@@ -9,6 +9,15 @@ export interface FilePilotReceipt { id: string; path: string }
 type Execute = NonNullable<AgentOptions["executeTool"]>;
 const readSchema = z.object({ path: z.string(), offset: z.number().int().min(1).optional(), limit: z.number().int().min(1).optional(), line_numbers: z.boolean().optional() });
 const editSchema = z.object({ path: z.string(), old_string: z.string().min(1), new_string: z.string() });
+
+/** Schema-only registry: only the trusted host executor can run these two tools. */
+export function buildChatFilePilotRegistry(): ToolRegistry {
+  const run = async () => { throw new Error("Pilot tools require the trusted Chat executor."); };
+  return new ToolRegistry([
+    { name: "read_file", description: "Read a small workspace UTF-8 text file.", schema: readSchema, risk: "read", run },
+    { name: "edit_file", description: "Propose a small, single-occurrence workspace text edit for explicit approval.", schema: editSchema, risk: "write", run },
+  ]);
+}
 
 export function chatFilePilotEnabled(env: NodeJS.ProcessEnv): boolean {
   return env.COATCARD_NATIVE_DESKTOP === "1" && env.COATCARD_DESKTOP_FILE_PILOT === "1";
@@ -35,8 +44,8 @@ export class ChatFilePilot {
     });
   }
 
-  readonly execute: Execute = async (call, ctx, onRun): Promise<ToolExecution | undefined> => {
-    if (call.name !== "read_file" && call.name !== "edit_file") return undefined;
+  readonly execute: Execute = async (call, ctx, onRun): Promise<ToolExecution> => {
+    if (call.name !== "read_file" && call.name !== "edit_file") return { status: "error", message: "Tool unavailable in the workspace pilot." };
     const active = this.host.runId();
     if (!active || ctx.cwd !== this.host.root) return { status: "error", message: "No active Chat run in this workspace." };
     const current = () => this.host.isCurrentWorkspace(this.host.root) && this.host.runId() === active;

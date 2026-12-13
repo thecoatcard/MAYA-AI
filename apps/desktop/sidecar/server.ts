@@ -8,6 +8,7 @@ import { DECISION_GUIDANCE, MEMORY_GUIDANCE } from "@coatcard/tools-agent";
 import * as ragApi from "@coatcard/rag";
 import { Rpc, parseLine, userError, type Deps } from "./rpc.js";
 import { buildRegistry } from "./registry.js";
+import { buildChatFilePilotRegistry } from "./chat-file-pilot.js";
 import { toolInfos } from "./agents.js";
 import { McpManager } from "@coatcard/mcp";
 import { realProbes } from "./probes.js";
@@ -63,7 +64,7 @@ const deps: Deps = {
     const base = systemFor(cwd, modes);
     return new Agent({
       model,
-      tools: buildRegistry({ cwd, model, permissions, scope, modes, memory: userMemory, skills, agents, mcp, onAgentStep }),
+      tools: executeTool ? buildChatFilePilotRegistry() : buildRegistry({ cwd, model, permissions, scope, modes, memory: userMemory, skills, agents, mcp, onAgentStep }),
       permissions,
       checkpoints,
       executeTool,
