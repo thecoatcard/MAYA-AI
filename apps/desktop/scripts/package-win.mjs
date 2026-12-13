@@ -6,12 +6,17 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { offlineSmokeEnv } from "./offline-smoke-env.mjs";
+import { windowsStageRoot } from "./windows-stage-root.mjs";
 
 if (process.platform !== "win32") throw new Error("This package target requires Windows.");
 
 const desktopDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const rootDir = path.resolve(desktopDir, "../..");
-const tempDir = path.join(os.homedir(), "AppData", "Local", "Temp");
+const tempDir = windowsStageRoot(rootDir, [process.env.RUNNER_TEMP, os.tmpdir()], (candidate) => {
+  const canonical = realpathSync(candidate);
+  if (!statSync(canonical).isDirectory()) throw new Error("Not a staging directory.");
+  return canonical;
+});
 const stage = mkdtempSync(path.join(tempDir, "coatcard-package-"));
 const releaseDir = path.join(desktopDir, "release");
 let succeeded = false;

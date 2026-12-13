@@ -22,8 +22,8 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - name: Verify offline smoke isolation
-        run: pnpm exec vitest run apps/desktop/scripts/offline-smoke-env.test.ts
+      - name: Verify offline smoke isolation and same-volume staging
+        run: pnpm exec vitest run apps/desktop/scripts/offline-smoke-env.test.ts apps/desktop/scripts/windows-stage-root.test.ts
       - name: Build and smoke-test local installer and uninstaller
         run: pnpm --filter @coatcard/desktop package:win
       - uses: actions/upload-artifact@v4
