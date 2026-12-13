@@ -1,0 +1,7 @@
+# Native guarded workers (review-only)
+
+This opt-in changes spawned **worker agents**, not the user's interactive terminal or the parent's own tools. Set `COATCARD_DESKTOP_GUARDED_WORKERS=1` in a native Electron review build to test it against a disposable workspace. It is off by default, including packaged smoke and the HTTP development bridge.
+
+- Guarded Chat and Task workers share at most two active slots and two queue slots. Each call is bound to its parent abort signal and the workspace selection generation; even reselecting the same folder invalidates the old binding. The 30-second budget includes queueing, and a provider that fails to stop does not free its slot prematurely.
+- A worker starts with one trusted capability: a small UTF-8 `read_file` within the pinned workspace. A custom role or caller can narrow that list but cannot add a capability. Runtime checks reject unregistered tools, redirected paths, protected/sensitive files, oversized responses and reads beyond the budget. Shell, PTY, external tools, MCP, write, nested spawn, human approvals and skills do not pass through to the worker.
+- This is a bounded in-process policy for cooperating app code, not an OS sandbox. Legacy CLI behavior stays unchanged. Opt-in native surfaces without a trusted worker binding do not get a legacy worker fallback. The read-only file pilot remains limited to its own two file tools and does not advertise worker spawning.

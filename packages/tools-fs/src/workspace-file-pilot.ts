@@ -150,24 +150,11 @@ async function locked<T>(path: string, fn: () => Promise<T>): Promise<T> {
   finally { if (tails.get(k) === next) tails.delete(k); }
 }
 
-/**
- * Default-off host boundary. Only read and prepare/commit a small existing-file edit.
- * Approval and undo are trusted UI actions, not tools exposed to the model.
- */
-export function createWorkspaceFilePilot(options: WorkspaceFilePilotOptions) {
-  const { enabled, workspaceId, now, effects } = options;
-  const workspaceRoot = resolve(options.workspaceRoot);
-  const checkpointDir = resolve(options.checkpointDir);
-  const approvals = new ActionApprovalStore<Prepared>(now);
+function bindWorkspacePaths(rootPath: string, workspaceId: string) {
+  const workspaceRoot = resolve(rootPath);
   let rootRef: Promise<{ path: string; id: string }> | undefined;
 
-  function assertEnabled() {
-    if (enabled !== true) throw new Error("Workspace file pilot is disabled");
-    if (typeof workspaceId !== "string" || !/^[\w.:-]{1,128}$/.test(workspaceId)) throw new Error("Invalid workspace identity");
-  }
-
   async function root() {
-    assertEnabled();
     return rootRef ??= (async () => {
       const path = await realpath(workspaceRoot);
       const stat = await lstat(path);
@@ -188,6 +175,41 @@ export function createWorkspaceFilePilot(options: WorkspaceFilePilotOptions) {
     }
     const canonical = await realpath(full);
     return { full: canonical, parentId: identity(await lstat(dirname(canonical))), path: relative(info.path, canonical).split(sep).join("/"), workspace: JSON.stringify([workspaceId, key(info.path), info.id]) };
+  }
+
+  async function read(path: string, guard: FilePilotGuard = {}) {
+    current(guard);
+    const t = await target(path);
+    const s = await boundedSnapshot(t.full);
+    const again = await target(path);
+    if (key(again.full) !== key(t.full) || again.parentId !== t.parentId || version(await lstat(again.full)) !== version(s.stat)) throw new Error("File changed while being read");
+    current(guard);
+    return redactSecrets(asText(s.bytes));
+  }
+  return { root, target, read };
+}
+
+/** Pins a workspace before use; returns only a bounded read function, no edit/approval capability. */
+export async function createGuardedWorkspaceReader(workspaceRoot: string) {
+  const paths = bindWorkspacePaths(workspaceRoot, "guarded-worker");
+  await paths.root();
+  return paths.read;
+}
+
+/**
+ * Default-off host boundary. Only read and prepare/commit a small existing-file edit.
+ * Approval and undo are trusted UI actions, not tools exposed to the model.
+ */
+export function createWorkspaceFilePilot(options: WorkspaceFilePilotOptions) {
+  const { enabled, workspaceId, now, effects } = options;
+  const workspaceRoot = resolve(options.workspaceRoot);
+  const checkpointDir = resolve(options.checkpointDir);
+  const approvals = new ActionApprovalStore<Prepared>(now);
+  const { root, target, read } = bindWorkspacePaths(workspaceRoot, workspaceId);
+
+  function assertEnabled() {
+    if (enabled !== true) throw new Error("Workspace file pilot is disabled");
+    if (typeof workspaceId !== "string" || !/^[\w.:-]{1,128}$/.test(workspaceId)) throw new Error("Invalid workspace identity");
   }
 
   async function checkpointRoot() {
@@ -255,13 +277,8 @@ export function createWorkspaceFilePilot(options: WorkspaceFilePilotOptions) {
 
   return {
     async read(path: string, guard: FilePilotGuard = {}) {
-      assertEnabled(); current(guard);
-      const t = await target(path);
-      const s = await boundedSnapshot(t.full);
-      const again = await target(path);
-      if (key(again.full) !== key(t.full) || again.parentId !== t.parentId || version(await lstat(again.full)) !== version(s.stat)) throw new Error("File changed while being read");
-      current(guard);
-      return redactSecrets(asText(s.bytes));
+      assertEnabled();
+      return read(path, guard);
     },
 
     async prepareEdit(scope: RunCallScope, edit: FileEditPlan, guard: FilePilotGuard = {}): Promise<FileEditPreview> {

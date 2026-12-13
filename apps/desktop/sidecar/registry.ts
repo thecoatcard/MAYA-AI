@@ -7,16 +7,18 @@ import { gmailTools } from "@coatcard/tools-gmail";
 import { githubTools } from "@coatcard/tools-github";
 import { notionTools } from "@coatcard/tools-notion";
 import { webTools } from "@coatcard/tools-web";
-import { makeAgentTools, makeCreateAgentTool, makeAskUserTool, makeDecideTool, makeExitPlanModeTool, makeMemoryTools, makeSkillTools, makeSpawnAgentTool } from "@coatcard/tools-agent";
+import { makeAgentTools, makeCreateAgentTool, makeAskUserTool, makeDecideTool, makeExitPlanModeTool, makeMemoryTools, makeSkillTools, makeSpawnAgentTool, type GuardedWorkerPolicy } from "@coatcard/tools-agent";
 import { ragTools } from "@coatcard/rag";
 import { ARTIFACT_TOOLS, recordArtifact } from "./artifacts.js";
 import type { McpManager } from "@coatcard/mcp";
 import { composioTools } from "./composio.js";
+import { guardedWorkersEnabled } from "./guarded-workers.js";
 
 export interface RegistryOptions {
   cwd: string;
   model: ModelProvider;
   permissions: Permissions;
+  guardedWorker?: GuardedWorkerPolicy;
   /** Test seam / override for the artifact recorder. */
   record?: (cwd: string, path: string) => Promise<void>;
   /** Extra/replacement base tools (tests). Defaults to the full production set. */
@@ -68,6 +70,11 @@ export function buildRegistry(o: RegistryOptions): ToolRegistry {
   if (o.agents) registry.add(makeCreateAgentTool({ agents: o.agents, modes: o.modes, tools: () => registry.list().map((t) => ({ name: t.name, risk: t.risk, description: t.description })) }));
   if (o.modes && !registry.get("exit_plan_mode")) registry.add(makeExitPlanModeTool({ modes: o.modes }));
   o.mcp?.bind(registry);
-  registry.add(makeSpawnAgentTool({ model: o.model, registry, permissions: o.permissions, cwd: o.cwd, agents: o.agents, skills: o.skills, onStep: o.onAgentStep }));
+  const guarded = guardedWorkersEnabled(o.env ?? process.env);
+  // Opted-in surfaces without a bound parent run (e.g. legacy Live Voice) never fall back to broad workers.
+  if (!guarded || o.guardedWorker) registry.add(makeSpawnAgentTool({
+    model: o.model, registry, permissions: o.permissions, cwd: o.cwd, agents: o.agents, skills: o.skills, onStep: o.onAgentStep,
+    ...(guarded ? { guardedWorker: o.guardedWorker } : {}),
+  }));
   return registry;
 }

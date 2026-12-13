@@ -8,6 +8,7 @@ import { DECISION_GUIDANCE, MEMORY_GUIDANCE } from "@coatcard/tools-agent";
 import * as ragApi from "@coatcard/rag";
 import { Rpc, parseLine, userError, type Deps } from "./rpc.js";
 import { buildRegistry } from "./registry.js";
+import { guardedWorkersEnabled, nativeGuardedWorker } from "./guarded-workers.js";
 import { buildChatFilePilotRegistry } from "./chat-file-pilot.js";
 import { toolInfos } from "./agents.js";
 import { McpManager } from "@coatcard/mcp";
@@ -60,11 +61,12 @@ const deps: Deps = {
   probes: realProbes(() => workspace.cwd),
   makeAgent({ ask, askUser, showPreview, cwd, modes, reviewPlan, checkpoints, executeTool, onText, onDelta, onTool, onToolStart, onToolEnd, onThought, onUsage, onTodos, onOutput, thinking, onAgentStep }) {
     const model = geminiPoolFromEnv();
+    const guardedWorker = guardedWorkersEnabled(process.env) ? nativeGuardedWorker(workspace, cwd) : undefined;
     const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd });
     const base = systemFor(cwd, modes);
     return new Agent({
       model,
-      tools: executeTool ? buildChatFilePilotRegistry() : buildRegistry({ cwd, model, permissions, scope, modes, memory: userMemory, skills, agents, mcp, onAgentStep }),
+      tools: executeTool ? buildChatFilePilotRegistry() : buildRegistry({ cwd, model, permissions, scope, modes, memory: userMemory, skills, agents, mcp, onAgentStep, guardedWorker }),
       permissions,
       checkpoints,
       executeTool,
@@ -84,11 +86,12 @@ const deps: Deps = {
   },
   makeTaskAgent({ taskId, ask, askUser, showPreview, reviewPlan, cwd, modes, checkpoints, onTool, onToolStart, onToolEnd, onText, onDelta, onTodos, onOutput, onAgentStep }) {
     const model = geminiPoolFromEnv();
+    const guardedWorker = guardedWorkersEnabled(process.env) ? nativeGuardedWorker(workspace, cwd) : undefined;
     const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd });
     const taskSystem = systemFor(cwd, modes, TASK_HINT);
     return new Agent({
       model,
-      tools: buildRegistry({ cwd, model, permissions, scope: () => `task-${taskId}`, modes, memory: userMemory, skills, agents, mcp, onAgentStep }),
+      tools: buildRegistry({ cwd, model, permissions, scope: () => `task-${taskId}`, modes, memory: userMemory, skills, agents, mcp, onAgentStep, guardedWorker }),
       permissions,
       checkpoints,
       // Rebuilt per model call (like chat) so memory and the mode note stay current while the task runs.

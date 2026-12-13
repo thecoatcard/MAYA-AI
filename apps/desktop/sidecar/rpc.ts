@@ -15,6 +15,7 @@ import { createVoiceFilePilot, voiceFilePilotEnabled } from "./voice-file-pilot.
 import type { LivePilotTools } from "@coatcard/voice";
 import type { FilePilotEffects } from "@coatcard/tools-fs";
 import { WorkspaceRunLedger } from "./workspace-run-ledger.js";
+import { guardedWorkerStatus } from "./guarded-workers.js";
 import type { AgentOptions } from "@coatcard/core";
 import { RagManager, type RagApi } from "./rag.js";
 import { redactSecrets, jobOutput, killJob, listJobsFor, onJobEvent, shutdownJobs } from "@coatcard/tools-fs";
@@ -255,6 +256,7 @@ const schemas = {
   "plan.reply": planReplySchema,
   "checkpoint.list": empty,
   "chat.filePilot.recovery": empty,
+  "agents.workerPolicy": empty,
   "chat.filePilot.undo": z.object({ id: z.string().min(1).max(100) }).strict(),
   "checkpoint.restore": z.object({ id: z.string().regex(/^[\w.-]{1,80}$/) }),
   "project.info": z.object({ refresh: z.boolean().optional() }),
@@ -1130,6 +1132,8 @@ export class Rpc {
         return { ok: true };
       case "checkpoint.list":
         return { checkpoints: await this.checkpoints.list() };
+      case "agents.workerPolicy":
+        return guardedWorkerStatus(this.env);
       case "chat.filePilot.recovery":
         return this.filePilotRecovery(cwd);
       case "chat.filePilot.undo": {
