@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useFilePilotRecovery } from "./useFilePilotRecovery.js";
 import type { Transport } from "../transport.js";
 import type { ChatItem, FilePilotReceipt, ImageRef, Perm, Todo } from "../lib/types.js";
 import { toWire, type PendingImage } from "../lib/images.js";
@@ -25,6 +26,7 @@ export interface UndoRequest { id: string; label: string; files: number; paths: 
 
 /** Conversation state: streaming assistant text, tool chips, todos, permission cards. */
 export function useChat(tp: Transport) {
+  const filePilotRecovery = useFilePilotRecovery(tp);
   const [items, setItems] = useState<ChatItem[]>([]);
   const [perms, setPerms] = useState<Perm[]>([]);
   const [filePilotReceipt, setFilePilotReceipt] = useState<FilePilotReceipt | null>(null);
@@ -160,6 +162,15 @@ export function useChat(tp: Transport) {
         break;
       }
       case "session": setSessionId(d?.id ?? null); setSessionTitle(d?.title ?? null); break;
+      case "sidecar.disconnected":
+        batcher.current?.cancel();
+        setBusy(false);
+        setPerms([]);
+        resetQuestions();
+        resetPlans();
+        setTurns((t) => reduceTurns(t, "sidecar.disconnected", {}));
+        setItems((p) => p.map((i) => (i.kind === "msg" && i.streaming ? { ...i, streaming: false } : i)));
+        break;
       case "chat.done":
         setBusy(false);
         setPerms((p) => (p.some((x) => x.revised) ? p.filter((x) => !x.revised) : p));
@@ -171,7 +182,7 @@ export function useChat(tp: Transport) {
         break;
       }
     }
-  }), [tp, notice]);
+  }), [tp, notice, resetQuestions, resetPlans]);
 
   /**
    * A message typed while a question is pending is sent as the free-text answer to the FIRST pending question when that
@@ -253,5 +264,5 @@ export function useChat(tp: Transport) {
 
   const firstUser = items.find((i) => i.kind === "msg" && i.role === "user");
   const title = sessionTitle || (firstUser?.kind === "msg" ? firstUser.text.replace(/\s+/g, " ").slice(0, 60) : "") || "New conversation";
-  return { items, turns, outputs, plans: plans.state, pendingPlan: plans.pending, replyPlan: plans.reply, perms, questions: questions.state, answerQuestion, pendingQuestion: pending, todos, busy, sessionId, title, send, regenerate, abort, reply, undoRequest, clearUndo, filePilotReceipt, undoFilePilot, previewPerm, revisePerm, addTranscript, reset, notice, setBusy };
+  return { items, turns, outputs, plans: plans.state, pendingPlan: plans.pending, replyPlan: plans.reply, perms, questions: questions.state, answerQuestion, pendingQuestion: pending, todos, busy, sessionId, title, send, regenerate, abort, reply, undoRequest, clearUndo, filePilotReceipt, undoFilePilot, filePilotRecovery, previewPerm, revisePerm, addTranscript, reset, notice, setBusy };
 }

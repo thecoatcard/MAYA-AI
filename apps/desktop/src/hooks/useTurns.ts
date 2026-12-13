@@ -24,6 +24,21 @@ const STATUSES = ["running", "done", "error", "denied"];
 export const isVoiceTurn = (id: string) => id === "voice" || id.startsWith("voice:");
 
 export function reduceTurns(state: TurnsState, ev: string, d: any, now = Date.now()): TurnsState {
+  if (ev === "sidecar.disconnected") {
+    let changed = false;
+    const next: TurnsState = {};
+    for (const [id, turn] of Object.entries(state)) {
+      const unfinished = !turn.done || turn.steps.some((step) => step.status === "running");
+      if (!unfinished) { next[id] = turn; continue; }
+      changed = true;
+      next[id] = {
+        ...turn, done: true, endedAt: turn.endedAt ?? now,
+        steps: turn.steps.map((step) => step.status === "running"
+          ? { ...step, status: "error", endedAt: step.endedAt ?? now, detail: "Interrupted; outcome unknown." } : step),
+      };
+    }
+    return changed ? next : state;
+  }
   if (ev === "chat.done") {
     let changed = false;
     const next: TurnsState = {};

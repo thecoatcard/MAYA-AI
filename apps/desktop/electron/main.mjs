@@ -79,19 +79,26 @@ function spawnSidecar() {
   const executable = app.isPackaged ? process.execPath : "node";
   const c = spawn(executable, ["--import", "tsx", "sidecar/server.ts"], {
     cwd: desktopDir,
-    env: { ...process.env, ...(app.isPackaged ? { ELECTRON_RUN_AS_NODE: "1" } : {}), COATCARD_USER_DATA: app.getPath("userData"), COATCARD_NATIVE_DESKTOP: "1" }, // recent-folders list lives there
+    env: { ...process.env, ...(app.isPackaged ? { ELECTRON_RUN_AS_NODE: "1" } : {}), COATCARD_USER_DATA: app.getPath("userData"), COATCARD_NATIVE_DESKTOP: "1", COATCARD_DESKTOP_DURABLE_PILOT: isDurablePilotLaunch ? "1" : "0" }, // recent-folders list lives there
     stdio: ["pipe", "pipe", "inherit"],
     windowsHide: true,
     shell: false,
   });
   child = c;
-  createInterface({ input: c.stdout }).on("line", emitLine);
+  createInterface({ input: c.stdout }).on("line", (line) => {
+    if (!isDurablePilotLaunch || child === c) emitLine(line); // discard stale replies from a retired sidecar
+  });
+  if (isDurablePilotLaunch && restarts > 0) c.once("spawn", () => {
+    if (child === c && !quitting) emitLine(JSON.stringify({ event: "sidecar.reconnected", data: {} }));
+  });
   pushSecrets(); // first line the sidecar reads: app-stored keys (override .env for the same names)
   c.stdin.on("error", () => {});
   c.on("error", (e) => emitError(`sidecar failed to start: ${e.message}`));
   c.on("exit", (code, sig) => {
-    if (child === c) child = null;
-    if (quitting) return;
+    const wasCurrent = child === c;
+    if (wasCurrent) child = null;
+    if (quitting || (isDurablePilotLaunch && !wasCurrent)) return;
+    if (isDurablePilotLaunch) emitLine(JSON.stringify({ event: "sidecar.disconnected", data: {} }));
     emitError(`sidecar exited (${sig ?? code})`);
     if (restarts++ < 3) setTimeout(() => !quitting && spawnSidecar(), 500);
     else emitError("sidecar restart limit reached; restart the app");
