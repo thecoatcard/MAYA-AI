@@ -83,6 +83,41 @@ describe("desktop Chat file pilot", () => {
     expect(await readFile(s.other, "utf8")).toBe("user edit\n");
   });
 
+  it("fails closed when a file changes after the card was displayed", async () => {
+    const s = await setup();
+    await s.call("chat.send", { text: "Edit the fixture" });
+    const req = await s.event("permission.request");
+    await writeFile(s.file, "user changed it\n");
+    await s.call("permission.reply", { id: req.id, decision: "allow" });
+    await s.event("chat.done");
+    expect(await readFile(s.file, "utf8")).toBe("user changed it\n");
+    expect(s.events.some((e) => e.name === "chat.filePilot.receipt")).toBe(false);
+  });
+
+  it("does not prompt or write while Chat is in plan mode", async () => {
+    const s = await setup();
+    await s.call("mode.set", { mode: "plan" });
+    await s.call("chat.send", { text: "Edit the fixture" });
+    await s.event("chat.done");
+    expect(await readFile(s.file, "utf8")).toBe("before\n");
+    expect(s.events.some((e) => e.name === "permission.request")).toBe(false);
+  });
+
+  it("does not supply the Chat pilot hook to the task fallback factory", async () => {
+    const s = await setup();
+    const created = await s.call("tasks.create", { prompt: "Edit the fixture" });
+    const task = created.result as { id?: string };
+    expect(task.id).toBeTruthy();
+    const started = await s.call("tasks.start", { id: task.id });
+    expect(started.error).toBeUndefined();
+    const req = await s.event("permission.request");
+    expect(s.handlers()?.executeTool).toBeUndefined();
+    expect(req.taskId).toBe(task.id);
+    expect(req.fileDiff).toBeUndefined();
+    await s.call("permission.reply", { id: req.id, decision: "deny" });
+    expect(await readFile(s.file, "utf8")).toBe("before\n");
+  });
+
   it("withdraws approval on abort with no mutation and rejects a late reply", async () => {
     const s = await setup();
     await s.call("chat.send", { text: "Edit the fixture" });

@@ -46,6 +46,7 @@ export class ChatFilePilot {
         const { path, offset, limit, line_numbers } = readSchema.parse(call.args);
         onRun();
         const source = await this.pilot.read(path, guard);
+        if (!offset && !limit && !line_numbers) return { status: "success", output: redactSecrets(source) };
         const lines = source.split(/\r?\n/);
         const start = (offset ?? 1) - 1;
         const slice = lines.slice(start, limit === undefined ? undefined : start + limit);
