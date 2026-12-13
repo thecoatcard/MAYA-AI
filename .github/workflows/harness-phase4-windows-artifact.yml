@@ -2,10 +2,12 @@ name: Harness Phase 4 Windows smoke (artifact only)
 on:
   push:
     branches: [review/harness-phase4-worker-boundaries]
+  create:
 permissions:
   contents: read
 jobs:
   windows-package-smoke:
+    if: github.ref == 'refs/heads/review/harness-phase4-worker-boundaries' && (github.event_name != 'create' || github.event.ref_type == 'branch')
     runs-on: windows-latest
     timeout-minutes: 30
     steps:

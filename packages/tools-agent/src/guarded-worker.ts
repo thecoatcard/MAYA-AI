@@ -59,7 +59,9 @@ export function runGuardedWorker(d: WorkerRun): Promise<string> {
     await d.gate.acquire(signal);
     try {
       signal.throwIfAborted();
-      const access = await d.policy.open(d.cwd, signal);
+      let access: GuardedWorkerScope;
+      try { access = await d.policy.open(d.cwd, signal); }
+      catch { throw new Error(STOPPED); }
       const check = () => { if (signal.aborted || !access.isCurrent()) throw new Error(STOPPED); };
       check();
       let def: AgentDetail | undefined;
@@ -106,9 +108,9 @@ export function runGuardedWorker(d: WorkerRun): Promise<string> {
             const output = await access.read(args.data.path, signal);
             check();
             return { status: "success", output: redactSecrets(output) };
-          } catch (error) {
+          } catch {
             if (signal.aborted || !access.isCurrent()) throw new Error(STOPPED);
-            return { status: "error", message: redactSecrets(error instanceof Error ? error.message : String(error)).slice(0, 450) };
+            return { status: "error", message: "Could not read a permitted workspace text file." };
           }
         },
         onTool: (tool, _args, status) => { try { d.onStep?.(name, tool === TOOL ? tool : "blocked_tool", status); } catch { /* diagnostics are not an authority */ } },
