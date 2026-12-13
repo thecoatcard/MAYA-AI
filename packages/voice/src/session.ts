@@ -100,6 +100,9 @@ export class LiveSession {
       if (this.closed) return false;
       const slot = this.picker.next();
       if (!slot) {
+        // Initial Start is user-visible. Try healthy fallbacks, but don't hide a provider
+        // failure behind the active-session cooldown; the user can explicitly retry.
+        if (!isReconnect) return false;
         const w = this.picker.waitMs();
         if (!Number.isFinite(w) || waited + w > maxWait) return false;
         await sleep(w);
