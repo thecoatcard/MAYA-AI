@@ -24,3 +24,4 @@ export * from "./errors.js";
 export * from "./agents.js";
 export * from "./agentGen.js";
 export { ToolExecutor, type ToolExecution } from "./tool-executor.js";
+export * from "./action-approval.js";

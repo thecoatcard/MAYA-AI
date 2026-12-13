@@ -335,3 +335,4 @@ export const fsTools: Tool[] = [
 ];
 
 void relative;
+export * from "./workspace-file-pilot.js";
