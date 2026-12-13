@@ -1,7 +1,8 @@
 import { z } from "zod";
 import type { Message, ModelProvider, Part, StreamDelta, ToolContext, ToolSpec, Usage } from "./types.js";
 import type { ToolRegistry } from "./registry.js";
-import { applyPatch, touchedPaths, type ApprovedBy, type Outcome, type Permissions } from "./permissions.js";
+import type { ApprovedBy, Permissions } from "./permissions.js";
+import { TOOL_DENIED_MESSAGE, ToolExecutor } from "./tool-executor.js";
 import { repairHistory } from "./repair.js";
 import { redactSecrets } from "./redact.js";
 import { compactHistory, type CompactionOptions } from "./compaction.js";
@@ -58,7 +59,6 @@ export interface AgentOptions {
 /** Tools that exist only while plan mode is active (not advertised and refused otherwise). */
 export const PLAN_ONLY_TOOLS: readonly string[] = ["exit_plan_mode"];
 
-const DENIED = "User denied this action.";
 /** Revision rounds per user turn that do not consume maxSteps; beyond this the model is told to stop and ask the user. */
 export const MAX_REVISIONS = 8;
 const reviseText = (scope: string, text: string) =>
@@ -89,7 +89,7 @@ export class Agent {
   readonly history: Message[] = [];
   todos: Todo[] = [];
   private ctrl?: AbortController;
-  private permLock: Promise<unknown> = Promise.resolve();
+  private readonly executor = new ToolExecutor();
   private truncated = new Set<string>();
   private revisions = 0;
   private revised = new Map<string, string>();
@@ -304,7 +304,7 @@ export class Agent {
     this.o.onToolStart?.(c.name, c.args, c.id);
     const part = await this.runCall1(c, ctx);
     const err = part.type === "result" && part.isError ? part.output : undefined;
-    const denied = part.type === "result" && part.isError && part.output === DENIED;
+    const denied = part.type === "result" && part.isError && part.output === TOOL_DENIED_MESSAGE;
     const rev = this.revised.get(c.id);
     this.revised.delete(c.id);
     const by = this.approved.get(c.id);
@@ -327,53 +327,29 @@ export class Agent {
       this.o.onTodos?.(this.todos);
       return { type: "result", id: c.id, name: c.name, output: `Todos updated (${this.todos.length}).` };
     }
-    const tool = tools.get(c.name);
-    if (!tool) return fail(`Unknown tool: ${c.name}`, "error");
-    const parsed = tool.schema.safeParse(c.args);
-    if (!parsed.success) return fail(`Invalid arguments: ${parsed.error.message}`, "error");
-    if (PLAN_ONLY_TOOLS.includes(tool.name) && permissions.modes?.get() !== "plan") return fail(`${tool.name} is only available in plan mode.`, "error");
-    // One permission prompt at a time, in call order, even while read-only tools run concurrently.
-    const gate = this.permLock.then(async () => {
-      let preview;
-      if (tool.preview && (permissions.needsApproval?.(tool, parsed.data, ctx) ?? true)) {
-        try { preview = await tool.preview(parsed.data, ctx); } catch { preview = undefined; }
-      }
-      return permissions.decide(tool, parsed.data, preview, ctx);
+    const outcome = await this.executor.execute(c, ctx, {
+      tools,
+      permissions,
+      blocked: (name) => PLAN_ONLY_TOOLS.includes(name) && permissions.modes?.get() !== "plan"
+        ? `${name} is only available in plan mode.` : undefined,
+      onStatus: (args, status) => this.o.onTool?.(c.name, args, status, c.id),
+      onWarning: (message) => this.o.onWarning?.(message),
     });
-    this.permLock = gate.catch(() => {});
-    const outcome: Outcome = await gate;
-    if (!outcome.allowed) {
-      if (outcome.blocked) return fail(outcome.blocked, "error");
-      if (outcome.revise) {
-        const n = ++this.revisions;
-        this.revised.set(c.id, outcome.revise.text);
-        // Not an error: the model must see this as the (non-failing) result of the call and carry on.
-        return { type: "result", id: c.id, name: c.name, output: n > MAX_REVISIONS ? reviseLimitText(outcome.revise.text) : reviseText(outcome.revise.scope, outcome.revise.text) };
-      }
-      return fail(DENIED, "denied");
-    }
-    let args = parsed.data;
-    let edited = "";
-    if (outcome.patch) {
-      const ap = applyPatch(tool, parsed.data, outcome.patch);
-      if (!ap.ok) return fail(ap.error, "error");
-      args = ap.args;
-      edited = `
-[Approved with the user's edits; final ${(tool.editable ?? []).filter((k) => (args as any)[k] !== undefined).map((k) => `${k}=${(args as any)[k]}`).join(", ")}.]`;
+    if (outcome.status === "revised") {
+      const n = ++this.revisions;
+      this.revised.set(c.id, outcome.feedback);
+      // Not an error: the model should carry on without running the call.
+      return { type: "result", id: c.id, name: c.name, output: n > MAX_REVISIONS
+        ? reviseLimitText(outcome.feedback) : reviseText(outcome.scope, outcome.feedback) };
     }
     if (outcome.approvedBy) this.approved.set(c.id, outcome.approvedBy);
+    if (outcome.status !== "success") return { type: "result", id: c.id, name: c.name, output: outcome.message, isError: true };
+    const edited = outcome.editedFields
+      ? `\n[Approved with the user's edits; final ${outcome.editedFields.join(", ")}.]` : "";
+    const checkpointNote = outcome.checkpointFailed
+      ? " [Warning: checkpoint capture failed; no undo is available for this change.]" : "";
     try {
-      const touched = ctx.checkpoint ? touchedPaths(tool, args, ctx) : [];
-      let checkpointNote = "";
-      if (touched.length) {
-        try { await ctx.checkpoint!(touched); }
-        catch {
-          checkpointNote = " [Warning: checkpoint capture failed; no undo is available for this change.]";
-          try { this.o.onWarning?.("Checkpoint capture failed; no undo is available for this change."); } catch { /* diagnostics must not prevent the approved tool from running */ }
-        }
-      }
-      this.o.onTool?.(c.name, args, "run", c.id);
-      return { type: "result", id: c.id, name: c.name, output: this.clip(c, await tool.run(args, ctx)) + edited + checkpointNote };
+      return { type: "result", id: c.id, name: c.name, output: this.clip(c, outcome.output) + edited + checkpointNote };
     } catch (e) {
       return fail(redactSecrets(e instanceof Error ? e.message : String(e)), "error");
     }
