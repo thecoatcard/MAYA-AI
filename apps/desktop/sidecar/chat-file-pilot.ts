@@ -24,11 +24,13 @@ export function chatFilePilotEnabled(env: NodeJS.ProcessEnv): boolean {
 }
 
 interface Host {
+  surface?: "Chat" | "Voice";
   root: string;
   userData: string;
   runId(): string | undefined;
   isCurrentWorkspace(root: string): boolean;
   canEdit(): boolean;
+  modeRevision(): number;
   ask(diff: FilePilotDiff, expiresAt: number): Promise<boolean>;
   receipt(receipt: FilePilotReceipt): void;
 }
@@ -47,9 +49,11 @@ export class ChatFilePilot {
   readonly execute: Execute = async (call, ctx, onRun): Promise<ToolExecution> => {
     if (call.name !== "read_file" && call.name !== "edit_file") return { status: "error", message: "Tool unavailable in the workspace pilot." };
     const active = this.host.runId();
-    if (!active || ctx.cwd !== this.host.root) return { status: "error", message: "No active Chat run in this workspace." };
+    const surface = this.host.surface ?? "Chat";
+    if (!active || ctx.cwd !== this.host.root) return { status: "error", message: "No active " + surface + " run in this workspace." };
+    const mode = this.host.modeRevision();
     const current = () => this.host.isCurrentWorkspace(this.host.root) && this.host.runId() === active;
-    const guard = { signal: ctx.signal, isCurrent: () => current() && (call.name !== "edit_file" || this.host.canEdit()) };
+    const guard = { signal: ctx.signal, isCurrent: () => current() && (call.name !== "edit_file" || (this.host.canEdit() && this.host.modeRevision() === mode)) };
     try {
       if (call.name === "read_file") {
         const { path, offset, limit, line_numbers } = readSchema.parse(call.args);
@@ -74,7 +78,7 @@ export class ChatFilePilot {
       }
       if (!await this.host.ask(diff, draft.expiresAt)) return { status: "denied", message: "User denied this action." };
       ctx.signal?.throwIfAborted();
-      if (!guard.isCurrent()) return { status: "error", message: "This Chat run or its permission mode changed. Request a fresh edit." };
+      if (!guard.isCurrent()) return { status: "error", message: "This " + surface + " run or its permission mode changed. Request a fresh edit." };
       const proof = { id: draft.id, digest: draft.digest };
       await this.pilot.approve(scope, proof);
       onRun();
@@ -88,6 +92,7 @@ export class ChatFilePilot {
 
   cancelRun(id: string): void { this.pilot.cancelRun(id); }
   undo(id: string) {
-    return this.pilot.undo(id, { isCurrent: () => this.host.isCurrentWorkspace(this.host.root) && this.host.canEdit() });
+    const mode = this.host.modeRevision();
+    return this.pilot.undo(id, { isCurrent: () => this.host.isCurrentWorkspace(this.host.root) && this.host.canEdit() && this.host.modeRevision() === mode });
   }
 }

@@ -103,7 +103,7 @@ const deps: Deps = {
       onTodos,
     });
   },
-  async startVoice({ ask, askUser, events, cwd, modes }) {
+  async startVoice({ ask, askUser, events, cwd, modes, pilotTools }) {
     const { LiveSession, liveOptionsFromEnv } = await import("@coatcard/voice");
     const model = geminiPoolFromEnv();
     // Apply the selected mode. Calls that need approval still use an on-screen card.
@@ -111,7 +111,8 @@ const deps: Deps = {
     return LiveSession.start({
       ...liveOptionsFromEnv(),
       system: systemFor(cwd, modes)(),
-      tools: buildRegistry({ cwd, model, permissions, scope, modes, memory: userMemory, skills, agents, mcp }),
+      tools: pilotTools?.tools ?? buildRegistry({ cwd, model, permissions, scope, modes, memory: userMemory, skills, agents, mcp }),
+      ...(pilotTools ? { pilotTools } : {}),
       permissions,
       ctx: { cwd, ask: askUser },
       events,
