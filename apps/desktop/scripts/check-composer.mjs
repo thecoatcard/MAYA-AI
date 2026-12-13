@@ -156,15 +156,20 @@ try {
   await clear();
   await type("hello /re"); check((await menu()) === null, "/ not at the start does not open the popup"); await clear();
 
-  // built-in commands: no model message, notice instead; /undo confirms
+  // built-in commands: no model message, notice instead; retired commands stay local
   await type("/mode plan"); await key("Enter"); await sleep(400);
   check(await run(`![...document.querySelectorAll('.msg.user')].some(e=>/\\/mode/.test(e.textContent))`), "/mode plan is not shown as a user message");
   check(await run(`[...document.querySelectorAll('.notice')].some(e=>/Mode: plan/.test(e.textContent))`), "/mode plan shows a system notice");
+  for (const command of ["/undo", "/checkpoints"]) {
+    await type(command);
+    check(!(await menu())?.rows.some(row => row.trim().startsWith(command)), command + " is not suggested");
+    await key("Enter"); await sleep(400);
+    check(await run(`!document.querySelector('[role=alertdialog]') && ![...document.querySelectorAll('.msg.user')].some(e=>e.textContent.trim()===${JSON.stringify(command)}) && [...document.querySelectorAll('.notice')].some(e=>e.textContent.includes('Agent file Undo is no longer available'))`), command + " stays local without restore dialog");
+  }
+
   await type("/undo");
-  m = await menu(); check(m?.kind === "slash", "/undo shows the popup");
-  await key("Enter"); await sleep(400);
-  check(await run(`!!document.querySelector('[role=alertdialog]')`), "/undo opens the confirm dialog");
-  await run(`[...document.querySelectorAll('[role=alertdialog] button')].find(b=>/Cancel/.test(b.textContent)).click()`); await sleep(200);
+  await run(`document.querySelector('[aria-label="Run as task"]').click()`); await sleep(200);
+  check(await val() === "" && await run(`!document.querySelector('[role=alertdialog]') && [...document.querySelectorAll('.notice')].filter(e=>e.textContent.includes('Agent file Undo is no longer available')).length===3`), "Run as task retires /undo locally");
 
   // 3. send with mentions: chips while composing and after sending
   await focus();

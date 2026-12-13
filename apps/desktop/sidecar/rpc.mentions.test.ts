@@ -53,7 +53,7 @@ describe("suggest.* / commands.expand RPC", () => {
     s.w(".coatcard/commands/frontend/component.md", "---\ndescription: New component\nargument-hint: <name>\n---\nMake $1");
     const r = await s.call("suggest.commands", { query: "" });
     const names = r.items.map((i: any) => i.name);
-    expect(names).toEqual(expect.arrayContaining(["mode", "undo", "clear", "frontend:component"]));
+    expect(names).toEqual(expect.arrayContaining(["mode", "clear", "frontend:component"]));
     expect(names).not.toContain("memory");
     expect(r.items.find((i: any) => i.name === "frontend:component")).toMatchObject({ kind: "command", description: "New component", argumentHint: "<name>", source: "project" });
     const f = await s.call("suggest.commands", { query: "comp" });
@@ -104,10 +104,13 @@ describe("chat.send with mentions and slash commands", () => {
     expect(r2.command.ok).toBe(false);
     expect(s.modes.get()).toBe("plan");
   });
-  it("/undo never restores by itself", async () => {
+  it("does not expose or forward discontinued file recovery commands", async () => {
     const s = setup();
-    const r = await s.call("chat.send", { text: "/undo" });
-    expect(r.command).toMatchObject({ name: "undo", ok: false });
+    for (const name of ["undo", "checkpoints"]) {
+      const r = await s.call("chat.send", { text: "/" + name });
+      expect(r.command).toMatchObject({ name, ok: false, message: "This command is no longer available." });
+    }
+    expect(s.sent).toHaveLength(0);
   });
   it("custom command runs as a prompt; unknown /x passes through as text", async () => {
     const s = setup();

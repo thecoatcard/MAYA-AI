@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  HIST_START, applySuggestion, extractMentions, findMention, findSlash, findTrigger, formatMention, historyStep, insertMention, isDesktopCommand,
+  HIST_START, applySuggestion, extractMentions, findMention, findSlash, findTrigger, formatMention, historyStep, insertMention, isDesktopCommand, isRetiredDesktopCommand,
   parseSlashText, removeMention, slashHintName, stripAttachments, userHistory, workspaceRelative,
 } from "./mentions.js";
 
@@ -203,4 +203,14 @@ describe("history navigation", () => {
   it("userHistory strips expansion, blanks and consecutive duplicates", () => {
     expect(userHistory(["a", "a", "  ", "b\n\n<attached-context>x", "a"])).toEqual(["a", "b", "a"]);
   });
+});
+
+it("retires only the exact file Undo and checkpoints commands", () => {
+  for (const text of ["/undo", "  /UnDo arg", "/checkpoints", "/CHECKPOINTS latest"]) {
+    expect(isRetiredDesktopCommand(text)).toBe(true);
+    expect(isDesktopCommand(text)).toBe(false);
+  }
+  for (const text of ["/undo-note", "explain /undo", "/mode plan", "undo my typing"]) {
+    expect(isRetiredDesktopCommand(text)).toBe(false);
+  }
 });

@@ -6,7 +6,7 @@ import { useMotionPref } from "../hooks/useMotion.js";
 import { observesPlayback, trackComposerPlayback, voiceComposerState } from "../lib/voiceComposerState.js";
 import { useSuggest } from "../hooks/useSuggest.js";
 import { useTransport } from "../hooks/useTransport.js";
-import { HIST_START, historyStep, insertMention, workspaceRelative, formatMention, type Edit, type HistState } from "../lib/mentions.js";
+import { HIST_START, historyStep, insertMention, isRetiredDesktopCommand, RETIRED_FILE_UNDO_NOTICE, workspaceRelative, formatMention, type Edit, type HistState } from "../lib/mentions.js";
 import { PATH_DRAG_TYPE } from "../lib/dragPath.js";
 import { ArrowUpIcon, BrainIcon, PaperclipIcon, StopIcon, TasksIcon, WaveformIcon } from "./Icons.js";
 import { ImageTray } from "./Images.js";
@@ -30,7 +30,7 @@ interface Props {
   onNotice: (text: string) => void;
   /** Earlier messages the user typed, oldest first: Up arrow in an empty box recalls them. */
   history?: string[];
-  /** Mode / jobs / undo group, rendered inside the composer toolbar. */ toolbar?: ReactNode; /** Shift+Tab inside the box */ onCycleMode?: () => void;
+  /** Mode / jobs group, rendered inside the composer toolbar. */ toolbar?: ReactNode; /** Shift+Tab inside the box */ onCycleMode?: () => void;
 }
 
 export function Composer(p: Props) {
@@ -103,8 +103,14 @@ export function Composer(p: Props) {
     if (!text) return tray.items.some((i) => !i.error) ? "" : null; // pictures alone are a valid message
     return files.length ? `${files.map((f) => `Attached file ${f.name}:\n\`\`\`\n${f.text}\n\`\`\``).join("\n\n")}\n\n${text}` : text;
   };
-  const send = () => { const t = compose(); if (t === null || (p.busy && !p.answering)) return; const imgs = okImages(tray.items); p.onSend(t, thinking, imgs); hist.current = HIST_START; p.onChange(""); setFiles([]); tray.clear(true); };
-  const task = () => { const t = compose(); if (!t) return; p.onRunTask(t, okImages(tray.items)); p.onChange(""); setFiles([]); tray.clear(true); };
+  const retireCommand = () => {
+    if (!isRetiredDesktopCommand(p.value)) return false;
+    p.onNotice(RETIRED_FILE_UNDO_NOTICE);
+    p.onChange("");
+    return true;
+  };
+  const send = () => { if (retireCommand()) return; const t = compose(); if (t === null || (p.busy && !p.answering)) return; const imgs = okImages(tray.items); p.onSend(t, thinking, imgs); hist.current = HIST_START; p.onChange(""); setFiles([]); tray.clear(true); };
+  const task = () => { if (retireCommand()) return; const t = compose(); if (!t) return; p.onRunTask(t, okImages(tray.items)); p.onChange(""); setFiles([]); tray.clear(true); };
 
   const attach = async (list: FileList | null) => {
     for (const f of Array.from(list ?? [])) {

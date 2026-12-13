@@ -50,13 +50,13 @@ const PAGE_RESET: Record<Exclude<Page, "chat">, () => void> = { tasks: tasksLazy
 
 /** The editor area: the page of the active activity. */
 function EditorContent() {
-  const { chat, mode, jobs, checkpoints, voice, ws, taskStore, taskInbox } = useApp();
+  const { chat, mode, jobs, voice, ws, taskStore, taskInbox } = useApp();
   const wb = useWorkbench();
   return (
     <>
       <KeepMounted active={wb.page === "chat"} className="editor-chat">
         <ErrorBoundary scope="page" name="Chat">
-        <ChatView chat={chat} mode={mode} jobs={jobs} checkpoints={checkpoints} workspaceName={ws.workspace?.name} onManage={wb.openWorkspace} onNewConversation={wb.newConversation} hidden={wb.page !== "chat"}
+        <ChatView chat={chat} mode={mode} jobs={jobs} workspaceName={ws.workspace?.name} onManage={wb.openWorkspace} onNewConversation={wb.newConversation} hidden={wb.page !== "chat"}
           voiceOn={voice.voiceOn} voiceLive={voice.live} voiceMicActive={voice.micActive} voiceStatus={voice.status} onToggleVoice={() => void voice.toggleVoice()} muted={voice.muted} onToggleMute={voice.toggleMute} onRunTask={wb.runTask} />
         </ErrorBoundary>
       </KeepMounted>

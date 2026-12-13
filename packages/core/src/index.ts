@@ -11,7 +11,6 @@ export * from "./repair.js";
 export * from "./prompt.js";
 export * from "./modes.js";
 export * from "./rules.js";
-export * from "./checkpoints.js";
 export * from "./project.js";
 export * from "./frontmatter.js";
 export * from "./trust.js";

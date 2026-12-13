@@ -20,21 +20,7 @@ const mk = (allow: boolean) =>
 describe("agent loop", () => {
   it("runs a permitted tool and finishes", async () => expect(await mk(true).send("x")).toBe("done:got hi"));
   it("reports denial to the model", async () => expect(await mk(false).send("x")).toBe("done:User denied this action."));
-  it("surfaces checkpoint failure but still runs the approved write", async () => {
-    const warnings: string[] = [];
-    let n = 0;
-    const model: ModelProvider = { generate: async ({ messages }) => {
-      if (n++ === 0) return { role: "model", parts: [{ type: "call", id: "w", name: "echo", args: { s: "write" } }] };
-      const result = messages.at(-1)!.parts[0] as any;
-      expect(result.output).toContain("got write");
-      expect(result.output).toContain("no undo is available");
-      return { role: "model", parts: [{ type: "text", text: "done" }] };
-    } };
-    const write: Tool = { ...echo, touches: () => ["file.txt"] };
-    const a = new Agent({ model, tools: new ToolRegistry([write]), permissions: new Permissions(async () => "allow"), system: "", ctx: { cwd: ".", checkpoint: async () => { throw Error("disk failed"); } }, onWarning: (w) => { warnings.push(w); throw Error("host callback failed"); } });
-    expect(await a.send("x")).toBe("done");
-    expect(warnings).toEqual(["Checkpoint capture failed; no undo is available for this change."]);
-  });
+
 });
 
 describe("agent streaming", () => {

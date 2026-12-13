@@ -43,7 +43,7 @@ function setup(o: { cwd?: string; calls?: Record<string, { name: string; args: a
       const key = h.taskId;
       return new Agent({
         model: script(o.calls?.[key] ?? o.calls?.["*"] ?? [], o.gates?.[key] ?? o.gates?.["*"]), tools: new ToolRegistry([writeTool(h.cwd), makeExitPlanModeTool({ modes: h.modes })]), permissions, system: "", compaction: false,
-        ctx: { cwd: h.cwd, reviewPlan: h.reviewPlan }, checkpoints: h.checkpoints, onToolEnd: h.onToolEnd, onToolStart: h.onToolStart, onTool: h.onTool,
+        ctx: { cwd: h.cwd, reviewPlan: h.reviewPlan }, onToolEnd: h.onToolEnd, onToolStart: h.onToolStart, onTool: h.onTool,
       });
     },
     startVoice: async () => ({ sendAudio() {}, sendText() {}, close: vi.fn() }),

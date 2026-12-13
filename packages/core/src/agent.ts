@@ -1,11 +1,10 @@
 import { z } from "zod";
 import type { Message, ModelProvider, Part, StreamDelta, ToolContext, ToolSpec, Usage } from "./types.js";
 import type { ToolRegistry } from "./registry.js";
-import { applyPatch, touchedPaths, type ApprovedBy, type Outcome, type Permissions } from "./permissions.js";
+import { applyPatch, type ApprovedBy, type Outcome, type Permissions } from "./permissions.js";
 import { repairHistory } from "./repair.js";
 import { redactSecrets } from "./redact.js";
 import { compactHistory, type CompactionOptions } from "./compaction.js";
-import type { CheckpointStore } from "./checkpoints.js";
 import { isSmallTalk, looksComplex, truncateOutput } from "./prompt.js";
 import { forModel, type ImagePart } from "./images.js";
 
@@ -29,8 +28,6 @@ export interface AgentOptions {
   onToolStart?: (name: string, args: unknown, callId: string) => void;
   /** A tool call finished (ok, failed, or denied). `ms` includes any wait for permission. */
   onToolEnd?: (name: string, args: unknown, info: { ok: boolean; ms: number; error?: string; denied?: boolean; revised?: boolean; feedback?: string; approvedBy?: ApprovedBy }, callId?: string) => void;
-  /** Non-fatal operational warnings, such as unavailable undo snapshots. */
-  onWarning?: (message: string) => void;
   /** Thought summary of the current model reply: cumulative text so far; final=true once with the complete text. */
   onThought?: (text: string, final: boolean) => void;
   /** Called once per model reply (after its text/thought callbacks) with token usage ({} if unreported), the model call's duration and its time-to-first-token. */
@@ -51,8 +48,6 @@ export interface AgentOptions {
   autoThinking?: boolean;
   /** Send no tool schemas for bare greetings in a tool-free conversation (default true). */
   fastPath?: boolean;
-  /** Snapshot files before a file-modifying tool runs (one checkpoint per send()); sub-agents inherit it through ctx.checkpoint. */
-  checkpoints?: CheckpointStore;
 }
 
 /** Tools that exist only while plan mode is active (not advertised and refused otherwise). */
@@ -107,11 +102,6 @@ export class Agent {
     const ctrl = (this.ctrl = new AbortController());
     const signal = this.o.ctx.signal ? AbortSignal.any([this.o.ctx.signal, ctrl.signal]) : ctrl.signal;
     const ctx: ToolContext = { ...this.o.ctx, signal };
-    const cps = this.o.checkpoints;
-    if (cps) {
-      const turn = cps.begin(text);
-      ctx.checkpoint = (paths) => turn.snapshot(paths);
-    }
     const check = () => {
       if (signal.aborted) throw new Error("Aborted");
     };
@@ -363,17 +353,8 @@ export class Agent {
     }
     if (outcome.approvedBy) this.approved.set(c.id, outcome.approvedBy);
     try {
-      const touched = ctx.checkpoint ? touchedPaths(tool, args, ctx) : [];
-      let checkpointNote = "";
-      if (touched.length) {
-        try { await ctx.checkpoint!(touched); }
-        catch {
-          checkpointNote = " [Warning: checkpoint capture failed; no undo is available for this change.]";
-          try { this.o.onWarning?.("Checkpoint capture failed; no undo is available for this change."); } catch { /* diagnostics must not prevent the approved tool from running */ }
-        }
-      }
       this.o.onTool?.(c.name, args, "run", c.id);
-      return { type: "result", id: c.id, name: c.name, output: this.clip(c, await tool.run(args, ctx)) + edited + checkpointNote };
+      return { type: "result", id: c.id, name: c.name, output: this.clip(c, await tool.run(args, ctx)) + edited };
     } catch (e) {
       return fail(redactSecrets(e instanceof Error ? e.message : String(e)), "error");
     }

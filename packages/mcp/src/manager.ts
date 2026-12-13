@@ -347,7 +347,6 @@ export class McpManager {
           risk: t.readOnly ? "read" : "external",
           schema: z.record(z.string(), z.unknown()),
           jsonSchema,
-          undoable: false,
           touches: () => [],
           run: (args: Record<string, unknown>, ctx) => this.call(server, orig, args ?? {}, ctx.signal, maxOut),
         } as Tool);

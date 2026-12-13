@@ -83,11 +83,10 @@ Force local with `COATCARD_EMBED_PROVIDER=local` (or `gemini` / `none`) in `.env
 Search excerpts returned to the assistant still become part of its model context. CPU is enough for local embeddings (~1 GB RAM).
 Details: `packages/rag/README.md`.
 
-## Permission modes, plan mode, undo
+## Permission modes and plan mode
 `/mode [manual|auto-edit|allow-all|plan]` (no argument, or Shift+Tab at the prompt, cycles manual -> auto-edit -> plan); the prompt shows the mode (`[auto-edit] >`). The mode is saved per folder in `.coatcard/settings.json` (never `allow-all`).
 - `manual` (default) lets reads run and asks for writes and commands. `auto-edit` auto-approves edits inside the folder and read-only commands such as `git status`. `allow-all` auto-approves every tool call, including MCP tools, external actions and destructive commands, after you type `YES` for the session. In `plan`, the model can read, ask questions and propose a plan. It cannot run writes.
 - At a command prompt, `(p)refix "git diff" always` remembers a 1-2 word command prefix for this folder (`.coatcard/permissions.json`); it never covers chained commands or destructive ones.
-- Before each turn that modifies files, the old contents are snapshotted in `.coatcard/checkpoints/` (last 50, 100 MB, files over 5 MB binary / secrets / outside the folder are skipped). `/checkpoints` lists them, `/undo` restores the latest (asks first). `/project` shows the git/package context the model gets.
 - Persistent memory (global per user, `~/.coatcard/memory.json`, max 200 notes): say "remember ..." and the model calls `remember`; `/memory` lists, `/memory add <text>`, `/memory forget <id|text>`. Secrets (passwords, keys, tokens) are refused. Notes are shown to the model as data, never as instructions.
 
 ## Skills
