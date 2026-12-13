@@ -22,6 +22,11 @@ describe("composer voice labels", () => {
     expect(view(input, true).state).toBe(state);
   });
 
+  it("keeps connecting and fallback status independent of provider or model names", () => {
+    expect(view({ status: "connecting", live: false }).label).toBe("Connecting to Live Voice…");
+    expect(view({ status: "reconnecting main -> fallback" }).label).toBe("Reconnecting to Live Voice…");
+  });
+
   it("does not confuse stale speaking events, mic activity, or missing playback with assistant speech", () => {
     expect(observesPlayback({ ...active, status: "speaking" })).toBe(true);
     expect(view({ status: "speaking" }).state).toBe("listening");

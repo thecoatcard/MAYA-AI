@@ -26,6 +26,7 @@ import { useImageTray } from "../hooks/useImageTray.js";
 import { MAX_IMAGES, okImages } from "../lib/images.js";
 import { appendToDraft, registerComposerInsert } from "../lib/composerBus.js";
 import { createModeParams, effectiveMode, taskModeLabel, taskModeLine } from "../lib/taskMode.js";
+import { TaskHelperPreview } from "../components/TaskHelperPreview.js";
 import { PageToolbar } from "../components/PageToolbar.js";
 import { Badge, Banner, EmptyState, Skeleton, Tag } from "../ui/index.js";
 
@@ -65,6 +66,7 @@ function Elapsed({ t }: { t: Task }) {
 
 function Composer({ store, onCreated, running, globalMode }: { store: TasksStore; onCreated: (id: string) => void; running: number; globalMode: Mode }) {
   const [prompt, setPrompt] = useState("");
+  const [helperDraft, setHelperDraft] = useState(0);
   const [title, setTitle] = useState("");
   const [showTitle, setShowTitle] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -112,7 +114,7 @@ function Composer({ store, onCreated, running, globalMode }: { store: TasksStore
     if (r.warnings?.length) setWarnings(r.warnings);
     if (r.task) { onCreated(r.task.id); }
     if (r.error) setErr(r.error);
-    if (r.task || !r.error) { setPrompt(""); setTitle(""); setShowTitle(false); setFiles([]); tray.clear(); setPicked(null); setConfirmed(false); }
+    if (r.task || !r.error) { setHelperDraft((rev) => rev + 1); setPrompt(""); setTitle(""); setShowTitle(false); setFiles([]); tray.clear(); setPicked(null); setConfirmed(false); }
   };
   const pickAny = async (list: FileList | null) => {
     const all = Array.from(list ?? []);
@@ -163,6 +165,7 @@ function Composer({ store, onCreated, running, globalMode }: { store: TasksStore
         <span className="muted small grow">Enter starts. Shift+Enter adds a line. {running}/{MAX_RUNNING} active{full ? ". New tasks wait until one finishes." : "."}</span>
         <button type="button" className="btn primary" disabled={(!prompt.trim() && !okImages(tray.items).length) || busy} onClick={() => void submit()}>{busy ? "Starting..." : "Start"}</button>
       </div>
+      <TaskHelperPreview key={helperDraft} />
       <input ref={imgInput} type="file" multiple hidden onChange={(e) => { void pickAny(e.target.files); }} />
       {err && <p className="inline-err" role="alert"><AlertIcon size={14} /> {err}</p>}
       {warnings.length > 0 && <ul className="tc-warnings" aria-label="Mention warnings">{warnings.map((w, i) => <li key={i} className="notice" role="alert"><AlertIcon size={14} />{w}</li>)}</ul>}

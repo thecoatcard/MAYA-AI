@@ -1,5 +1,6 @@
 import { useMemo, useRef, useState } from "react";
 import { userHistory } from "../lib/mentions.js";
+import { chooseEverydayStarter } from "../lib/everydayStarters.js";
 import type { useChat } from "../hooks/useChat.js";
 import type { useMode } from "../hooks/useMode.js";
 import type { useJobs } from "../hooks/useJobs.js";
@@ -32,6 +33,15 @@ interface Props {
 
 export function ChatView({ chat, mode, jobs, workspaceName, onManage, onNewConversation, voiceOn, voiceLive, voiceMicActive, voiceStatus, onToggleVoice, muted, onToggleMute, onRunTask, hidden = false }: Props) {
   const [draft, setDraft] = useState("");
+  const composerDock = useRef<HTMLDivElement>(null);
+  const pickStarter = (id: string) => {
+    if (draft.length > 0) return;
+    setDraft((current) => {
+      const choice = chooseEverydayStarter(id, current);
+      return choice.status === "filled" ? choice.draft : current;
+    });
+    composerDock.current?.querySelector<HTMLTextAreaElement>(".composer textarea")?.focus();
+  };
   const history = useMemo(() => userHistory(chat.items.flatMap((i) => (i.kind === "msg" && i.role === "user" && i.via !== "voice" ? [i.text] : []))), [chat.items]);
   // While hidden the thread renders the last visible snapshot, so streaming does not re-render a display:none list.
   const snap = useRef({ items: chat.items, turns: chat.turns, questions: chat.questions });
@@ -49,8 +59,8 @@ export function ChatView({ chat, mode, jobs, workspaceName, onManage, onNewConve
     <OutputsContext.Provider value={chat.outputs}>
       <section className="chat" aria-label="Chat" data-mode={mode.mode}>
         <PageToolbar title={chat.title} actions={<><span className="mode" aria-label="Mode">{voiceOn ? "Voice" : "Text"}</span><Button variant="primary" size="sm" onClick={onNewConversation}><PlusIcon size={16} /> New conversation</Button></>} />
-        {empty ? <EmptyState onPick={(t) => setDraft(t)} workspaceName={workspaceName} onManage={onManage} /> : <MessageList items={shown.items} turns={shown.turns} busy={chat.busy} onRegenerate={chat.regenerate} questions={shown.questions} onAnswerQuestion={chat.answerQuestion} />}
-        <div className="dock">
+        {empty ? <EmptyState onPick={pickStarter} hasDraft={draft.length > 0} workspaceName={workspaceName} onManage={onManage} /> : <MessageList items={shown.items} turns={shown.turns} busy={chat.busy} onRegenerate={chat.regenerate} questions={shown.questions} onAnswerQuestion={chat.answerQuestion} />}
+        <div className="dock" ref={composerDock}>
           {interrupts && (
             <div className="dock-blocks approval-dock" role="region" aria-label="Pending decisions" tabIndex={0}>
               {plan && <PlanCard key={plan.req.id} entry={plan} onReply={chat.replyPlan} onOpenPanel={() => revealPanel("rightPanel", "plan")} />}

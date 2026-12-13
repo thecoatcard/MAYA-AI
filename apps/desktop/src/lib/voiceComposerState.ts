@@ -12,8 +12,8 @@ export const observesPlayback = (voice: VoiceComposerSource) => voice.voiceOn &&
 
 /** The hook's "speaking" signal is a received packet, not proof audio is still playing. */
 export function voiceComposerState(voice: VoiceComposerSource, observedPlayback: boolean) {
-  if (voice.status.startsWith("reconnecting") && voice.voiceOn) return { state: "reconnecting", label: "Voice reconnecting" } as const;
-  if (voice.status === "connecting" || (voice.voiceOn && !voice.live)) return { state: "connecting", label: "Voice connecting" } as const;
+  if (voice.status.startsWith("reconnecting") && voice.voiceOn) return { state: "reconnecting", label: "Reconnecting to Live Voice…" } as const;
+  if (voice.status === "connecting" || (voice.voiceOn && !voice.live)) return { state: "connecting", label: "Connecting to Live Voice…" } as const;
   if (!voice.voiceOn || !voice.live) {
     if (voice.status === "unavailable") return { state: "unavailable", label: "Voice unavailable" } as const;
     if (voice.status === "disconnected") return { state: "disconnected", label: "Voice disconnected" } as const;

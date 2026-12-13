@@ -30,7 +30,7 @@ export function createExtensionsMock(emit: Emit, later: (ms: number, fn: () => v
     { name: "legacy-helper", description: "Imported from a .claude skills folder.", source: "user-claude", scope: "user", status: "shadowed", shadowedBy: "pdf-summarizer (user)", reason: "Another skill with the same name wins.", flags: ["compat-source", "uses-claude-features"], warnings: [], unsupported: ["hooks"], body: "# Legacy helper\n" },
     { name: "broken-skill", description: "", source: "project-claude", scope: "project", status: "broken", reason: "SKILL.md has no description.", flags: ["compat-source"], warnings: [], unsupported: [], body: "" },
   ];
-  const sInfo = (s: MSkill) => { const { body, pinned, userDisabled, ...rest } = s; return { ...rest, dir: `${s.scope === "project" ? ".coatcard" : "~/.coatcard"}/skills/${s.name}`, file: `${s.name}/SKILL.md`, sizeBytes: body.length, sha256: fakeSha(s.name + body) }; };
+  const sInfo = (s: MSkill) => { const { body, pinned, userDisabled, ...rest } = s; return { ...rest, userInvocable: true, dir: `${s.scope === "project" ? ".coatcard" : "~/.coatcard"}/skills/${s.name}`, file: `${s.name}/SKILL.md`, sizeBytes: body.length, sha256: fakeSha(s.name + body) }; };
   const findSkill = (name: string, source?: string) => { const s = skills.find((x) => x.name === name && (!source || x.source === source)); if (!s) throw new Error(`No skill named ${name}.`); return s; };
 
   /* ---------------- MCP ---------------- */
