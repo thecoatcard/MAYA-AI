@@ -239,6 +239,10 @@ export class WorkspaceRunLedger {
       if (bytesWritten !== data.length) throw new Error("Incomplete run-ledger write.");
       await file.sync();
       if (!priorId) await syncDir(claim.loc.dir);
+      const written = await readSmall(claim.loc.log, MAX_BYTES);
+      if (!written || written.id !== id || Buffer.byteLength(written.value) !== stat.size + data.length
+          || !written.value.endsWith(data.toString("utf8"))) throw new Error("Synced run-ledger record could not be verified.");
+      await this.assertOwner(claim);
       return id;
     } finally { await file.close(); }
   }

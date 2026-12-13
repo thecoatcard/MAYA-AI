@@ -3,7 +3,7 @@ import { appendFile, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, wri
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { WorkspaceRunLedger, type WorkspaceRunIntent } from "./workspace-run-ledger.js";
+import { MAX_WORKSPACE_RUN_ENTRIES, WorkspaceRunLedger, type WorkspaceRunIntent } from "./workspace-run-ledger.js";
 
 const rootDirs: string[] = [];
 afterEach(async () => { for (const dir of rootDirs.splice(0)) await rm(dir, { force: true, recursive: true }); });
@@ -152,6 +152,27 @@ describe("workspace file-effect run ledger", () => {
     expect(await s.owner().status()).toMatchObject({ blocked: true, blockedReason: "owner_uncertain" });
     await expect(s.owner().begin(intent)).rejects.toThrow();
     expect(await readdir(outside)).toEqual([]);
+  });
+
+  it("holds further writes when the bounded journal fills without deleting receipts", async () => {
+    const s = await fixture();
+    const a = s.owner();
+    const first = await a.begin(intent);
+    await a.finish(first.attemptId, { outcome: "applied", receiptId: randomUUID() });
+    const log = await s.log();
+    const rows: string[] = [];
+    for (let i = 1; i < MAX_WORKSPACE_RUN_ENTRIES; i++) {
+      const attemptId = randomUUID();
+      rows.push(JSON.stringify({ v: 1, kind: "intent", attemptId, runKey: "0".repeat(64), callKey: i.toString(16).padStart(64, "0"), surface: "voice", operation: "edit", startedAt: 1000 }));
+      rows.push(JSON.stringify({ v: 1, kind: "finish", attemptId, finishedAt: 1000, outcome: "not_applied" }));
+    }
+    await appendFile(log, rows.join("\n") + "\n");
+    const status = await s.owner().status();
+    expect(status).toMatchObject({ blocked: true, blockedReason: "capacity" });
+    expect(status.entries).toHaveLength(MAX_WORKSPACE_RUN_ENTRIES);
+    expect(status.entries[0]).toMatchObject({ ...first, status: "applied" });
+    await expect(s.owner().begin({ ...intent, callId: "cannot-grow" })).rejects.toThrow(/ledger is full/);
+    await expect(readFile(s.lock)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   it("reports a corrupt tail without dropping the verified prefix or permitting new writes", async () => {
