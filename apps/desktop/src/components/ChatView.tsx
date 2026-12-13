@@ -66,7 +66,7 @@ export function ChatView({ chat, mode, jobs, checkpoints, workspaceName, onManag
         {empty ? <EmptyState onPick={(t) => setDraft(t)} workspaceName={workspaceName} onManage={onManage} /> : <MessageList items={shown.items} turns={shown.turns} busy={chat.busy} onRegenerate={chat.regenerate} questions={shown.questions} onAnswerQuestion={chat.answerQuestion} />}
         <div className="dock">
           {interrupts && (
-            <div className="dock-blocks">
+            <div className="dock-blocks approval-dock" role="region" aria-label="Pending decisions" tabIndex={0}>
               {plan && <PlanCard key={plan.req.id} entry={plan} onReply={chat.replyPlan} onOpenPanel={() => revealPanel("rightPanel", "plan")} />}
               {chat.perms.map((p) => <PermissionCard key={p.id} perm={p} onReply={chat.reply} onPreview={chat.previewPerm} onRevise={chat.revisePerm} />)}
             </div>

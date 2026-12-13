@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { AlertIcon, CheckCircleIcon, SpinnerIcon, XCircleIcon } from "../../components/Icons.js";
+import { AlertIcon, CheckCircleIcon, CloseIcon, SpinnerIcon, XCircleIcon } from "../../components/Icons.js";
 import { useNow } from "../../hooks/useNow.js";
 import { fmtDuration } from "../../lib/format.js";
 import { STATUS_LABEL, STATUS_TONE, elapsedMs, isActive, type Task, type TaskStatus } from "../../lib/tasks.js";
@@ -17,8 +17,8 @@ const TONE_VAR: Record<(typeof STATUS_TONE)[TaskStatus], string> = { dim: "var(-
 function StatusGlyph({ t, needs }: { t: Task; needs: boolean }) {
   const s: TaskStatus = needs ? "waiting-input" : t.status;
   const tone = TONE_VAR[STATUS_TONE[s]];
-  const ic = s === "running" ? <SpinnerIcon size={14} className="spin" /> : s === "done" ? <CheckCircleIcon size={14} /> : s === "failed" ? <XCircleIcon size={14} /> : s === "waiting-input" ? <AlertIcon size={14} /> : <span className="chip-dot" aria-hidden="true" />;
-  return <span className="row-ic" style={{ color: tone }} role="img" aria-label={needs ? STATUS_LABEL["waiting-input"] : STATUS_LABEL[t.status]} title={needs ? STATUS_LABEL["waiting-input"] : STATUS_LABEL[t.status]}>{ic}</span>;
+  const ic = s === "running" ? <SpinnerIcon size={14} className="spin" /> : s === "done" ? <CheckCircleIcon size={14} /> : s === "failed" ? <XCircleIcon size={14} /> : s === "cancelled" ? <CloseIcon size={14} /> : s === "waiting-input" ? <AlertIcon size={14} /> : <span className="chip-dot" aria-hidden="true" />;
+  return <span className="row-ic" style={{ color: tone }} role="img" aria-label={STATUS_LABEL[s]} title={STATUS_LABEL[s]}>{ic}</span>;
 }
 
 type Row = (VRow & { header: true; label: string; count: number }) | (VRow & { header?: false; t: Task; needs: boolean });

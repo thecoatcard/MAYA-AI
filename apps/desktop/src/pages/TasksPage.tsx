@@ -14,7 +14,7 @@ import { AgentSteps } from "../components/AgentSteps.js";
 import { QuestionCard } from "../components/QuestionCard.js";
 import { Markdown } from "../lib/markdown.js";
 import { fmtDuration, timeAgo } from "../lib/format.js";
-import { MAX_RUNNING, STATUS_LABEL, STATUS_TONE, canCancel, canChangeMode, canStart, elapsedMs, isActive, isFinished, modeBlurb, needsInputCount, runningCount, sortTasks, todoProgress, type Task, type TaskStatus, type TaskStep } from "../lib/tasks.js";
+import { MAX_RUNNING, STATUS_LABEL, STATUS_TONE, canCancel, canChangeMode, canStart, elapsedMs, isActive, isFinished, modeBlurb, runningCount, sortTasks, taskDisplayCounts, taskDisplayStatus, todoProgress, type Task, type TaskStatus, type TaskStep } from "../lib/tasks.js";
 import { useNow } from "../hooks/useNow.js";
 import { intents, useIntents } from "../lib/sidebar/intents.js";
 import type { useTasks, TaskInbox } from "../hooks/useTasks.js";
@@ -43,6 +43,7 @@ function StatusIcon({ s, size = 14 }: { s: TaskStatus; size?: number }) {
   if (s === "running") return <SpinnerIcon size={size} className="spin" />;
   if (s === "done") return <CheckCircleIcon size={size} />;
   if (s === "failed") return <XCircleIcon size={size} />;
+  if (s === "cancelled") return <CloseIcon size={size} />;
   if (s === "waiting-input") return <AlertIcon size={size} />;
   return <span className="chip-dot" aria-hidden="true" />;
 }
@@ -56,7 +57,7 @@ function Elapsed({ t }: { t: Task }) {
   const now = useNow(isActive(t.status));
   const ms = elapsedMs(t, now);
   if (ms === undefined) return <>{t.createdAt ? `created ${timeAgo(t.createdAt)}` : "not started"}</>;
-  return <>{isActive(t.status) ? "running for " : isFinished(t.status) ? "took " : ""}{fmtDuration(ms)}</>;
+  return <>{isActive(t.status) ? "since start: " : isFinished(t.status) ? "took " : ""}{fmtDuration(ms)}</>;
 }
 
 /* ---------- composer ---------- */
@@ -188,7 +189,8 @@ function TaskCard({ t, selected, pending, store, onSelect, onDelete, onError }: 
     if (e) setName(t.title);
   };
   const run = async (fn: () => Promise<string | null>) => { setBusy(true); onError(null); const e = await fn(); setBusy(false); if (e) onError(e); };
-  const needs = pending > 0 || t.status === "waiting-input";
+  const status = taskDisplayStatus(t, pending);
+  const needs = status === "waiting-input";
   return (
     <li className={`card task-card status-${t.status}${selected ? " selected" : ""}${needs ? " needs" : ""}`} data-task={t.id}>
       <div className="task-head">
@@ -198,15 +200,13 @@ function TaskCard({ t, selected, pending, store, onSelect, onDelete, onError }: 
         ) : (
           <button type="button" className="task-open" aria-pressed={selected} onClick={onSelect} title="Show details">
             <span className="card-title ellipsis">{t.title}</span>
-            <span className="muted small ellipsis"><Elapsed t={t} />{prog.total ? ` · ${prog.done}/${prog.total} steps` : t.stepCount ? ` · ${t.stepCount} tool calls` : ""}</span>
+            <span className="muted small ellipsis"><Elapsed t={t} />{prog.total ? ` · ${prog.done} of ${prog.total} plan items done` : t.stepCount ? ` · ${t.stepCount} tool calls` : ""}</span>
           </button>
         )}
         <div className="task-badges">
-          {needs && <span className="task-needs" role="status"><Tag tone="warn" icon={<AlertIcon size={14} />}>Needs input</Tag>{pending > 0 && <Badge count={pending} tone="attention" aria-label={`${pending} pending approvals`} />}</span>}
-          {!needs && <StatusChip s={t.status} />}
+          <span className={needs ? "task-needs" : undefined}><StatusChip s={status} />{needs && pending > 0 && <Badge count={pending} tone="attention" aria-label={`${pending} pending requests`} />}</span>
         </div>
       </div>
-      {prog.total > 0 && <progress className="bar" max={prog.total} value={prog.done} aria-label={`Progress ${prog.done} of ${prog.total}`} />}
       <div className="task-actions">
         {canStart(t.status) && <button type="button" className="btn small" disabled={busy} onClick={() => void run(() => store.start(t.id))}>{t.status === "queued" ? <><CheckIcon size={14} /> Start</> : <><RefreshIcon size={14} /> Re-run</>}</button>}
         {canCancel(t.status) && <button type="button" className="btn small" disabled={busy} onClick={() => void run(() => store.cancel(t.id))}><CloseIcon size={14} /> Cancel</button>}
@@ -264,7 +264,7 @@ export function TaskDetail({ t, store, inbox, mode, onClose }: { t: Task; store:
           <h2 className="td-title">{t.title}</h2>
           <div className="muted small"><Elapsed t={t} />{t.finishedAt ? ` · finished ${timeAgo(t.finishedAt)}` : ""}</div>
         </div>
-        <StatusChip s={waiting ? "waiting-input" : t.status} />
+        <StatusChip s={taskDisplayStatus(t, waiting)} />
         {t.mode && (canChangeMode(t.status)
           ? <ModePill mode={t.mode} scope="task" taskName={t.title} onSet={(m) => void store.setMode(t.id, m, m === "allow-all")} />
           : <span className="mode-chip" data-mode={t.mode} title={`Permission mode: ${taskModeLabel(t.mode)}`}>{taskModeLabel(t.mode)}</span>)}
@@ -304,7 +304,7 @@ export function TaskDetail({ t, store, inbox, mode, onClose }: { t: Task; store:
       )}
 
       {t.result ? <section><h4>Result</h4><div className="td-result"><Markdown text={t.result} /></div></section>
-        : isFinished(t.status) ? <p className="muted small">{t.status === "done" ? "The task finished without a written result." : t.status === "failed" ? "The task failed. Check the steps above, then Re-run." : "The task was cancelled."}</p> : null}
+        : isFinished(t.status) ? <p className="muted small">{t.status === "done" ? "The task finished without a written result." : t.status === "failed" ? "The task failed. Check the recorded steps above." : "The task was cancelled."}</p> : null}
     </aside>
   );
 }
@@ -320,7 +320,7 @@ export function TasksPage({ store, inbox, mode }: { store: TasksStore; inbox: Ta
   const [err, setErr] = useState<string | null>(null);
   const tasks = useMemo(() => sortTasks(store.tasks), [store.tasks]);
   const running = runningCount(store.tasks);
-  const needs = Math.max(needsInputCount(store.tasks), Object.keys(inbox.counts).length);
+  const counts = taskDisplayCounts(tasks, inbox.counts);
   const selected = tasks.find((t) => t.id === sel);
   useEffect(() => {
     if (!taskIntent || !store.loaded) return;
@@ -346,7 +346,7 @@ export function TasksPage({ store, inbox, mode }: { store: TasksStore; inbox: Ta
           <Composer store={store} running={running} globalMode={mode} onCreated={(id) => setSel(id)} />
           {err && <Banner tone="error" onDismiss={() => setErr(null)}>{err}</Banner>}
           {tasks.length > 0 && (
-            <p className="muted small" role="status">{tasks.filter((t) => t.status === "running").length} running · {needs} needs input · {tasks.filter((t) => t.status === "done").length} done · {tasks.filter((t) => t.status === "failed").length} failed · {tasks.length} total</p>
+            <p className="muted small" role="status">{counts.queued} queued · {counts.running} working · {counts["waiting-input"]} need input · {counts.done} done · {counts.failed} failed · {counts.cancelled} stopped</p>
           )}
           {!store.loaded ? <Skeleton lines={3} label="Loading tasks" />
             : tasks.length === 0 ? <EmptyState icon={<TasksIcon size={24} />} title="No tasks yet" text="Describe a job above and press Start. The assistant works on it in the background and asks here when it needs you." />

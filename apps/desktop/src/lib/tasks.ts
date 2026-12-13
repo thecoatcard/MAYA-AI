@@ -1,3 +1,4 @@
+import { isDone as isTodoDone } from "./todos.js";
 import type { Todo, ImageRef } from "./types.js";
 import { isMode, type Mode } from "./modes.js";
 import { appendChild, findSpawnParent, type ChildStep } from "./extensions.js";
@@ -73,6 +74,16 @@ export type TasksAction =
 
 export const isActive = (s: TaskStatus) => s === "running" || s === "waiting-input";
 export const isFinished = (s: TaskStatus) => s === "done" || s === "failed" || s === "cancelled";
+/** Project a pending input request onto active work; terminal events keep their actual result. */
+export function taskDisplayStatus(t: Pick<Task, "status" | "waitingForUser">, pending = 0): TaskStatus {
+  return isActive(t.status) && (t.waitingForUser || pending > 0) ? "waiting-input" : t.status;
+}
+
+export function taskDisplayCounts(tasks: readonly Task[], pending: Readonly<Record<string, number>>) {
+  const counts: Record<TaskStatus, number> = { queued: 0, running: 0, "waiting-input": 0, done: 0, failed: 0, cancelled: 0 };
+  for (const task of tasks) counts[taskDisplayStatus(task, pending[task.id])]++;
+  return counts;
+}
 export const canStart = (s: TaskStatus) => s === "queued" || isFinished(s);
 export const canCancel = (s: TaskStatus) => s === "queued" || isActive(s);
 /** The backend lets a task's mode change while it is queued or running (not once it finished). */
@@ -146,7 +157,7 @@ export function reduceTasks(s: TasksState, a: TasksAction): TasksState {
 
 export const todoProgress = (t: Pick<Task, "todos">) => {
   const total = t.todos.length;
-  const done = t.todos.filter((x) => /complete|done/i.test(x.status)).length;
+  const done = t.todos.filter((x) => isTodoDone(x.status)).length;
   return { done, total, pct: total ? Math.round((done / total) * 100) : 0 };
 };
 
@@ -157,7 +168,7 @@ export function elapsedMs(t: Pick<Task, "status" | "startedAt" | "finishedAt">, 
   return Math.max(0, end - t.startedAt);
 }
 
-export const STATUS_LABEL: Record<TaskStatus, string> = { queued: "Queued", running: "Running", "waiting-input": "Needs input", done: "Done", failed: "Failed", cancelled: "Cancelled" };
+export const STATUS_LABEL: Record<TaskStatus, string> = { queued: "Queued", running: "Working", "waiting-input": "Needs input", done: "Done", failed: "Failed", cancelled: "Stopped" };
 export const STATUS_TONE: Record<TaskStatus, "dim" | "accent" | "warn" | "ok" | "bad"> = { queued: "dim", running: "accent", "waiting-input": "warn", done: "ok", failed: "bad", cancelled: "dim" };
 
 /** Turn a backend error into a sentence a person can act on. */
