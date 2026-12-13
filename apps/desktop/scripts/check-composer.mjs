@@ -63,6 +63,17 @@ const aria = () => run(`(()=>{const t=document.querySelector('.composer textarea
 async function shot(name) { const r = await send("Page.captureScreenshot", { format: "png" }); writeFileSync(join(shots, `${name}.png`), Buffer.from(r.result.data, "base64")); }
 const setTheme = (t) => run(`document.documentElement.dataset.theme=${JSON.stringify(t)}`);
 const focus = () => run(`document.querySelector('.composer textarea').focus()`);
+const primary = () => run(`(() => {
+  const row = document.querySelector('.composer-primary');
+  const by = (q) => row.querySelector(q).getBoundingClientRect().toJSON();
+  return { row: row.getBoundingClientRect().toJSON(), attach: by('[aria-label="Attach a file or image"]'),
+    prompt: by('textarea'), voice: by('.wave'), submit: by('.send') };
+})()`);
+const fitsPrimary = ({ row, attach, prompt, voice, submit }) => attach.right <= prompt.left
+  && prompt.right <= voice.left && voice.right <= submit.left && submit.right <= row.right + 1
+  && prompt.width >= 80 && Math.abs(attach.bottom - submit.bottom) < 2;
+const activeLabel = () => run(`document.activeElement.getAttribute('aria-label')`);
+
 
 try {
   await connect();
@@ -209,7 +220,22 @@ try {
   check(await run(`document.querySelector('.composer-wrap .img-chip .img-x').getAttribute('aria-label').startsWith('Remove ')`), "remove buttons are labelled");
   // send: user bubble thumbnails (lazy, from the stored copy), preview dialog, Save to folder -> @mention
   await focus(); await send("Input.insertText", { text: "what do these show?" }); await sleep(150);
-  await key("Enter"); await sleep(2500);
+  check(fitsPrimary(await primary()), "primary row lays out Attach, prompt, Voice and Send");
+  await run(`document.querySelector('.composer-primary [aria-label="Attach a file or image"]').focus()`);
+  await key("Tab");
+  check(await activeLabel() === "Write a message", "Tab from Attach focuses the prompt");
+  await key("Tab");
+  check(await activeLabel() === "Start voice", "Tab from the prompt focuses Voice");
+  await key("Tab");
+  check(await activeLabel() === "Send message", "Tab from Voice focuses Send");
+  const sendSlot = (await primary()).submit;
+  await run(`window.__submitBefore = document.activeElement`);
+  await key("Enter");
+  check(await activeLabel() === "Stop generating" && await run(`document.activeElement === window.__submitBefore`),
+    "focused Send becomes Stop in the same button without moving keyboard focus");
+  const stopSlot = (await primary()).submit;
+  check(sendSlot.left === stopSlot.left && sendSlot.width === stopSlot.width, "Send and Stop use the same horizontal slot");
+  await sleep(2500);
   check(await run(`document.querySelectorAll('.composer-wrap .img-chip').length === 0`), "the tray is cleared after sending");
   check(await run(`document.querySelectorAll('.msg.user .sent-img').length === 4`), "the user bubble shows 4 thumbnails");
   check(await run(`[...document.querySelectorAll('.msg.user .sent-img img')].every((i) => i.naturalWidth > 0)`), "thumbnails load");
@@ -274,6 +300,11 @@ try {
   await shot("760-dark-mention");
   await key("Escape"); await clear();
   check(await run(`document.documentElement.scrollWidth <= window.innerWidth + 1`), "no horizontal page overflow at 760px");
+
+  await send("Emulation.setDeviceMetricsOverride", { width: 360, height: 800, deviceScaleFactor: 1, mobile: false }); await sleep(450);
+  check(fitsPrimary(await primary()), "a narrow viewport keeps primary controls visible around an editable prompt");
+  check(await run(`document.querySelector('.composer').scrollWidth <= document.querySelector('.composer').clientWidth + 1`),
+    "composer (including wrapping utility controls) does not overflow at 360px");
 
   // light theme: same scenes after a reload with the theme stored (the app reads coatcard.theme at start)
   for (const [w, tag] of [[1200, "1200"], [760, "760"]]) {

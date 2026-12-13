@@ -12,6 +12,7 @@ import { useImageTray } from "../hooks/useImageTray.js";
 import { MAX_IMAGES, okImages, type PendingImage } from "../lib/images.js";
 import { appendToDraft, registerComposerInsert } from "../lib/composerBus.js";
 import { Button, Tag } from "../ui/index.js";
+import "../styles/composerControls.css";
 
 const MAX_ATTACH = 200 * 1024;
 interface Attachment { name: string; text: string }
@@ -118,6 +119,7 @@ export function Composer(p: Props) {
     if (rest.length) { const dt = new DataTransfer(); rest.forEach((f) => dt.items.add(f)); void attach(dt.files); }
     else if (file.current) file.current.value = "";
   };
+  const stopping = p.busy && !(p.answering && hasText);
   const hint = p.waitingForAnswer
     ? (p.answering ? "The assistant is waiting for your answer. Typing here sends it as your answer." : "The assistant is waiting for your answer.")
     : p.voiceConnecting ? "Connecting to Gemini Live…" : p.voiceOn ? "Voice is on. Click the waveform to stop." : null;
@@ -136,34 +138,35 @@ export function Composer(p: Props) {
         onDragOver={(e) => { if (e.dataTransfer.types.includes(PATH_DRAG_TYPE) || (!p.imagesBlocked && tray.hasFiles(e))) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; if (!dropping) setDropping(true); } }}
         onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropping(false); }}
         onDrop={(e) => void onDrop(e)}>
-        <div className="ta-wrap">
-        <textarea ref={ta} rows={1} value={p.value} placeholder="Write a message. @ adds a file, / runs a command." aria-label="Write a message" aria-describedby={keysId} {...sg.aria}
-          onChange={(e) => p.onChange(e.target.value)} onPaste={tray.onPaste} onSelect={sg.sync} onBlur={sg.onBlur} onFocus={sg.onFocus}
-          onKeyDown={(e) => {
-            if (sg.onKeyDown(e)) return;
-            if (e.key === "ArrowUp" && !e.shiftKey && recall("up", e)) return;
-            if (e.key === "ArrowDown" && !e.shiftKey && recall("down", e)) return;
-            if (e.key === "Tab" && e.shiftKey && p.onCycleMode && !e.nativeEvent.isComposing) { e.preventDefault(); p.onCycleMode(); return; }
-            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send(); }
-          }} />
-        {sg.ghost}
+        <div className="composer-bar composer-primary">
+          <button className="icon-btn" aria-label="Attach a file or image" title={`Attach a text file or an image (PNG, JPEG, WebP or GIF, up to ${MAX_IMAGES}). You can also paste or drop an image.${p.imagesBlocked ? " " + p.imagesBlocked : ""}`} onClick={() => file.current?.click()}><PaperclipIcon size={16} /></button>
+          <input ref={file} type="file" multiple hidden onChange={(e) => pickAny(e.target.files)} />
+          <div className="ta-wrap">
+            <textarea ref={ta} rows={1} value={p.value} placeholder="Write a message. @ adds a file, / runs a command." aria-label="Write a message" aria-describedby={keysId} {...sg.aria}
+              onChange={(e) => p.onChange(e.target.value)} onPaste={tray.onPaste} onSelect={sg.sync} onBlur={sg.onBlur} onFocus={sg.onFocus}
+              onKeyDown={(e) => {
+                if (sg.onKeyDown(e)) return;
+                if (e.key === "ArrowUp" && !e.shiftKey && recall("up", e)) return;
+                if (e.key === "ArrowDown" && !e.shiftKey && recall("down", e)) return;
+                if (e.key === "Tab" && e.shiftKey && p.onCycleMode && !e.nativeEvent.isComposing) { e.preventDefault(); p.onCycleMode(); return; }
+                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send(); }
+              }} />
+            {sg.ghost}
+          </div>
+          <button ref={wave} className={`icon-btn wave ${p.voiceOn ? "on" : ""} ${p.voiceTalking ? "talking" : ""}`} aria-pressed={p.voiceOn} aria-label={p.voiceOn ? "Stop voice" : "Start voice"} title={p.voiceOn ? "Stop voice" : "Start voice"} onClick={p.onToggleVoice}>{p.voiceOn ? <><span className="vp-fx" aria-hidden="true"><i className="vp-ripple" data-vfx="ripple" /><i className="vp-ripple" data-vfx="ripple" /><i className="vp-glow" data-vfx="glow" /></span><span className="bars" aria-hidden="true">{[0, 1, 2, 3, 4, 5, 6].map((i) => <i key={i} data-vfx="bar" />)}</span></> : <WaveformIcon size={16} />}</button>
+          <button className={`send${stopping ? " stop" : ""}`} aria-label={stopping ? "Stop generating" : "Send message"}
+            title={stopping ? "Stop generating" : "Send (Enter)"} disabled={!stopping && !canSend} onClick={stopping ? p.onAbort : send}>
+            {stopping ? <StopIcon size={14} /> : <ArrowUpIcon size={16} />}
+          </button>
         </div>
         {sg.menu}
-        <span id={keysId} className="sr-only">Enter to send. Shift+Enter for a new line. Shift+Tab changes the permission mode.</span>
+        <span id={keysId} className="sr-only">Enter to send. Shift+Enter for a new line.{p.onCycleMode ? " Shift+Tab changes the permission mode." : ""}</span>
         <div className="composer-bar">
           <div className="composer-tools">
-            <button className="icon-btn" aria-label="Attach a file or image" title={`Attach a text file or an image (PNG, JPEG, WebP or GIF, up to ${MAX_IMAGES}). You can also paste or drop an image.${p.imagesBlocked ? " " + p.imagesBlocked : ""}`} onClick={() => file.current?.click()}><PaperclipIcon size={16} /></button>
-            <input ref={file} type="file" multiple hidden onChange={(e) => pickAny(e.target.files)} />
             {p.toolbar}
             <button className={`icon-btn think-btn ${thinking ? "on" : ""}`} aria-pressed={thinking} aria-label="Thinking mode" title={thinking ? "Thinking: on" : "Thinking: off"} onClick={() => setThinking((t) => !t)}><BrainIcon size={16} /></button>
-          </div>
-          <div className="composer-actions">
-            <button ref={wave} className={`icon-btn wave ${p.voiceOn ? "on" : ""} ${p.voiceTalking ? "talking" : ""}`} aria-pressed={p.voiceOn} aria-label={p.voiceOn ? "Stop voice" : "Start voice"} title={p.voiceOn ? "Stop voice" : "Start voice"} onClick={p.onToggleVoice}>{p.voiceOn ? <><span className="vp-fx" aria-hidden="true"><i className="vp-ripple" data-vfx="ripple" /><i className="vp-ripple" data-vfx="ripple" /><i className="vp-glow" data-vfx="glow" /></span><span className="bars" aria-hidden="true">{[0, 1, 2, 3, 4, 5, 6].map((i) => <i key={i} data-vfx="bar" />)}</span></> : <WaveformIcon size={16} />}</button>
-            {p.voiceOn && !p.voiceConnecting && <MuteButton muted={p.muted} voiceOn={p.voiceOn} onToggle={p.onToggleMute} />}
             <Button variant="ghost" size="sm" className="task-btn" iconLeading={<TasksIcon size={14} />} disabled={!hasText} aria-label="Run as task" title={hasPics ? "The text and pictures are sent as a task" : "Run this message as a background task"} onClick={task}>Run as task</Button>
-            {p.busy && !(p.answering && hasText)
-              ? <button className="send stop" aria-label="Stop generating" title="Stop generating" onClick={p.onAbort}><StopIcon size={14} /></button>
-              : <button className="send" aria-label="Send message" title="Send (Enter)" disabled={!canSend} onClick={send}><ArrowUpIcon size={16} /></button>}
+            {p.voiceOn && !p.voiceConnecting && <MuteButton muted={p.muted} voiceOn={p.voiceOn} onToggle={p.onToggleMute} />}
           </div>
         </div>
       </div>
