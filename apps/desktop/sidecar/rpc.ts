@@ -257,7 +257,6 @@ const schemas = {
   "checkpoint.list": empty,
   "chat.filePilot.recovery": empty,
   "agents.workerPolicy": empty,
-  "chat.filePilot.undo": z.object({ id: z.string().min(1).max(100) }).strict(),
   "checkpoint.restore": z.object({ id: z.string().regex(/^[\w.-]{1,80}$/) }),
   "project.info": z.object({ refresh: z.boolean().optional() }),
   "rag.status": empty,
@@ -289,7 +288,7 @@ const rpcMsg = (e: unknown) => { const u = describeError(e); return u.kind === "
 type Origin = "text" | "voice" | "task";
 const PILOT_TRANSITION_ACTIONS = new Set([
   "chat.send", "voice.start", "workspace.set", "tasks.create", "tasks.start", "tasks.run", "task.run",
-  "chat.filePilot.undo", "chat.filePilot.recovery", "rag.reindex", "rag.status",
+  "chat.filePilot.recovery", "rag.reindex", "rag.status",
 ]);
 
 /** Optional plain-text summary a tool wants shown with its approval card (e.g. create_agent: tools it will be granted). */
@@ -613,7 +612,7 @@ export class Rpc {
       assertCurrent();
       if (state.blocked) {
         notify();
-        throw new Error(state.blockedReason === "running" ? "Another workspace file operation is running." : "Workspace recovery is required before more edits or Undo.");
+        throw new Error(state.blockedReason === "running" ? "Another workspace file operation is running." : "Workspace recovery is required before more edits.");
       }
     };
     return {
@@ -640,7 +639,7 @@ export class Rpc {
       this.chatFilePilotRoot = this.workspace.cwd;
       const current = this.workspacePilotCurrent();
       this.chatFilePilot = new ChatFilePilot({
-        root: this.workspace.cwd, userData: desktopMemoryDir(this.env),
+        root: this.workspace.cwd,
         effects: this.filePilotEffects(this.workspace.cwd, "chat"),
         runId: () => this.turn?.id,
         isCurrentWorkspace: (root) => current() && this.workspace.cwd === root,
@@ -1099,7 +1098,7 @@ export class Rpc {
         const current = this.workspacePilotCurrent(cwd);
         const vsteps = (this.voiceSteps = new VoiceSteps(this.emit));
         const pilotTools = voiceFilePilotEnabled(this.env) ? createVoiceFilePilot({
-          root: cwd, userData: desktopMemoryDir(this.env),
+          root: cwd,
           effects: this.filePilotEffects(cwd, "voice"),
           current: () => gen === this.voiceGen && current(),
           canEdit: () => this.modes.get() !== "plan", modeRevision: () => this.filePilotModeRevision,
@@ -1199,24 +1198,6 @@ export class Rpc {
         if (recovery.enabled && !current()) throw new Error("Workspace changed. Check recovery in the selected workspace.");
         return recovery;
       }
-      case "chat.filePilot.undo": return this.reservePilotWorkspace(async (assertCurrent) => {
-        this.assertIdle("undo a file edit");
-        const current = this.workspacePilotCurrent(cwd);
-        if (this.chatFilePilot && this.chatFilePilotRoot === cwd) {
-          const result = await this.chatFilePilot.undo(p.id);
-          assertCurrent();
-          return result;
-        }
-        if (!voiceFilePilotEnabled(this.env) && !(this.filePilotDurableEnabled() && chatFilePilotEnabled(this.env))) throw new Error("File pilot is not active in this workspace.");
-        // Chat and Voice share the same bounded, workspace-verified receipt store and existing
-        // explicit UI Undo action. No model/Voice tool receives this capability.
-        return new ChatFilePilot({
-          root: cwd, userData: desktopMemoryDir(this.env),
-          effects: this.filePilotEffects(cwd, "chat"),
-          runId: () => undefined, isCurrentWorkspace: (root) => current() && this.workspace.cwd === root,
-          canEdit: () => this.modes.get() !== "plan", modeRevision: () => this.filePilotModeRevision, ask: async () => false, receipt: () => {},
-        }).undo(p.id).then((result) => { assertCurrent(); return result; });
-      });
       case "checkpoint.restore": {
         this.assertIdle("restore a checkpoint");
         const restored = await this.checkpoints.restore(p.id);

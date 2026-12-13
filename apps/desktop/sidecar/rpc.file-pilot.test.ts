@@ -12,7 +12,7 @@ import { WorkspaceRunLedger } from "./workspace-run-ledger.js";
 const clean: Array<() => Promise<unknown>> = [];
 afterEach(async () => { for (const fn of clean.splice(0).reverse()) await fn(); });
 
-async function setup(enabled = true, request = "edit_file", durable = false, interrupted = false) {
+async function setup(enabled = true, request = "edit_file", durable = true, interrupted = false) {
   const root = await mkdtemp(join(tmpdir(), "maya-chat-file-pilot-"));
   clean.push(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
   const cwd = join(root, "project");
@@ -86,7 +86,15 @@ describe("desktop Chat file pilot", () => {
     expect(await readFile(s.file, "utf8")).toBe("before\n");
   });
 
-  it("shows the complete diff, consumes only one explicit approval, and undoes only its file", async () => {
+  it("refuses native writes when the durable ledger is not enabled", async () => {
+    const s = await setup(true, "edit_file", false);
+    await s.call("chat.send", { text: "Edit the fixture" });
+    await s.event("chat.done");
+    expect(s.events.some((e) => e.name === "permission.request" || e.name === "chat.filePilot.receipt")).toBe(false);
+    expect(await readFile(s.file, "utf8")).toBe("before\n");
+  });
+
+  it("shows the complete diff, consumes only one explicit approval, and offers no in-product restore", async () => {
     const s = await setup();
     await s.call("mode.set", { mode: "allow-all" });
     await s.call("chat.send", { text: "Edit the fixture" });
@@ -102,8 +110,8 @@ describe("desktop Chat file pilot", () => {
     expect((await s.call("permission.reply", { id: req.id, decision: "allow" })).error).toBeTruthy();
     expect(await readFile(s.file, "utf8")).toBe("after\n");
     await writeFile(s.other, "user edit\n");
-    expect((await s.call("chat.filePilot.undo", { id: receipt.id })).error).toBeUndefined();
-    expect(await readFile(s.file, "utf8")).toBe("before\n");
+    expect((await s.call("chat.filePilot.undo", { id: receipt.id })).error).toMatch(/unknown method/);
+    expect(await readFile(s.file, "utf8")).toBe("after\n");
     expect(await readFile(s.other, "utf8")).toBe("user edit\n");
   });
 
@@ -153,7 +161,7 @@ describe("desktop Chat file pilot", () => {
     expect(await readFile(s.file, "utf8")).toBe("before\n");
     expect(s.events.some((e) => e.name === "chat.filePilot.receipt")).toBe(false);
   });
-  it("journals approved Chat edit and explicit undo while omitting file contents, paths and raw call IDs", async () => {
+  it("journals approved Chat edit while omitting file contents, paths and raw call IDs", async () => {
     const s = await setup(true, "edit_file", true);
     const initial = await s.call("chat.filePilot.recovery");
     expect(initial.result).toMatchObject({ enabled: true, blocked: false, attempts: [] });
@@ -163,12 +171,12 @@ describe("desktop Chat file pilot", () => {
     const receipt = await s.event("chat.filePilot.receipt");
     await s.event("chat.done");
     expect(await readFile(s.file, "utf8")).toBe("after\n");
-    expect((await s.call("chat.filePilot.undo", { id: receipt.id })).error).toBeUndefined();
-    expect(await readFile(s.file, "utf8")).toBe("before\n");
+    expect((await s.call("chat.filePilot.undo", { id: receipt.id })).error).toMatch(/unknown method/);
+    expect(await readFile(s.file, "utf8")).toBe("after\n");
     const state = await s.call("chat.filePilot.recovery");
     expect(state.result).toMatchObject({ enabled: true, blocked: false });
     const entries = (state.result as { attempts: { operation: string; status: string }[] }).attempts;
-    expect(entries.map((e) => [e.operation, e.status]).sort()).toEqual([["edit", "applied"], ["undo", "applied"]]);
+    expect(entries.map((e) => [e.operation, e.status]).sort()).toEqual([["edit", "applied"]]);
     expect(JSON.stringify(entries)).not.toMatch(/note\.txt|before|after|edit-1/);
   });
 
@@ -184,7 +192,7 @@ describe("desktop Chat file pilot", () => {
   });
 
   it("keeps recovery disabled even when only the prior Chat pilot is enabled", async () => {
-    const s = await setup();
+    const s = await setup(true, "edit_file", false);
     expect((await s.call("chat.filePilot.recovery")).result).toEqual({ enabled: false, blocked: false, attempts: [] });
   });
 });

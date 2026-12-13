@@ -148,7 +148,7 @@ describe("opt-in pilot workspace scope", () => {
   it("exposes only guarded file descriptors to Chat and Voice, not connector or admin tools", async () => {
     const chat = buildChatFilePilotRegistry();
     const voice = createVoiceFilePilot({
-      root: "/fixture", userData: "/other-profile", current: () => true, canEdit: () => true,
+      root: "/fixture", current: () => true, canEdit: () => true,
       modeRevision: () => 0, ask: async () => false, receipt: () => {},
     }).tools;
     for (const tools of [chat, voice]) {

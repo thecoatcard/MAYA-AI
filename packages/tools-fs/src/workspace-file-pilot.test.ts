@@ -1,4 +1,4 @@
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,14 +19,17 @@ async function fixture() {
   await writeFile(path, "Test: before.\r\n");
   let time = 1_000;
   const options: WorkspaceFilePilotOptions = {
-    enabled: true, workspaceId: "a", workspaceRoot: workspace, checkpointDir: join(dir, "receipts"), now: () => time,
+    enabled: true, workspaceId: "a", workspaceRoot: workspace, now: () => time, effects: { begin: async () => ({ finish: async () => {} }) },
   };
   return { dir, workspace, path, options, pilot: createWorkspaceFilePilot(options), tick: (ms: number) => { time += ms; } };
 }
 
 describe("workspace file pilot", () => {
-  it("defaults off, then previews one edit, consumes approval once, and undoes from a durable receipt", async () => {
+  it("defaults off, then previews one edit, consumes approval once, without retaining an old snapshot", async () => {
     const f = await fixture();
+    const legacy = join(f.dir, "old-checkpoints");
+    await mkdir(legacy);
+    await writeFile(join(legacy, "existing.json"), "existing");
     const off = createWorkspaceFilePilot({ ...f.options, enabled: undefined });
     await expect(off.read(edit.path)).rejects.toThrow("disabled");
     expect(await f.pilot.read(edit.path)).toBe("Test: before.\r\n");
@@ -35,11 +38,12 @@ describe("workspace file pilot", () => {
     await expect(f.pilot.commit(scope, preview)).rejects.toThrow("not granted");
     expect(await readFile(f.path, "utf8")).toBe("Test: before.\r\n");
     f.pilot.approve(scope, preview);
-    const receipt = await f.pilot.commit(scope, preview);
+    await f.pilot.commit(scope, preview);
     expect(await readFile(f.path, "utf8")).toBe("Test: after.\r\n");
     await expect(f.pilot.commit(scope, preview)).rejects.toThrow("stale");
-    await createWorkspaceFilePilot(f.options).undo(receipt.id);
-    expect(await readFile(f.path, "utf8")).toBe("Test: before.\r\n");
+    expect(f.pilot).not.toHaveProperty("undo");
+    expect(existsSync(join(f.dir, "receipts"))).toBe(false);
+    expect(await readFile(join(legacy, "existing.json"), "utf8")).toBe("existing");
   });
 
   it("rejects proofs for a different workspace, call, run, digest, or expired preview", async () => {
@@ -56,7 +60,7 @@ describe("workspace file pilot", () => {
     expect(await readFile(f.path, "utf8")).toBe("Test: before.\r\n");
   });
 
-  it("does not replay or overwrite a file edited after approval, and rejects unsafe undo", async () => {
+  it("does not replay or overwrite a file edited after approval", async () => {
     const f = await fixture();
     const p = await f.pilot.prepareEdit(scope, edit);
     f.pilot.approve(scope, p);
@@ -65,9 +69,8 @@ describe("workspace file pilot", () => {
     expect(await readFile(f.path, "utf8")).toBe("Unrelated: before.");
     const second = await f.pilot.prepareEdit(scope, edit);
     f.pilot.approve(scope, second);
-    const receipt = await f.pilot.commit(scope, second);
+    await f.pilot.commit(scope, second);
     await writeFile(f.path, "changed by the owner");
-    await expect(f.pilot.undo(receipt.id)).rejects.toThrow("Cannot undo");
     expect(await readFile(f.path, "utf8")).toBe("changed by the owner");
   });
 
@@ -86,21 +89,6 @@ describe("workspace file pilot", () => {
     expect(await readFile(f.path, "utf8")).toBe("Test: before.\r\n");
   });
 
-  it("checks generation again after the checkpoint is saved and immediately before mutation", async () => {
-    const f = await fixture();
-    const p = await f.pilot.prepareEdit(scope, edit);
-    f.pilot.approve(scope, p);
-    let reachedPersistedCheckpoint = false;
-    await expect(f.pilot.commit(scope, p, { isCurrent: () => {
-      reachedPersistedCheckpoint ||= existsSync(f.options.checkpointDir)
-        && readdirSync(f.options.checkpointDir).some((name) => name.endsWith(".json"));
-      return !reachedPersistedCheckpoint;
-    } })).rejects.toThrow("current");
-    expect(reachedPersistedCheckpoint).toBe(true);
-    expect(await readFile(f.path, "utf8")).toBe("Test: before.\r\n");
-    expect(readdirSync(f.options.checkpointDir)).toEqual([]);
-  });
-
   it("serializes concurrent approved mutations of the same pre-image", async () => {
     const f = await fixture();
     const next = { ...scope, callId: "call-2" };
@@ -115,18 +103,11 @@ describe("workspace file pilot", () => {
     expect(["Test: after.\r\n", "Test: second.\r\n"]).toContain(await readFile(f.path, "utf8"));
   });
 
-  it("fails closed without an external checkpoint store, and blocks non-bounded paths", async () => {
+  it("fails closed without durable effects, and blocks non-bounded paths", async () => {
     const f = await fixture();
-    const broken = createWorkspaceFilePilot({ ...f.options, checkpointDir: f.path });
-    const p = await broken.prepareEdit(scope, edit);
-    broken.approve(scope, p);
-    await expect(broken.commit(scope, p)).rejects.toThrow("outside the workspace");
-    const notDir = join(f.dir, "not-a-directory");
-    await writeFile(notDir, "no");
-    const noPersistence = createWorkspaceFilePilot({ ...f.options, checkpointDir: notDir });
-    const q = await noPersistence.prepareEdit(scope, edit);
-    noPersistence.approve(scope, q);
-    await expect(noPersistence.commit(scope, q)).rejects.toThrow();
+    const noPersistence = createWorkspaceFilePilot({ ...f.options, effects: undefined });
+    await expect(noPersistence.prepareEdit(scope, edit)).rejects.toThrow("Durable workspace recovery");
+    expect(await noPersistence.read(edit.path)).toBe("Test: before.\r\n");
     expect(await readFile(f.path, "utf8")).toBe("Test: before.\r\n");
     await expect(f.pilot.read("../outside.txt")).rejects.toThrow("Invalid");
     await expect(f.pilot.read("example.txt:alternate-stream")).rejects.toThrow("Invalid");
@@ -141,7 +122,7 @@ describe("workspace file pilot", () => {
     await symlink(f.dir, link, "dir");
     await expect(f.pilot.read("link/workspace/example.txt")).rejects.toThrow("Symlinks");
   });
-  it("persists intent before the edit/undo effect and finishes only after the corresponding bytes are in place", async () => {
+  it("persists intent before the edit effect and finishes only after the corresponding bytes are in place", async () => {
     const f = await fixture();
     const seen: unknown[] = [];
     const effects: FilePilotEffects = { begin: async (intent) => {
@@ -152,12 +133,9 @@ describe("workspace file pilot", () => {
     const preview = await pilot.prepareEdit(scope, edit);
     pilot.approve(scope, preview);
     const receipt = await pilot.commit(scope, preview);
-    await pilot.undo(receipt.id);
     expect(seen).toEqual([
       [{ ...scope, operation: "edit" }, "Test: before.\r\n"],
       ["applied", receipt.id, "Test: after.\r\n"],
-      [{ operation: "undo", runId: expect.any(String), callId: expect.any(String) }, "Test: after.\r\n"],
-      ["applied", receipt.id, "Test: before.\r\n"],
     ]);
   });
 
@@ -179,7 +157,6 @@ describe("workspace file pilot", () => {
       await expect(pilot.commit(scope, preview, { signal: controller.signal })).rejects.toThrow(change === "cancel" ? "current" : "changed");
       expect(await readFile(f.path, "utf8")).toBe(change === "cancel" ? "Test: before.\r\n" : "owner text");
       expect(done).toEqual(["not_applied"]);
-      expect(readdirSync(f.options.checkpointDir)).toEqual([]);
     }
   });
 
@@ -206,7 +183,6 @@ describe("workspace file pilot", () => {
     await expect(failFinish.commit(scope, later)).rejects.toThrow("Recovery is required");
     expect(await readFile(f.path, "utf8")).toBe("Test: after.\r\n");
     expect(receiptId).toBeTruthy();
-    await expect(failFinish.undo(receiptId!)).rejects.toThrow("Recovery required");
     await expect(failFinish.prepareEdit({ ...scope, callId: "retry" }, { ...edit, oldText: "after", newText: "unwanted" })).rejects.toThrow("Recovery required");
     expect(await readFile(f.path, "utf8")).toBe("Test: after.\r\n");
   });

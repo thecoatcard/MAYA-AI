@@ -373,7 +373,7 @@ async function runSmoke() {
         return fail("durable pilot must be disabled in packaging smoke");
       }
       const undo = await rpc("chat.filePilot.undo", { id: "fixture-no-receipt" });
-      if (!/pilot is not active/i.test(String(undo.error ?? ""))) return fail("file pilot Undo must be inactive");
+      if (!/unknown method/i.test(String(undo.error ?? ""))) return fail("retired file restore RPC must be unavailable");
       console.log(`SMOKE offline capabilities: workers=${guarded ? "read_file" : "off"}; file pilots=off`);
     }
     const reviewed = await rpc("composio.reviewed");

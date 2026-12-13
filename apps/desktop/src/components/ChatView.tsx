@@ -81,14 +81,6 @@ export function ChatView({ chat, mode, jobs, checkpoints, workspaceName, onManag
           )}
           {chat.filePilotReceipt && <div className="dock-blocks">
             <span>Edited {chat.filePilotReceipt.path}</span>
-            <Button size="sm" disabled={chat.busy || undoing} onClick={async () => {
-              const receipt = chat.filePilotReceipt;
-              if (!receipt) return;
-              setUndoing(true);
-              try { await chat.undoFilePilot(receipt.id); chat.notice(`Restored ${receipt.path}`, "info"); }
-              catch (e) { chat.notice(`Could not undo: ${e instanceof Error ? e.message : String(e)}`); }
-              finally { setUndoing(false); }
-            }}>Undo this edit</Button>
           </div>}
           <TodoPanel todos={chat.todos} inPanel={planInPanel} />
           <Composer value={draft} onChange={setDraft} workspaceName={workspaceName} onManage={onManage}

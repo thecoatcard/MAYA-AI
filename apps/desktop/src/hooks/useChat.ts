@@ -253,10 +253,6 @@ export function useChat(tp: Transport) {
   }, [resetQuestions, resetPlans]);
 
   resetRef.current = reset;
-  const undoFilePilot = useCallback(async (id: string) => {
-    await tp.request("chat.filePilot.undo", { id });
-    setFilePilotReceipt((r) => r?.id === id ? null : r);
-  }, [tp]);
   const clearUndo = useCallback(() => setUndoRequest(null), []);
 
   /** Resend an earlier user message as a fresh turn. */
@@ -264,5 +260,5 @@ export function useChat(tp: Transport) {
 
   const firstUser = items.find((i) => i.kind === "msg" && i.role === "user");
   const title = sessionTitle || (firstUser?.kind === "msg" ? firstUser.text.replace(/\s+/g, " ").slice(0, 60) : "") || "New conversation";
-  return { items, turns, outputs, plans: plans.state, pendingPlan: plans.pending, replyPlan: plans.reply, perms, questions: questions.state, answerQuestion, pendingQuestion: pending, todos, busy, sessionId, title, send, regenerate, abort, reply, undoRequest, clearUndo, filePilotReceipt, undoFilePilot, filePilotRecovery, previewPerm, revisePerm, addTranscript, reset, notice, setBusy };
+  return { items, turns, outputs, plans: plans.state, pendingPlan: plans.pending, replyPlan: plans.reply, perms, questions: questions.state, answerQuestion, pendingQuestion: pending, todos, busy, sessionId, title, send, regenerate, abort, reply, undoRequest, clearUndo, filePilotReceipt, filePilotRecovery, previewPerm, revisePerm, addTranscript, reset, notice, setBusy };
 }

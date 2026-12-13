@@ -12,7 +12,7 @@ import { Workspace } from "./workspace.js";
 const clean: Array<() => Promise<unknown>> = [];
 afterEach(async () => { for (const fn of clean.splice(0).reverse()) await fn(); });
 
-async function setup(flags: NodeJS.ProcessEnv = { COATCARD_NATIVE_DESKTOP: "1", COATCARD_DESKTOP_VOICE_FILE_PILOT: "1" }) {
+async function setup(flags: NodeJS.ProcessEnv = { COATCARD_NATIVE_DESKTOP: "1", COATCARD_DESKTOP_VOICE_FILE_PILOT: "1", COATCARD_DESKTOP_DURABLE_PILOT: "1" }) {
   const root = await mkdtemp(join(tmpdir(), "maya-voice-file-pilot-"));
   const cwd = join(root, "project"), userData = join(root, "user-data");
   const file = join(cwd, "note.txt"), sibling = join(cwd, "other.txt");
@@ -100,8 +100,8 @@ describe("desktop Voice file pilot", () => {
     expect(receipt).toMatchObject({ id: expect.any(String), path: "note.txt" });
     await writeFile(s.sibling, "user changed this\n");
     await s.ok("voice.stop");
-    await s.ok("chat.filePilot.undo", { id: receipt.id });
-    expect(await readFile(s.file, "utf8")).toBe("before\n");
+    expect((await s.call("chat.filePilot.undo", { id: receipt.id })).error).toMatch(/unknown method/);
+    expect(await readFile(s.file, "utf8")).toBe("after\n");
     expect(await readFile(s.sibling, "utf8")).toBe("user changed this\n");
   });
 

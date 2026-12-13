@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { join } from "node:path";
 import { z } from "zod";
 import { redactSecrets, ToolRegistry, type AgentOptions, type ToolExecution } from "@coatcard/core";
 import { createWorkspaceFilePilot, type FilePilotEffects, redactSecrets as redactEnvironmentSecrets } from "@coatcard/tools-fs";
@@ -26,7 +25,6 @@ export function chatFilePilotEnabled(env: NodeJS.ProcessEnv): boolean {
 interface Host {
   surface?: "Chat" | "Voice";
   root: string;
-  userData: string;
   effects?: FilePilotEffects;
   runId(): string | undefined;
   isCurrentWorkspace(root: string): boolean;
@@ -43,7 +41,6 @@ export class ChatFilePilot {
     const workspaceId = createHash("sha256").update(host.root).digest("hex");
     this.pilot = createWorkspaceFilePilot({
       enabled: true, workspaceId, workspaceRoot: host.root,
-      checkpointDir: join(host.userData, "file-pilot-checkpoints", workspaceId),
       effects: host.effects,
     });
   }
@@ -86,15 +83,12 @@ export class ChatFilePilot {
       onRun();
       const receipt = await this.pilot.commit(scope, proof, guard);
       this.host.receipt({ id: receipt.id, path: draft.path });
-      return { status: "success", approvedBy: "user", output: `Edited ${draft.path}. Targeted Undo is available for this edit.` };
+      return { status: "success", approvedBy: "user", output: `Edited ${draft.path}.` };
     } catch (e) {
       return { status: "error", message: redactSecrets(e instanceof Error ? e.message : String(e)).slice(0, 600) };
     }
   };
 
   cancelRun(id: string): void { this.pilot.cancelRun(id); }
-  undo(id: string) {
-    const mode = this.host.modeRevision();
-    return this.pilot.undo(id, { isCurrent: () => this.host.isCurrentWorkspace(this.host.root) && this.host.canEdit() && this.host.modeRevision() === mode });
-  }
+
 }
