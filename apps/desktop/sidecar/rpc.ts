@@ -13,6 +13,8 @@ import { previewField } from "./preview.js";
 import { ChatFilePilot, chatFilePilotEnabled, type FilePilotDiff } from "./chat-file-pilot.js";
 import { createVoiceFilePilot, voiceFilePilotEnabled } from "./voice-file-pilot.js";
 import type { LivePilotTools } from "@coatcard/voice";
+import type { FilePilotEffects } from "@coatcard/tools-fs";
+import { WorkspaceRunLedger } from "./workspace-run-ledger.js";
 import type { AgentOptions } from "@coatcard/core";
 import { RagManager, type RagApi } from "./rag.js";
 import { redactSecrets, jobOutput, killJob, listJobsFor, onJobEvent, shutdownJobs } from "@coatcard/tools-fs";
@@ -252,6 +254,7 @@ const schemas = {
   "mode.set": z.object({ mode: z.enum(PERMISSION_MODES as unknown as [PermissionMode, ...PermissionMode[]]) }),
   "plan.reply": planReplySchema,
   "checkpoint.list": empty,
+  "chat.filePilot.recovery": empty,
   "chat.filePilot.undo": z.object({ id: z.string().min(1).max(100) }).strict(),
   "checkpoint.restore": z.object({ id: z.string().regex(/^[\w.-]{1,80}$/) }),
   "project.info": z.object({ refresh: z.boolean().optional() }),
@@ -309,6 +312,8 @@ export class Rpc {
   private chatFilePilot?: ChatFilePilot;
   private chatFilePilotRoot?: string;
   private filePilotModeRevision = 0;
+  private readonly filePilotLedgers = new Map<string, WorkspaceRunLedger>();
+  private filePilotRecoveryUpdate = 0;
 
   readonly workspace: Workspace;
   readonly activity: ActivityLog;
@@ -531,11 +536,73 @@ export class Rpc {
     this.activity.push("error", m, "error");
   }
 
+  private filePilotDurableEnabled(): boolean {
+    return this.env.COATCARD_DESKTOP_DURABLE_PILOT === "1"
+      && (chatFilePilotEnabled(this.env) || voiceFilePilotEnabled(this.env));
+  }
+
+  private filePilotLedgerFor(root: string): WorkspaceRunLedger {
+    const key = process.platform === "win32" ? root.toLowerCase() : root;
+    let ledger = this.filePilotLedgers.get(key);
+    if (!ledger) {
+      if (this.filePilotLedgers.size >= 32) throw new Error("Restart the app before opening another durable pilot workspace.");
+      ledger = new WorkspaceRunLedger({ root, userData: desktopMemoryDir(this.env) });
+      this.filePilotLedgers.set(key, ledger);
+    }
+    return ledger;
+  }
+
+  private async filePilotRecovery(root: string) {
+    if (!this.filePilotDurableEnabled()) return { enabled: false, blocked: false, attempts: [] };
+    try {
+      const { blocked, blockedReason, entries } = await this.filePilotLedgerFor(root).status();
+      return { enabled: true, blocked, ...(blockedReason ? { blockedReason } : {}), attempts: entries };
+    } catch {
+      return { enabled: true, blocked: true, blockedReason: "ledger_unavailable", attempts: [] };
+    }
+  }
+
+  private emitFilePilotRecovery(root: string) {
+    if (this.workspace.cwd !== root) return;
+    const revision = ++this.filePilotRecoveryUpdate;
+    void this.filePilotRecovery(root).then((state) => {
+      if (this.workspace.cwd === root && this.filePilotRecoveryUpdate === revision) this.emit("chat.filePilot.recovery", state);
+    }).catch(() => {});
+  }
+
+  private filePilotEffects(root: string, surface: "chat" | "voice"): FilePilotEffects | undefined {
+    if (!this.filePilotDurableEnabled()) return undefined;
+    const ledger = this.filePilotLedgerFor(root);
+    const assertCanMutate = async () => {
+      const state = await this.filePilotRecovery(root);
+      if (state.blocked) {
+        this.emitFilePilotRecovery(root);
+        throw new Error(state.blockedReason === "running" ? "Another workspace file operation is running." : "Workspace recovery is required before more edits or Undo.");
+      }
+    };
+    return {
+      assertCanMutate,
+      begin: async (intent) => {
+        let attemptId: string;
+        try { ({ attemptId } = await ledger.begin({ ...intent, surface })); }
+        finally { this.emitFilePilotRecovery(root); }
+        return {
+          assertActive: () => ledger.assertActive(attemptId),
+          finish: async (outcome, receiptId) => {
+            try { await ledger.finish(attemptId, { outcome, ...(receiptId ? { receiptId } : {}) }); }
+            finally { this.emitFilePilotRecovery(root); }
+          },
+        };
+      },
+    };
+  }
+
   private getAgent(): TextAgentLike {
     if (chatFilePilotEnabled(this.env) && this.chatFilePilotRoot !== this.workspace.cwd) {
       this.chatFilePilotRoot = this.workspace.cwd;
       this.chatFilePilot = new ChatFilePilot({
         root: this.workspace.cwd, userData: desktopMemoryDir(this.env),
+        effects: this.filePilotEffects(this.workspace.cwd, "chat"),
         runId: () => this.turn?.id,
         isCurrentWorkspace: (root) => this.workspace.cwd === root,
         canEdit: () => this.modes.get() !== "plan", modeRevision: () => this.filePilotModeRevision,
@@ -725,6 +792,7 @@ export class Rpc {
         this.assertIdle("switch workspace");
         await this.closeConversationVoice("workspace changed");
         const info = await this.workspace.set(p.path);
+        if (this.filePilotDurableEnabled()) this.emitFilePilotRecovery(info.cwd);
         // Everything bound to the old folder is dropped: agent (tools ctx), conversation, voice context, tasks.
         this.agent = undefined;
         this.sid = undefined; this.sTitle = ""; this.sRenamed = false;
@@ -971,6 +1039,7 @@ export class Rpc {
         const vsteps = (this.voiceSteps = new VoiceSteps(this.emit));
         const pilotTools = voiceFilePilotEnabled(this.env) ? createVoiceFilePilot({
           root: cwd, userData: desktopMemoryDir(this.env),
+          effects: this.filePilotEffects(cwd, "voice"),
           current: () => gen === this.voiceGen && this.workspace.cwd === cwd,
           canEdit: () => this.modes.get() !== "plan", modeRevision: () => this.filePilotModeRevision,
           ask: (diff, expiresAt, signal) => this.askFilePilot(diff, expiresAt, "voice", signal),
@@ -1061,14 +1130,17 @@ export class Rpc {
         return { ok: true };
       case "checkpoint.list":
         return { checkpoints: await this.checkpoints.list() };
+      case "chat.filePilot.recovery":
+        return this.filePilotRecovery(cwd);
       case "chat.filePilot.undo": {
         this.assertIdle("undo a file edit");
         if (this.chatFilePilot && this.chatFilePilotRoot === cwd) return this.chatFilePilot.undo(p.id);
-        if (!voiceFilePilotEnabled(this.env)) throw new Error("File pilot is not active in this workspace.");
+        if (!voiceFilePilotEnabled(this.env) && !(this.filePilotDurableEnabled() && chatFilePilotEnabled(this.env))) throw new Error("File pilot is not active in this workspace.");
         // Chat and Voice share the same bounded, workspace-verified receipt store and existing
         // explicit UI Undo action. No model/Voice tool receives this capability.
         return new ChatFilePilot({
           root: cwd, userData: desktopMemoryDir(this.env),
+          effects: this.filePilotEffects(cwd, "chat"),
           runId: () => undefined, isCurrentWorkspace: (root) => this.workspace.cwd === root,
           canEdit: () => this.modes.get() !== "plan", modeRevision: () => this.filePilotModeRevision, ask: async () => false, receipt: () => {},
         }).undo(p.id);

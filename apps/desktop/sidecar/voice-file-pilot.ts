@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { FilePilotEffects } from "@coatcard/tools-fs";
 import type { LivePilotGuard, LivePilotTools } from "@coatcard/voice";
 import { buildChatFilePilotRegistry, ChatFilePilot, type FilePilotDiff, type FilePilotReceipt } from "./chat-file-pilot.js";
 
@@ -9,6 +10,7 @@ export function voiceFilePilotEnabled(env: NodeJS.ProcessEnv): boolean {
 interface VoiceFilePilotHost {
   root: string;
   userData: string;
+  effects?: FilePilotEffects;
   current(): boolean;
   canEdit(): boolean;
   modeRevision(): number;
@@ -31,7 +33,7 @@ export function createVoiceFilePilot(host: VoiceFilePilotHost): LivePilotTools {
       if (!pilot) {
         const runId = randomUUID(); // Host-owned, never passed to Gemini or UI.
         const scoped = new ChatFilePilot({
-          surface: "Voice", root: host.root, userData: host.userData,
+          surface: "Voice", root: host.root, userData: host.userData, effects: host.effects,
           runId: () => current() ? runId : undefined,
           isCurrentWorkspace: (root) => root === host.root && current(),
           canEdit: () => host.canEdit(), modeRevision: () => host.modeRevision(),

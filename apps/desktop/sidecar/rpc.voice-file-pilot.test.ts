@@ -157,4 +157,15 @@ describe("desktop Voice file pilot", () => {
     expect(await readFile(s.file, "utf8")).toBe("before\n");
     expect(s.of("chat.filePilot.receipt")).toEqual([]);
   });
+  it("records approved native Voice operations through the same durable workspace status RPC when enabled", async () => {
+    const s = await setup({ COATCARD_NATIVE_DESKTOP: "1", COATCARD_DESKTOP_VOICE_FILE_PILOT: "1", COATCARD_DESKTOP_DURABLE_PILOT: "1" });
+    s.edit("durable-voice-fixture");
+    const card = await s.request();
+    await s.ok("permission.reply", { id: card.id, decision: "allow" });
+    await vi.waitFor(() => expect(s.responses[0]?.result[0]).toMatchObject({ id: "durable-voice-fixture" }));
+    expect(await readFile(s.file, "utf8")).toBe("after\n");
+    const status = await s.ok("chat.filePilot.recovery");
+    expect(status).toMatchObject({ enabled: true, blocked: false, attempts: [{ surface: "voice", operation: "edit", status: "applied" }] });
+    expect(JSON.stringify(status)).not.toMatch(/note\.txt|before|after|durable-voice-fixture/);
+  });
 });

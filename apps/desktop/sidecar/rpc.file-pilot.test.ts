@@ -7,11 +7,12 @@ import { fsTools } from "@coatcard/tools-fs";
 import { Rpc, type AgentHandlers } from "./rpc.js";
 import { Workspace } from "./workspace.js";
 import { buildChatFilePilotRegistry, chatFilePilotEnabled } from "./chat-file-pilot.js";
+import { WorkspaceRunLedger } from "./workspace-run-ledger.js";
 
 const clean: Array<() => Promise<unknown>> = [];
 afterEach(async () => { for (const fn of clean.splice(0).reverse()) await fn(); });
 
-async function setup(enabled = true, request = "edit_file") {
+async function setup(enabled = true, request = "edit_file", durable = false, interrupted = false) {
   const root = await mkdtemp(join(tmpdir(), "maya-chat-file-pilot-"));
   clean.push(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
   const cwd = join(root, "project");
@@ -20,12 +21,17 @@ async function setup(enabled = true, request = "edit_file") {
   const file = join(cwd, "note.txt"), other = join(cwd, "other.txt");
   await writeFile(file, "before\n");
   await writeFile(other, "untouched\n");
+  if (interrupted) {
+    await new WorkspaceRunLedger({ root: cwd, userData }).begin({
+      runId: "interrupted-fixture", callId: "call-fixture", surface: "chat", operation: "edit",
+    });
+  }
   const events: { name: string; data: any }[] = [];
   let offered: string[] = [];
   let toolResult: unknown;
   let rootHandlers: AgentHandlers | undefined;
   const rpc = new Rpc({
-    env: { COATCARD_USER_DATA: userData, COATCARD_RAG: "off", COATCARD_NATIVE_DESKTOP: "1", ...(enabled ? { COATCARD_DESKTOP_FILE_PILOT: "1" } : {}) },
+    env: { COATCARD_USER_DATA: userData, COATCARD_RAG: "off", COATCARD_NATIVE_DESKTOP: "1", ...(enabled ? { COATCARD_DESKTOP_FILE_PILOT: "1" } : {}), ...(durable ? { COATCARD_DESKTOP_DURABLE_PILOT: "1" } : {}) },
     workspace: new Workspace({ cwd, explicit: true }),
     makeAgent(h) {
       rootHandlers = h;
@@ -146,5 +152,39 @@ describe("desktop Chat file pilot", () => {
     expect((await s.call("permission.reply", { id: req.id, decision: "allow" })).error).toBeTruthy();
     expect(await readFile(s.file, "utf8")).toBe("before\n");
     expect(s.events.some((e) => e.name === "chat.filePilot.receipt")).toBe(false);
+  });
+  it("journals approved Chat edit and explicit undo while omitting file contents, paths and raw call IDs", async () => {
+    const s = await setup(true, "edit_file", true);
+    const initial = await s.call("chat.filePilot.recovery");
+    expect(initial.result).toMatchObject({ enabled: true, blocked: false, attempts: [] });
+    await s.call("chat.send", { text: "Edit the fixture" });
+    const req = await s.event("permission.request");
+    expect((await s.call("permission.reply", { id: req.id, decision: "allow" })).error).toBeUndefined();
+    const receipt = await s.event("chat.filePilot.receipt");
+    await s.event("chat.done");
+    expect(await readFile(s.file, "utf8")).toBe("after\n");
+    expect((await s.call("chat.filePilot.undo", { id: receipt.id })).error).toBeUndefined();
+    expect(await readFile(s.file, "utf8")).toBe("before\n");
+    const state = await s.call("chat.filePilot.recovery");
+    expect(state.result).toMatchObject({ enabled: true, blocked: false });
+    const entries = (state.result as { attempts: { operation: string; status: string }[] }).attempts;
+    expect(entries.map((e) => [e.operation, e.status]).sort()).toEqual([["edit", "applied"], ["undo", "applied"]]);
+    expect(JSON.stringify(entries)).not.toMatch(/note\.txt|before|after|edit-1/);
+  });
+
+  it("surfaces a stale durable intent at startup and blocks a subsequent edit before opening an approval", async () => {
+    const s = await setup(true, "edit_file", true, true);
+    const state = await s.call("chat.filePilot.recovery");
+    expect(state.result).toMatchObject({ enabled: true, blocked: true, attempts: [{ status: "outcome_unknown" }] });
+    await s.call("chat.send", { text: "Edit the fixture" });
+    await s.event("chat.done");
+    expect(s.result()).toMatchObject({ type: "result", isError: true, output: expect.stringContaining("recovery is required") });
+    expect(s.events.some((e) => e.name === "permission.request")).toBe(false);
+    expect(await readFile(s.file, "utf8")).toBe("before\n");
+  });
+
+  it("keeps recovery disabled even when only the prior Chat pilot is enabled", async () => {
+    const s = await setup();
+    expect((await s.call("chat.filePilot.recovery")).result).toEqual({ enabled: false, blocked: false, attempts: [] });
   });
 });

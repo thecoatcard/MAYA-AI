@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { createWorkspaceFilePilot, type WorkspaceFilePilotOptions } from "./workspace-file-pilot.js";
+import { createWorkspaceFilePilot, type FilePilotEffects, type WorkspaceFilePilotOptions } from "./workspace-file-pilot.js";
 
 const temporary: string[] = [];
 afterEach(async () => { await Promise.all(temporary.splice(0).map((p) => rm(p, { recursive: true, force: true }))); });
@@ -140,5 +140,87 @@ describe("workspace file pilot", () => {
     const link = join(f.workspace, "link");
     await symlink(f.dir, link, "dir");
     await expect(f.pilot.read("link/workspace/example.txt")).rejects.toThrow("Symlinks");
+  });
+  it("persists intent before the edit/undo effect and finishes only after the corresponding bytes are in place", async () => {
+    const f = await fixture();
+    const seen: unknown[] = [];
+    const effects: FilePilotEffects = { begin: async (intent) => {
+      seen.push([intent, await readFile(f.path, "utf8")]);
+      return { finish: async (outcome, id) => { seen.push([outcome, id, await readFile(f.path, "utf8")]); } };
+    } };
+    const pilot = createWorkspaceFilePilot({ ...f.options, effects });
+    const preview = await pilot.prepareEdit(scope, edit);
+    pilot.approve(scope, preview);
+    const receipt = await pilot.commit(scope, preview);
+    await pilot.undo(receipt.id);
+    expect(seen).toEqual([
+      [{ ...scope, operation: "edit" }, "Test: before.\r\n"],
+      ["applied", receipt.id, "Test: after.\r\n"],
+      [{ operation: "undo", runId: expect.any(String), callId: expect.any(String) }, "Test: after.\r\n"],
+      ["applied", receipt.id, "Test: before.\r\n"],
+    ]);
+  });
+
+  it("rechecks scope and pre-image after intent sync without writing after cancel or an intervening edit", async () => {
+    for (const change of ["cancel", "owner edit", "edit during ledger check"] as const) {
+      const f = await fixture();
+      const controller = new AbortController();
+      const done: unknown[] = [];
+      const pilot = createWorkspaceFilePilot({ ...f.options, effects: { begin: async () => {
+        if (change === "cancel") controller.abort();
+        else if (change === "owner edit") await writeFile(f.path, "owner text");
+        return {
+          assertActive: async () => { if (change === "edit during ledger check") await writeFile(f.path, "owner text"); },
+          finish: async (outcome) => { done.push(outcome); },
+        };
+      } } });
+      const preview = await pilot.prepareEdit(scope, edit);
+      pilot.approve(scope, preview);
+      await expect(pilot.commit(scope, preview, { signal: controller.signal })).rejects.toThrow(change === "cancel" ? "current" : "changed");
+      expect(await readFile(f.path, "utf8")).toBe(change === "cancel" ? "Test: before.\r\n" : "owner text");
+      expect(done).toEqual(["not_applied"]);
+      expect(readdirSync(f.options.checkpointDir)).toEqual([]);
+    }
+  });
+
+  it("fails closed if intent cannot persist and never reports success if an applied edit has no durable receipt", async () => {
+    const f = await fixture();
+    const failStart = createWorkspaceFilePilot({ ...f.options, effects: { begin: async () => { throw Error("intent sync failed"); } } });
+    const early = await failStart.prepareEdit(scope, edit);
+    failStart.approve(scope, early);
+    await expect(failStart.commit(scope, early)).rejects.toThrow("intent sync failed");
+    expect(await readFile(f.path, "utf8")).toBe("Test: before.\r\n");
+
+    let receiptId: string | undefined, blocked = false;
+    const failFinish = createWorkspaceFilePilot({ ...f.options, effects: {
+      assertCanMutate: async () => { if (blocked) throw Error("Recovery required"); },
+      begin: async () => ({ finish: async (outcome, id) => {
+        expect(outcome).toBe("applied");
+        receiptId = id;
+        blocked = true;
+        throw Error("receipt sync failed");
+      } }),
+    } });
+    const later = await failFinish.prepareEdit(scope, edit);
+    failFinish.approve(scope, later);
+    await expect(failFinish.commit(scope, later)).rejects.toThrow("Recovery is required");
+    expect(await readFile(f.path, "utf8")).toBe("Test: after.\r\n");
+    expect(receiptId).toBeTruthy();
+    await expect(failFinish.undo(receiptId!)).rejects.toThrow("Recovery required");
+    await expect(failFinish.prepareEdit({ ...scope, callId: "retry" }, { ...edit, oldText: "after", newText: "unwanted" })).rejects.toThrow("Recovery required");
+    expect(await readFile(f.path, "utf8")).toBe("Test: after.\r\n");
+  });
+  it("does not dispatch if durable ownership is replaced after intent persistence", async () => {
+    const f = await fixture();
+    const seen: string[] = [];
+    const pilot = createWorkspaceFilePilot({ ...f.options, effects: { begin: async () => ({
+      assertActive: async () => { throw Error("Workspace owner changed"); },
+      finish: async (outcome) => { seen.push(outcome); },
+    }) } });
+    const preview = await pilot.prepareEdit(scope, edit);
+    pilot.approve(scope, preview);
+    await expect(pilot.commit(scope, preview)).rejects.toThrow("Workspace owner changed");
+    expect(seen).toEqual(["not_applied"]);
+    expect(await readFile(f.path, "utf8")).toBe("Test: before.\r\n");
   });
 });

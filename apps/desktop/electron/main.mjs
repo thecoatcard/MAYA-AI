@@ -27,6 +27,8 @@ const isAppUrl = (url) => {
   return devUrl ? u.origin === appOrigin : u.protocol === "app:" && u.host === "coatcard";
 };
 const smoke = process.env.COATCARD_SMOKE === "1";
+const isDurablePilotLaunch = process.env.COATCARD_DESKTOP_DURABLE_PILOT === "1"
+  && (process.env.COATCARD_DESKTOP_FILE_PILOT === "1" || process.env.COATCARD_DESKTOP_VOICE_FILE_PILOT === "1");
 const WINDOW_TITLE = "Maya AI";
 
 protocol.registerSchemesAsPrivileged([

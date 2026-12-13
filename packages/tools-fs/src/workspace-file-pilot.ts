@@ -20,6 +20,15 @@ export interface FilePilotGuard {
   signal?: AbortSignal;
   isCurrent?: () => boolean;
 }
+export type FilePilotEffectOutcome = "applied" | "not_applied" | "unknown";
+/** Optional durable hook owned by the native app, never supplied or invoked directly by the model. */
+export interface FilePilotEffects {
+  assertCanMutate?(): Promise<void>;
+  begin(input: RunCallScope & { operation: "edit" | "undo" }): Promise<{
+    assertActive?(): Promise<void>;
+    finish(outcome: FilePilotEffectOutcome, receiptId?: string): Promise<void>;
+  }>;
+}
 export interface WorkspaceFilePilotOptions {
   enabled?: boolean;
   workspaceId: string;
@@ -27,6 +36,7 @@ export interface WorkspaceFilePilotOptions {
   /** An app-owned, private checkpoint directory outside the workspace. Never supplied by a model. */
   checkpointDir: string;
   now?: () => number;
+  effects?: FilePilotEffects;
 }
 export interface FileEditPlan {
   path: string;
@@ -145,7 +155,7 @@ async function locked<T>(path: string, fn: () => Promise<T>): Promise<T> {
  * Approval and undo are trusted UI actions, not tools exposed to the model.
  */
 export function createWorkspaceFilePilot(options: WorkspaceFilePilotOptions) {
-  const { enabled, workspaceId, now } = options;
+  const { enabled, workspaceId, now, effects } = options;
   const workspaceRoot = resolve(options.workspaceRoot);
   const checkpointDir = resolve(options.checkpointDir);
   const approvals = new ActionApprovalStore<Prepared>(now);
@@ -204,6 +214,36 @@ export function createWorkspaceFilePilot(options: WorkspaceFilePilotOptions) {
     return dir;
   }
 
+  async function runEffect(
+    scope: RunCallScope,
+    operation: "edit" | "undo",
+    receiptId: string,
+    verify: () => Promise<unknown>,
+    check: () => void,
+    replace: () => Promise<void>,
+  ) {
+    await verify();
+    check();
+    if (!effects) return replace();
+    // Ensure intent is durable under the path lock, then recheck exactly what was approved.
+    const intent = await effects.begin({ ...scope, operation });
+    let dispatched = false;
+    try {
+      if (intent.assertActive) await intent.assertActive();
+      await verify(); // A user may have changed the target while the ledger's async check was running.
+      check();
+      dispatched = true;
+      await replace();
+    } catch (error) {
+      try { await intent.finish(dispatched ? "unknown" : "not_applied"); }
+      catch { throw new Error("The file operation could not be recorded. Recovery is required; do not retry automatically."); }
+      if (dispatched) throw new Error("File operation outcome is unknown. Recovery is required; do not retry automatically.");
+      throw error;
+    }
+    try { await intent.finish("applied", receiptId); }
+    catch { throw new Error("The file operation receipt could not be recorded. Recovery is required; do not retry automatically."); }
+  }
+
   function inspectRecord(raw: string, expectedId: string): Record {
     const r = JSON.parse(raw) as Partial<Record>;
     if (r.id !== expectedId || typeof r.path !== "string" || typeof r.workspace !== "string"
@@ -228,6 +268,7 @@ export function createWorkspaceFilePilot(options: WorkspaceFilePilotOptions) {
       assertEnabled(); current(guard);
       const { path, oldText, newText } = edit;
       const actualScope = { ...scope };
+      if (effects?.assertCanMutate) { await effects.assertCanMutate(); current(guard); }
       if (typeof oldText !== "string" || typeof newText !== "string" || !oldText || oldText === newText
           || oldText.length + newText.length > MAX_DIFF_CHARS || oldText.includes("\0") || newText.includes("\0")) throw new Error("Expected one small, meaningful text edit");
       const t = await target(path);
@@ -255,7 +296,8 @@ export function createWorkspaceFilePilot(options: WorkspaceFilePilotOptions) {
 
     async commit(scope: RunCallScope, proof: ApprovalProof, guard: FilePilotGuard = {}): Promise<FileEditReceipt> {
       assertEnabled(); current(guard);
-      const claim = approvals.claim(scope, proof);
+      const actualScope = { ...scope };
+      const claim = approvals.claim(actualScope, proof);
       const check = () => { current(guard); claim.assertCurrent(); };
       const p = claim.value;
       try {
@@ -271,6 +313,7 @@ export function createWorkspaceFilePilot(options: WorkspaceFilePilotOptions) {
           };
           const before = await same();
           check();
+          if (effects?.assertCanMutate) { await effects.assertCanMutate(); check(); }
           const backupDir = await checkpointRoot();
           const id = randomUUID();
           const checkpoint = join(backupDir, `${id}.json`);
@@ -280,6 +323,7 @@ export function createWorkspaceFilePilot(options: WorkspaceFilePilotOptions) {
           let backupTemp: string | undefined;
           let persisted = false;
           let committed = false;
+          let dispatched = false;
           try {
             check();
             const record: Record = { ...receipt, workspace: initial.workspace, original: p.before.toString("base64"), postIdentity: identity(temp.stat) };
@@ -293,15 +337,16 @@ export function createWorkspaceFilePilot(options: WorkspaceFilePilotOptions) {
               persisted = true;
               if (sha((await boundedSnapshot(checkpoint, MAX_RECORD_BYTES)).bytes) !== sha(bytes)) throw new Error("File checkpoint could not be verified");
             });
-            await same();
-            check();
-            await rename(temp.path, initial.full);
-            committed = true;
+            await runEffect(actualScope, "edit", id, same, check, async () => {
+              dispatched = true;
+              await rename(temp.path, initial.full);
+              committed = true;
+            });
             return receipt;
           } finally {
             if (!committed) {
               await unlink(temp.path).catch(() => {});
-              if (persisted) await unlink(checkpoint).catch(() => {});
+              if (persisted && (!effects || !dispatched)) await unlink(checkpoint).catch(() => {});
               else if (backupTemp) await unlink(backupTemp).catch(() => {});
             }
           }
@@ -314,6 +359,7 @@ export function createWorkspaceFilePilot(options: WorkspaceFilePilotOptions) {
     async undo(receiptId: string, guard: FilePilotGuard = {}): Promise<void> {
       assertEnabled(); current(guard);
       if (!ID.test(receiptId)) throw new Error("Invalid checkpoint id");
+      if (effects?.assertCanMutate) { await effects.assertCanMutate(); current(guard); }
       const path = join(await checkpointRoot(), `${receiptId}.json`);
       const record = inspectRecord(asText((await boundedSnapshot(path, MAX_RECORD_BYTES)).bytes), receiptId);
       const t = await target(record.path);
@@ -333,9 +379,7 @@ export function createWorkspaceFilePilot(options: WorkspaceFilePilotOptions) {
         current(guard);
         const temp = await createTemp(dirname(t.full), original, live.stat.mode);
         try {
-          await expectedPost();
-          current(guard);
-          await rename(temp.path, t.full);
+          await runEffect({ runId: randomUUID(), callId: randomUUID() }, "undo", receiptId, expectedPost, () => current(guard), () => rename(temp.path, t.full));
           await unlink(path).catch(() => {});
         } finally {
           await unlink(temp.path).catch(() => {});

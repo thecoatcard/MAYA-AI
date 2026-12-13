@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { z } from "zod";
 import { redactSecrets, ToolRegistry, type AgentOptions, type ToolExecution } from "@coatcard/core";
-import { createWorkspaceFilePilot, redactSecrets as redactEnvironmentSecrets } from "@coatcard/tools-fs";
+import { createWorkspaceFilePilot, type FilePilotEffects, redactSecrets as redactEnvironmentSecrets } from "@coatcard/tools-fs";
 
 export interface FilePilotDiff { path: string; offset: number; removed: string; added: string }
 export interface FilePilotReceipt { id: string; path: string }
@@ -27,6 +27,7 @@ interface Host {
   surface?: "Chat" | "Voice";
   root: string;
   userData: string;
+  effects?: FilePilotEffects;
   runId(): string | undefined;
   isCurrentWorkspace(root: string): boolean;
   canEdit(): boolean;
@@ -43,6 +44,7 @@ export class ChatFilePilot {
     this.pilot = createWorkspaceFilePilot({
       enabled: true, workspaceId, workspaceRoot: host.root,
       checkpointDir: join(host.userData, "file-pilot-checkpoints", workspaceId),
+      effects: host.effects,
     });
   }
 
