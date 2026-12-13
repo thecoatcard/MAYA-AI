@@ -6,13 +6,16 @@ export const FILE_PILOT_RECOVERY = "chat.filePilot.recovery";
 
 export function summarizeFilePilotRecovery(value: unknown): FilePilotRecovery | null {
   if (!value || typeof value !== "object") return null;
-  const { enabled, blocked, attempts } = value as Record<string, unknown>;
+  const { enabled, blocked, blockedReason, attempts } = value as Record<string, unknown>;
   if (enabled !== true) return null;
   if (typeof blocked !== "boolean" || !Array.isArray(attempts) || attempts.length > 1_000) {
     return { blocked: true, unknownCount: 0 };
   }
   const unknownCount = attempts.reduce((n: number, item: unknown) =>
     n + Number(!!item && typeof item === "object" && "status" in item && item.status === "outcome_unknown"), 0);
+  // The exclusive claim deliberately blocks new writes during a healthy write.
+  // That is not a recovery incident; genuine unknown outcomes still win.
+  if (blockedReason === "running" && unknownCount === 0) return null;
   return blocked || unknownCount > 0 ? { blocked, unknownCount } : null;
 }
 

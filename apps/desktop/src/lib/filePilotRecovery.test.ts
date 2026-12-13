@@ -47,3 +47,10 @@ describe("opt-in file pilot recovery display", () => {
     expect(stopped.a).toMatchObject({ done: true, endedAt: 3, steps: [{ status: "error", detail: "Interrupted; outcome unknown." }] });
   });
 });
+
+it("does not warn for a healthy running write, but warns for uncertain ownership", () => {
+  const attempts = [{ status: "running" }];
+  expect(summarizeFilePilotRecovery({ enabled: true, blocked: true, blockedReason: "running", attempts })).toBeNull();
+  expect(summarizeFilePilotRecovery({ enabled: true, blocked: true, blockedReason: "owner_uncertain", attempts })).toEqual({ blocked: true, unknownCount: 0 });
+  expect(summarizeFilePilotRecovery({ enabled: true, blocked: true, blockedReason: "running", attempts: [...attempts, { status: "outcome_unknown" }] })).toEqual({ blocked: true, unknownCount: 1 });
+});
