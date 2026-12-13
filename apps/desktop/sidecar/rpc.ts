@@ -287,6 +287,10 @@ export function userError(e: unknown): UserError {
 const rpcMsg = (e: unknown) => { const u = describeError(e); return u.kind === "unknown" ? shortDetail(e, 300) : [u.message, u.hint].filter(Boolean).join(" "); };
 
 type Origin = "text" | "voice" | "task";
+const PILOT_TRANSITION_ACTIONS = new Set([
+  "chat.send", "voice.start", "workspace.set", "tasks.create", "tasks.start", "tasks.run", "task.run",
+  "chat.filePilot.undo", "chat.filePilot.recovery", "rag.reindex", "rag.status",
+]);
 
 /** Optional plain-text summary a tool wants shown with its approval card (e.g. create_agent: tools it will be granted). */
 const approvalNoteField = (tool: object, args: unknown, cwd: string): { note?: string } => {
@@ -329,6 +333,8 @@ export class Rpc {
   readonly rag: RagManager;
   readonly secrets: SecretsApplier;
   private agentStale = false;
+  private pilotWorkspaceSwitching = false;
+  private pilotWorkspaceReservations = 0;
   private sessions: SessionStore;
   private env: NodeJS.ProcessEnv;
   private sid?: string;
@@ -354,7 +360,9 @@ export class Rpc {
     this.mcp = deps.mcp ?? new McpManager({ env: this.env, cwd: this.workspace.cwd });
     this.offMcp = this.mcp.onStatus((e) => this.emit("mcp.status", e)); // {server, scope, status, error?, toolCount}
     this.activity = new ActivityLog((item) => this.emit("activity", { item }));
-    this.rag = new RagManager(this.emit, deps.rag, this.env);
+    this.rag = new RagManager((event, data) => {
+      if (!this.workspacePilotEnabled() || (!this.pilotWorkspaceSwitching && (data as { cwd?: string })?.cwd === this.workspace.cwd)) this.emit(event, data);
+    }, deps.rag, this.env);
     this.modes = deps.modes ?? new ModeController("manual");
     this.checkpoints = new CheckpointStore(this.workspace.cwd);
     this.mentions = new MentionHost({
@@ -538,6 +546,26 @@ export class Rpc {
     this.activity.push("error", m, "error");
   }
 
+  private workspacePilotEnabled(): boolean {
+    return chatFilePilotEnabled(this.env) || voiceFilePilotEnabled(this.env);
+  }
+
+  /** Equality alone is insufficient when a request outlives a switch from A to B and back to A. */
+  private workspacePilotCurrent(root = this.workspace.cwd): () => boolean {
+    const generation = this.workspace.generation;
+    return () => this.workspace.cwd === root && this.workspace.generation === generation && !this.pilotWorkspaceSwitching;
+  }
+
+  private async reservePilotWorkspace<T>(run: (assertCurrent: () => void) => Promise<T>): Promise<T> {
+    if (!this.workspacePilotEnabled()) return run(() => {});
+    const current = this.workspacePilotCurrent();
+    const assertCurrent = () => { if (!current()) throw new Error("Workspace changed. Run the action again in the selected workspace."); };
+    assertCurrent();
+    this.pilotWorkspaceReservations++;
+    try { return await run(assertCurrent); }
+    finally { this.pilotWorkspaceReservations--; }
+  }
+
   private filePilotDurableEnabled(): boolean {
     return this.env.COATCARD_DESKTOP_DURABLE_PILOT === "1"
       && (chatFilePilotEnabled(this.env) || voiceFilePilotEnabled(this.env));
@@ -565,34 +593,42 @@ export class Rpc {
   }
 
   private emitFilePilotRecovery(root: string) {
-    if (this.workspace.cwd !== root) return;
+    const current = this.workspacePilotCurrent(root);
+    if (!current()) return;
     const revision = ++this.filePilotRecoveryUpdate;
     void this.filePilotRecovery(root).then((state) => {
-      if (this.workspace.cwd === root && this.filePilotRecoveryUpdate === revision) this.emit("chat.filePilot.recovery", state);
+      if (current() && this.filePilotRecoveryUpdate === revision) this.emit("chat.filePilot.recovery", state);
     }).catch(() => {});
   }
 
   private filePilotEffects(root: string, surface: "chat" | "voice"): FilePilotEffects | undefined {
     if (!this.filePilotDurableEnabled()) return undefined;
     const ledger = this.filePilotLedgerFor(root);
+    const current = this.workspacePilotCurrent(root);
+    const assertCurrent = () => { if (!current()) throw new Error("Workspace changed. Request a fresh file action."); };
+    const notify = () => { if (current()) this.emitFilePilotRecovery(root); };
     const assertCanMutate = async () => {
+      assertCurrent();
       const state = await this.filePilotRecovery(root);
+      assertCurrent();
       if (state.blocked) {
-        this.emitFilePilotRecovery(root);
+        notify();
         throw new Error(state.blockedReason === "running" ? "Another workspace file operation is running." : "Workspace recovery is required before more edits or Undo.");
       }
     };
     return {
       assertCanMutate,
       begin: async (intent) => {
+        assertCurrent();
         let attemptId: string;
         try { ({ attemptId } = await ledger.begin({ ...intent, surface })); }
-        finally { this.emitFilePilotRecovery(root); }
+        finally { notify(); }
         return {
-          assertActive: () => ledger.assertActive(attemptId),
+          assertActive: async () => { assertCurrent(); await ledger.assertActive(attemptId); assertCurrent(); },
           finish: async (outcome, receiptId) => {
+            // Always finalize the original workspace's journal; only its UI event can go stale.
             try { await ledger.finish(attemptId, { outcome, ...(receiptId ? { receiptId } : {}) }); }
-            finally { this.emitFilePilotRecovery(root); }
+            finally { notify(); }
           },
         };
       },
@@ -602,14 +638,15 @@ export class Rpc {
   private getAgent(): TextAgentLike {
     if (chatFilePilotEnabled(this.env) && this.chatFilePilotRoot !== this.workspace.cwd) {
       this.chatFilePilotRoot = this.workspace.cwd;
+      const current = this.workspacePilotCurrent();
       this.chatFilePilot = new ChatFilePilot({
         root: this.workspace.cwd, userData: desktopMemoryDir(this.env),
         effects: this.filePilotEffects(this.workspace.cwd, "chat"),
         runId: () => this.turn?.id,
-        isCurrentWorkspace: (root) => this.workspace.cwd === root,
+        isCurrentWorkspace: (root) => current() && this.workspace.cwd === root,
         canEdit: () => this.modes.get() !== "plan", modeRevision: () => this.filePilotModeRevision,
-        ask: (diff, expiresAt) => this.askFilePilot(diff, expiresAt),
-        receipt: (receipt) => this.emit("chat.filePilot.receipt", receipt),
+        ask: (diff, expiresAt) => current() ? this.askFilePilot(diff, expiresAt) : Promise.resolve(false),
+        receipt: (receipt) => { if (current()) this.emit("chat.filePilot.receipt", receipt); },
       });
     }
     return (this.agent ??= this.deps.makeAgent({
@@ -733,18 +770,25 @@ export class Rpc {
     }
     const p = parsed.data as any;
     const cwd = this.workspace.cwd;
+    if (this.pilotWorkspaceSwitching && PILOT_TRANSITION_ACTIONS.has(method)) {
+      throw new Error("Wait for the workspace switch to finish.");
+    }
     switch (method) {
-      case "chat.send": {
+      case "chat.send": return this.reservePilotWorkspace(async (assertCurrent) => {
         // `@` mentions and `/` commands are expanded here (shared by every typed path); the UI gets chips + notices.
         // Pasted images are validated (magic bytes, caps) before anything else; a rejection is a plain RPC error and nothing is emitted.
         const pasted = p.images?.length ? decodeImages(p.images) : [];
         const prep = await this.mentions.prepare(p.text, { imageSlots: IMAGE_LIMITS.count - pasted.length, imageBytes: IMAGE_LIMITS.totalBytes - pasted.reduce((n, d) => n + d.bytes.length, 0) });
+        assertCurrent();
         if (prep.command) { this.emit("command.result", prep.command); this.emit("chat.done", { command: true }); return { ok: true, command: prep.command }; }
         const imgs: DecodedImage[] = [...pasted, ...(prep.images ?? [])];
         const imageParts: ImagePart[] = imgs.map(imagePart);
         if (imgs.length) {
           if (!this.sid) { this.sid = this.newId(); this.sTitle = ""; this.sRenamed = false; this.emitSession(); }
-          for (const d of imgs) await saveAttachment(cwd, this.sid, d.bytes, d.mime); // stored under .coatcard/attachments/<session>/; throws "storage full" before anything is emitted
+          for (const d of imgs) {
+            await saveAttachment(cwd, this.sid, d.bytes, d.mime);
+            assertCurrent();
+          }
         }
         this.emit("chat.user", { text: prep.display, mentions: prep.mentions, ...(imageParts.length ? { images: imageRefs({ role: "user", parts: imageParts }) } : {}) });
         for (const w of prep.warnings) this.emit("notice", { level: "warn", message: redactSecrets(w).slice(0, 300) });
@@ -782,7 +826,7 @@ export class Rpc {
             this.emit("chat.done", {}); // exactly once per chat.send: after the last reply, an error, or chat.abort
           });
         return { ok: true };
-      }
+      });
       case "chat.abort":
         if (this.turn) this.chatFilePilot?.cancelRun(this.turn.id);
         try { this.agent?.abort?.(); } catch { /* ignore */ }
@@ -792,23 +836,37 @@ export class Rpc {
         return this.workspace.info();
       case "workspace.set": {
         this.assertIdle("switch workspace");
-        await this.closeConversationVoice("workspace changed");
-        const info = await this.workspace.set(p.path);
-        if (this.filePilotDurableEnabled()) this.emitFilePilotRecovery(info.cwd);
-        // Everything bound to the old folder is dropped: agent (tools ctx), conversation, voice context, tasks.
-        this.agent = undefined;
-        this.sid = undefined; this.sTitle = ""; this.sRenamed = false;
-        void shutdownJobs(cwd).catch(() => {}); // background jobs belong to the folder being left
-        this.plans.cancel();
-        this.checkpoints = new CheckpointStore(info.cwd);
-        this.modes.set(loadWorkspaceMode(info.cwd), "startup"); // each workspace has its own mode (allow-all never carries over)
-        void projectInfo(info.cwd).catch(() => {});
-        await this.tasks.load(info.cwd);
-        this.rag.open(info.cwd); // stops the previous folder's indexing first
-        void this.mcp.useWorkspace(info.cwd).then(() => this.mcp.warmup()).catch(() => {}); // servers of the old folder are stopped (process trees killed)
+        const guarded = this.workspacePilotEnabled();
+        if (guarded && this.pilotWorkspaceReservations) throw new Error("Wait for the current workspace action to finish preparing.");
+        if (guarded) this.pilotWorkspaceSwitching = true;
+        let info: ReturnType<Workspace["info"]>;
+        try {
+          await this.closeConversationVoice("workspace changed");
+          info = await this.workspace.set(p.path);
+          if (guarded) {
+            this.rag.stop();
+            this.chatFilePilot = undefined;
+            this.chatFilePilotRoot = undefined;
+          }
+          // Everything bound to the old folder is dropped: agent (tools ctx), conversation, voice context, tasks.
+          this.agent = undefined;
+          this.sid = undefined; this.sTitle = ""; this.sRenamed = false;
+          void shutdownJobs(cwd).catch(() => {}); // background jobs belong to the folder being left
+          this.plans.cancel();
+          this.checkpoints = new CheckpointStore(info.cwd);
+          this.modes.set(loadWorkspaceMode(info.cwd), "startup"); // each workspace has its own mode (allow-all never carries over)
+          void projectInfo(info.cwd).catch(() => {});
+          await this.tasks.load(info.cwd);
+          this.rag.open(info.cwd); // stops the previous folder's indexing first
+          void this.mcp.useWorkspace(info.cwd).then(() => this.mcp.warmup()).catch(() => {}); // servers of the old folder are stopped (process trees killed)
+        } finally {
+          if (guarded) this.pilotWorkspaceSwitching = false;
+        }
         this.emit("workspace", { cwd: info.cwd, name: info.name });
+        if (guarded) this.emit("rag.status", this.rag.status(info.cwd));
+        if (this.filePilotDurableEnabled()) this.emitFilePilotRecovery(info.cwd);
         this.emitSession();
-        this.activity.push("session", `Workspace: ${info.name}`, "ok");
+        this.activity.push("session", "Workspace: " + info.name, "ok");
         return info;
       }
       case "sessions.list":
@@ -1038,14 +1096,15 @@ export class Rpc {
         if (this.voice || this.voiceStarting) return { ok: true, already: true };
         this.voiceStarting = true;
         const gen = ++this.voiceGen;
+        const current = this.workspacePilotCurrent(cwd);
         const vsteps = (this.voiceSteps = new VoiceSteps(this.emit));
         const pilotTools = voiceFilePilotEnabled(this.env) ? createVoiceFilePilot({
           root: cwd, userData: desktopMemoryDir(this.env),
           effects: this.filePilotEffects(cwd, "voice"),
-          current: () => gen === this.voiceGen && this.workspace.cwd === cwd,
+          current: () => gen === this.voiceGen && current(),
           canEdit: () => this.modes.get() !== "plan", modeRevision: () => this.filePilotModeRevision,
-          ask: (diff, expiresAt, signal) => this.askFilePilot(diff, expiresAt, "voice", signal),
-          receipt: (receipt) => this.emit("chat.filePilot.receipt", receipt),
+          ask: (diff, expiresAt, signal) => current() ? this.askFilePilot(diff, expiresAt, "voice", signal) : Promise.resolve(false),
+          receipt: (receipt) => { if (current()) this.emit("chat.filePilot.receipt", receipt); },
         }) : undefined;
         try {
           const session = await this.deps.startVoice({
@@ -1134,21 +1193,30 @@ export class Rpc {
         return { checkpoints: await this.checkpoints.list() };
       case "agents.workerPolicy":
         return guardedWorkerStatus(this.env);
-      case "chat.filePilot.recovery":
-        return this.filePilotRecovery(cwd);
-      case "chat.filePilot.undo": {
+      case "chat.filePilot.recovery": {
+        const current = this.workspacePilotCurrent(cwd);
+        const recovery = await this.filePilotRecovery(cwd);
+        if (recovery.enabled && !current()) throw new Error("Workspace changed. Check recovery in the selected workspace.");
+        return recovery;
+      }
+      case "chat.filePilot.undo": return this.reservePilotWorkspace(async (assertCurrent) => {
         this.assertIdle("undo a file edit");
-        if (this.chatFilePilot && this.chatFilePilotRoot === cwd) return this.chatFilePilot.undo(p.id);
+        const current = this.workspacePilotCurrent(cwd);
+        if (this.chatFilePilot && this.chatFilePilotRoot === cwd) {
+          const result = await this.chatFilePilot.undo(p.id);
+          assertCurrent();
+          return result;
+        }
         if (!voiceFilePilotEnabled(this.env) && !(this.filePilotDurableEnabled() && chatFilePilotEnabled(this.env))) throw new Error("File pilot is not active in this workspace.");
         // Chat and Voice share the same bounded, workspace-verified receipt store and existing
         // explicit UI Undo action. No model/Voice tool receives this capability.
         return new ChatFilePilot({
           root: cwd, userData: desktopMemoryDir(this.env),
           effects: this.filePilotEffects(cwd, "chat"),
-          runId: () => undefined, isCurrentWorkspace: (root) => this.workspace.cwd === root,
+          runId: () => undefined, isCurrentWorkspace: (root) => current() && this.workspace.cwd === root,
           canEdit: () => this.modes.get() !== "plan", modeRevision: () => this.filePilotModeRevision, ask: async () => false, receipt: () => {},
-        }).undo(p.id);
-      }
+        }).undo(p.id).then((result) => { assertCurrent(); return result; });
+      });
       case "checkpoint.restore": {
         this.assertIdle("restore a checkpoint");
         const restored = await this.checkpoints.restore(p.id);
