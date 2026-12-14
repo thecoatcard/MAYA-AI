@@ -373,6 +373,8 @@ async function runSmoke() {
       if (!recovery || recovery.enabled !== false || recovery.blocked !== false || !Array.isArray(recovery.attempts) || recovery.attempts.length) {
         return fail("durable pilot must be disabled in packaging smoke");
       }
+      const blockedLive = await rpc("voice.start", {});
+      if (!String(blockedLive.error ?? "").startsWith("AiMagic Live isn’t available in this build.")) return fail("Voice without AiMagic enrollment must fail closed");
       const undo = await rpc("chat.filePilot.undo", { id: "fixture-no-receipt" });
       if (!/unknown method/i.test(String(undo.error ?? ""))) return fail("retired file restore RPC must be unavailable");
       console.log(`SMOKE offline capabilities: workers=${guarded ? "read_file" : "off"}; file pilots=off`);

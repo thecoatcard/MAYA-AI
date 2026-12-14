@@ -18,6 +18,7 @@ import { outputRedactionEnv } from "./outputRedact.js";
 import { diskSessionStore } from "./sessions.js";
 import { Workspace, defaultStateFile } from "./workspace.js";
 import type { SpeechAudio } from "@coatcard/voice";
+import { unavailableDesktopLive } from "../shared/liveAvailability.js";
 
 for (const f of process.env.COATCARD_SMOKE_OFFLINE === "1" ? [] : [".env", "../../.env"]) {
   if (existsSync(f)) {
@@ -104,21 +105,8 @@ const deps: Deps = {
       onTodos,
     });
   },
-  async startVoice({ ask, askUser, events, cwd, modes, pilotTools }) {
-    const { LiveSession, liveOptionsFromEnv } = await import("@coatcard/voice");
-    const model = geminiPoolFromEnv();
-    // Apply the selected mode. Calls that need approval still use an on-screen card.
-    const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd });
-    return LiveSession.start({
-      ...liveOptionsFromEnv(),
-      system: systemFor(cwd, modes)(),
-      tools: pilotTools?.tools ?? buildRegistry({ cwd, model, permissions, scope, modes, memory: userMemory, skills, agents, mcp }),
-      ...(pilotTools ? { pilotTools } : {}),
-      permissions,
-      ctx: { cwd, ask: askUser },
-      events,
-    });
-  },
+  // A missing AiMagic enrollment must never route microphone audio to another provider.
+  startVoice: unavailableDesktopLive,
 };
 
 // Redact text output. Keep PCM bytes intact when base64 happens to match a redaction pattern.
