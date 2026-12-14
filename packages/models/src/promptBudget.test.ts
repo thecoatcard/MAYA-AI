@@ -13,7 +13,7 @@ it("keeps critical instructions in the system role of the actual gateway request
     calls.push(JSON.parse(String(init?.body)));
     return Response.json({ text: "Synthetic answer." });
   });
-  const model = aimagicModel({ token: "synthetic-token", baseUrl: "https://gateway.example.test", fetchImpl });
+  const model = aimagicModel({ token: "synthetic-token", baseUrl: "https://aimagicbackend.onrender.com", fetchImpl });
   await model.generate({ system, messages: [{ role: "user", parts: [{ type: "text", text: "Hello" }] }], tools: [] });
   expect(fetchImpl).toHaveBeenCalledTimes(1);
   // The system string passed through exactly as given (unbounded; bounding is upstream).

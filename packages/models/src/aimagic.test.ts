@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { aimagicModel } from "./aimagic.js";
 import { aimagicPool, aimagicPoolFromEnv } from "./pool.js";
 
-const baseUrl = "https://gateway.example.test";
+const baseUrl = "https://aimagicbackend.onrender.com";
 const token = "synthetic-coatcard-session";
 const req = { system: "Be brief", messages: [{ role: "user" as const, parts: [{ type: "text" as const, text: "Hello" }] }], tools: [] };
 const chunk = (text: string, finishReason?: string) => `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text }] }, finishReason } ] })}\n\n`;
@@ -78,4 +78,15 @@ describe("AiMagic app-session Text Chat", () => {
       ["first.", "second."].map(prefix => [baseUrl + "/v1/generate", expect.objectContaining({ Authorization: "Bearer " + prefix + suffix }), "error"]),
     );
   });
+});
+
+it("sends image input to the same locked gateway transport", async () => {
+  const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({ text: "OK" }));
+  await aimagicModel({ token, baseUrl, fetchImpl }).generate({
+    ...req, messages: [{ role: "user", parts: [{ type: "image", mime: "image/png", data: "AA==" }] }],
+  });
+  const [url, init] = fetchImpl.mock.calls[0];
+  expect(url).toBe(baseUrl + "/v1/generate");
+  expect(init?.redirect).toBe("error");
+  expect(JSON.parse(String(init?.body))).toMatchObject({ parts: [{ inlineData: { mimeType: "image/png", data: "AA==" } }] });
 });

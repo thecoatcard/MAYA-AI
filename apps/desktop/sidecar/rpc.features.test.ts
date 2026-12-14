@@ -11,7 +11,6 @@ import { ACTIVITY_CAP, summarizeArgs } from "./activity.js";
 import { listArtifacts, recordArtifact } from "./artifacts.js";
 import { buildRegistry, trackArtifacts } from "./registry.js";
 import { settingsFromEnv, DEFAULT_LIVE_MODELS } from "./env.js";
-import { liveOptionsFromEnv } from "@coatcard/voice";
 import { TEST_TIMEOUT_MS } from "./connections.js";
 
 const tick = (ms = 10) => new Promise((r) => setTimeout(r, ms));
@@ -534,7 +533,7 @@ describe("settings & activity", () => {
     expect(r).toEqual({ models: ["m1", "m2"], liveModels: ["l1"], keyCount: 1, signedIn: true, email: "me@example.com" });
     expect(JSON.stringify(r)).not.toContain("test-aimagic-token");
     expect(settingsFromEnv({}).liveModels).toEqual(DEFAULT_LIVE_MODELS);
-    expect(DEFAULT_LIVE_MODELS).toEqual(liveOptionsFromEnv({}).models);
+    expect(DEFAULT_LIVE_MODELS).toEqual(["gemini-3.8-live", "gemini-3.8-live-extended-thinking"]);
   });
 
   it("summarizes tool args without bulk content or secrets; ring buffer caps at 200 and emits events", async () => {

@@ -1,4 +1,4 @@
-const DEFAULT_AIMAGIC_BASE_URL = "https://aimagicbackend.onrender.com";
+import { gatewayFetch } from "@coatcard/models/gateway-policy";
 const MIN_SAMPLE_RATE = 8_000;
 const MAX_SAMPLE_RATE = 48_000;
 const DEFAULT_SAMPLE_RATE = 24_000;
@@ -21,11 +21,10 @@ export interface SpeechAudio {
 export async function synthesizeSpeech(text: string, env: NodeJS.ProcessEnv, signal: AbortSignal): Promise<SpeechAudio> {
   const token = (env.AIMAGIC_TOKEN ?? "").trim();
   if (!token) throw new Error(ACCESS);
-  const baseUrl = (env.AIMAGIC_BASE_URL ?? DEFAULT_AIMAGIC_BASE_URL).trim().replace(/\/+$/, "");
 
   let response: Response;
   try {
-    response = await fetch(`${baseUrl}/v1/generate`, {
+    response = await gatewayFetch(env.AIMAGIC_BASE_URL, "/v1/generate", {
       method: "POST",
       headers: {
         "content-type": "application/json",

@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import { redactError, registerSecret, type GenerateRequest, type Message, type ModelProvider, type StreamDelta } from "@coatcard/core";
-import { aimagicModel, DEFAULT_AIMAGIC_BASE_URL, normalizeBaseUrl } from "./aimagic.js";
-import { gemini } from "./gemini.js";
+import { aimagicModel, gatewayFetch, normalizeBaseUrl } from "./aimagic.js";
 
 export interface Slot {
   /** Display id, e.g. "gemini-2.5-pro#2" (never contains the key). */
@@ -440,23 +439,6 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
 }
 
 /**
- * Models are priority-ordered (first = preferred). For each model, keys are tried in
- * order, with the starting key rotated per slot group so load spreads across keys.
- */
-export function geminiPool(opts: { keys: string[]; models: string[] }, pool: PoolOptions = {}): PoolProvider {
-  if (!opts.keys.length) throw new Error("No Gemini API keys configured");
-  opts.keys.forEach(registerSecret);
-  if (!opts.models.length) throw new Error("No Gemini models configured");
-  const slots: Slot[] = opts.models.flatMap((model, mi) =>
-    opts.keys.map((_, ki) => {
-      const k = (ki + mi) % opts.keys.length; // rotate start per model
-      return { id: `${model}#${k + 1}`, keyId: `key${k + 1}`, model, provider: gemini({ apiKey: opts.keys[k], model }) };
-    }),
-  );
-  return fallbackPool(slots, pool);
-}
-
-/**
  * AiMagic Backend pool: routes all model requests through the authenticated AiMagic backend
  * (`https://aimagicbackend.onrender.com`), which handles provider key rotation, fallback models,
  * and per-user rate & daily quota enforcement.
@@ -519,11 +501,11 @@ export function geminiPoolFromEnv(env = process.env, pool: PoolOptions = {}): Po
 }
 
 /** Fire-and-forget TLS/DNS preconnect to the AiMagic backend so the first real request skips the handshake. */
-export function prewarm(host = `${normalizeBaseUrl(process.env.AIMAGIC_BASE_URL || DEFAULT_AIMAGIC_BASE_URL)}/health`): void {
+export function prewarm(): void {
   try {
     const ac = new AbortController();
     const t = setTimeout(() => ac.abort(), 5000);
     t.unref?.();
-    fetch(host, { method: "GET", signal: ac.signal }).then(() => clearTimeout(t), () => clearTimeout(t));
+    gatewayFetch(process.env.AIMAGIC_BASE_URL, "/health", { method: "GET", signal: ac.signal }).then(() => clearTimeout(t), () => clearTimeout(t));
   } catch { /* best effort */ }
 }

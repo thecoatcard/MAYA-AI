@@ -1,13 +1,9 @@
 import { registerSecret, type GenerateRequest, type Message, type ModelProvider, type Part, type StreamDelta } from "@coatcard/core";
 
-export const DEFAULT_AIMAGIC_BASE_URL = "https://aimagicbackend.onrender.com";
+import { gatewayFetch, normalizeBaseUrl } from "./gateway-policy.mjs";
+export { DEFAULT_AIMAGIC_BASE_URL, normalizeBaseUrl, gatewayRequestInit, gatewayFetch } from "./gateway-policy.mjs";
 
 import { MAX_SYSTEM_INSTRUCTION_CHARS } from "@coatcard/core";
-
-export function normalizeBaseUrl(url?: string): string {
-  const raw = (url ?? "").trim() || DEFAULT_AIMAGIC_BASE_URL;
-  return raw.replace(/\/+$/, "");
-}
 
 export interface AiMagicQuota {
   plan: string;
@@ -90,20 +86,19 @@ async function jsonRequest<T>(
 ): Promise<T> {
   if (opts.token) registerSecret(opts.token);
   const f = opts.fetchImpl ?? fetch;
-  const url = `${normalizeBaseUrl(opts.baseUrl)}${path}`;
+  const baseUrl = normalizeBaseUrl(opts.baseUrl);
   const headers: Record<string, string> = { Accept: "application/json" };
   if (opts.token) headers.Authorization = `Bearer ${opts.token}`;
   if (opts.body !== undefined) headers["Content-Type"] = "application/json";
 
   let res: Response;
   try {
-    res = await f(url, {
+    res = await gatewayFetch(baseUrl, path, {
       method: opts.method ?? (opts.body !== undefined ? "POST" : "GET"),
       headers,
       body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
       signal: opts.signal,
-      redirect: "error",
-    });
+    }, f);
   } catch (err) {
     if (opts.signal?.aborted) throw opts.signal.reason ?? err;
     throw new AiMagicError("Could not reach AiMagic backend. Check your internet connection.", {
@@ -357,7 +352,7 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
       const payload = buildBackendPayload(req, opts.model);
       let res: Response;
       try {
-        res = await f(`${baseUrl}/v1/generate/stream`, {
+        res = await gatewayFetch(baseUrl, "/v1/generate/stream", {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -366,8 +361,7 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
           },
           body: JSON.stringify(payload),
           signal: req.signal,
-          redirect: "error",
-        });
+        }, f);
       } catch (err) {
         if (req.signal?.aborted) throw req.signal.reason ?? err;
         throw new AiMagicError("Could not reach AiMagic backend. Check your internet connection.", {

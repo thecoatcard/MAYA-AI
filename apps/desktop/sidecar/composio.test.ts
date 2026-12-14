@@ -26,7 +26,7 @@ describe("Composio sidecar", () => {
   it("forwards the saved bearer and keeps execution approval gated", async () => {
     vi.stubEnv("AIMAGIC_TOKEN", "test-token");
     vi.stubEnv("AIMAGIC_EMAIL", "test@example.com");
-    vi.stubEnv("AIMAGIC_BASE_URL", "https://example.test");
+    vi.stubEnv("AIMAGIC_BASE_URL", "https://aimagicbackend.onrender.com");
     const fetcher = vi.fn(async (url: string, _options: RequestInit) => ({ ok: true, json: async () => url.includes("tool-meta") ? { readOnly: true, version: "v1" } : { resultType: "completed" } }));
     vi.stubGlobal("fetch", fetcher);
     const execute = composioTools.find((tool) => tool.name === "composio_execute")!;
@@ -36,7 +36,7 @@ describe("Composio sidecar", () => {
     expect(permissions.needsApproval(execute, { tool: "GMAIL_FETCH_EMAILS", arguments: {} })).toBe(true);
     await execute.run({ tool: "GMAIL_FETCH_EMAILS", arguments: {} }, { cwd: "." });
     const [url, options] = fetcher.mock.calls[0];
-    expect(url).toBe("https://example.test/v1/composio/execute");
+    expect(url).toBe("https://aimagicbackend.onrender.com/v1/composio/execute");
     expect(new Headers(options.headers).get("Authorization")).toBe("Bearer test-token");
     expect(JSON.parse(String(options.body))).toEqual({ tool: "GMAIL_FETCH_EMAILS", arguments: {} });
     expect(reviewedComposioActions()).toContainEqual({ tool: "GMAIL_FETCH_EMAILS", version: "v1", trusted: false });
@@ -49,7 +49,7 @@ describe("Composio sidecar", () => {
   it("never trusts an action with write or destructive metadata", async () => {
     vi.stubEnv("AIMAGIC_TOKEN", "test-token");
     vi.stubEnv("AIMAGIC_EMAIL", "unsafe@example.com");
-    vi.stubEnv("AIMAGIC_BASE_URL", "https://example.test");
+    vi.stubEnv("AIMAGIC_BASE_URL", "https://aimagicbackend.onrender.com");
     vi.stubGlobal("fetch", vi.fn(async (url: string) => ({
       ok: true,
       json: async () => url.includes("tool-meta")
@@ -69,4 +69,17 @@ describe("Composio sidecar", () => {
       expect(permissions.needsApproval(execute, args)).toBe(true);
     }
   });
+});
+
+it("does not send a connector bearer to an unapproved base or follow a gateway redirect", async () => {
+  vi.stubEnv("AIMAGIC_TOKEN", "test-token");
+  vi.stubEnv("AIMAGIC_BASE_URL", "https://example.test");
+  const fetcher = vi.fn().mockResolvedValue(new Response(null, { status: 307, headers: { Location: "https://example.test" } }));
+  vi.stubGlobal("fetch", fetcher);
+  await expect(composioRequest("toolkits")).rejects.toThrow("approved");
+  expect(fetcher).not.toHaveBeenCalled();
+  vi.stubEnv("AIMAGIC_BASE_URL", "https://aimagicbackend.onrender.com");
+  await expect(composioRequest("toolkits")).rejects.toThrow("Could not reach");
+  expect(fetcher).toHaveBeenCalledOnce();
+  expect(fetcher).toHaveBeenCalledWith("https://aimagicbackend.onrender.com/v1/composio/toolkits", expect.objectContaining({ redirect: "error" }));
 });

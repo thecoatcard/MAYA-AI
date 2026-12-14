@@ -1,7 +1,8 @@
 import { z } from "zod";
 import type { Tool } from "@coatcard/core";
 
-const baseUrl = () => (process.env.AIMAGIC_BASE_URL?.trim() || "https://aimagicbackend.onrender.com").replace(/\/+$/, "");
+import { gatewayFetch, normalizeBaseUrl } from "@coatcard/models/gateway-policy";
+const baseUrl = () => normalizeBaseUrl(process.env.AIMAGIC_BASE_URL);
 const account = () => `${baseUrl()}|${process.env.AIMAGIC_EMAIL?.trim().toLowerCase() ?? ""}`;
 const reviewed = new Map<string, Map<string, string>>();
 const trusted = new Map<string, Set<string>>();
@@ -26,9 +27,10 @@ export function setComposioReadTrust(tool: string, enabled: boolean) {
 export async function composioRequest(path: string, body?: Record<string, unknown>) {
   const token = process.env.AIMAGIC_TOKEN?.trim();
   if (!token) throw new Error("Sign in to AiMagic to use connected apps.");
+  const origin = baseUrl();
   let response: Response;
   try {
-    response = await fetch(`${baseUrl()}/v1/composio/${path}`, {
+    response = await gatewayFetch(origin, `/v1/composio/${path}`, {
       method: body ? "POST" : "GET",
       headers: { Authorization: `Bearer ${token}`, Accept: "application/json", ...(body ? { "Content-Type": "application/json" } : {}) },
       ...(body ? { body: JSON.stringify(body) } : {}),

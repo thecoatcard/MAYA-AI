@@ -1,7 +1,7 @@
 /** Env-derived settings. Never returns key values, only counts and model names. */
 const split = (v?: string) => (v ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 
-// Keep in sync with geminiPoolFromEnv (packages/models) and liveOptionsFromEnv (packages/voice); a test pins the live default.
+// Keep in sync with geminiPoolFromEnv (packages/models) and the desktop Live availability policy.
 export const DEFAULT_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite"];
 export const DEFAULT_LIVE_MODELS = ["gemini-3.8-live", "gemini-3.8-live-extended-thinking"];
 

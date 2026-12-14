@@ -2,9 +2,8 @@
 // Tokens are encrypted via safeStorage (secretStore) and never returned to the renderer.
 import { z } from "zod";
 
-export const DEFAULT_AIMAGIC_BASE_URL = "https://aimagicbackend.onrender.com";
-
-const normalizeBaseUrl = (url) => ((url ?? "").trim() || DEFAULT_AIMAGIC_BASE_URL).replace(/\/+$/, "");
+import { AiMagicOriginError, DEFAULT_AIMAGIC_BASE_URL, gatewayFetch, normalizeBaseUrl } from "@coatcard/models/gateway-policy";
+export { DEFAULT_AIMAGIC_BASE_URL };
 
 const emailSchema = z.object({
   email: z.string().trim().email().max(254),
@@ -22,7 +21,7 @@ async function backendFetch(baseUrl, path, { method = "GET", token, body, timeou
   const headers = { Accept: "application/json" };
   if (token) headers.Authorization = `Bearer ${token}`;
   if (body !== undefined) headers["Content-Type"] = "application/json";
-  const res = await fetch(`${normalizeBaseUrl(baseUrl)}${path}`, {
+  const res = await gatewayFetch(baseUrl, path, {
     method,
     headers,
     body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -57,12 +56,15 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession })
     return {
       token: (env.AIMAGIC_TOKEN || process.env.AIMAGIC_TOKEN || "").trim(),
       email: (env.AIMAGIC_EMAIL || process.env.AIMAGIC_EMAIL || "").trim(),
-      baseUrl: normalizeBaseUrl(env.AIMAGIC_BASE_URL || process.env.AIMAGIC_BASE_URL),
+      baseUrl: env.AIMAGIC_BASE_URL || process.env.AIMAGIC_BASE_URL || DEFAULT_AIMAGIC_BASE_URL,
     };
   };
 
   async function fetchSessionState() {
     const { token, email, baseUrl } = readAuthEnv();
+    try { normalizeBaseUrl(baseUrl); } catch {
+      return { authenticated: false, email: email || null, role: null, plan: null, baseUrl: DEFAULT_AIMAGIC_BASE_URL, quota: null, offline: true };
+    }
     if (!token) {
       return { authenticated: false, email: email || null, role: null, plan: null, baseUrl, quota: null };
     }
@@ -118,16 +120,16 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession })
     guard(e);
     const parsed = emailSchema.safeParse(req);
     if (!parsed.success) return { ok: false, error: "Enter a valid email address." };
-    const baseUrl = normalizeBaseUrl(parsed.data.baseUrl || readAuthEnv().baseUrl);
     try {
+      const baseUrl = normalizeBaseUrl(parsed.data.baseUrl || readAuthEnv().baseUrl);
       const res = await backendFetch(baseUrl, "/auth/login", {
         method: "POST",
         body: { email: parsed.data.email },
       });
       if (!res.ok) return { ok: false, error: friendlyError(res.status, res.data, "Could not send verification code."), code: res.data?.code };
       return { ok: true, email: parsed.data.email, message: res.data?.message || "Code sent to your email." };
-    } catch {
-      return { ok: false, error: "Could not reach AiMagic backend. Check your internet connection." };
+    } catch (err) {
+      return { ok: false, error: err instanceof AiMagicOriginError ? err.message : "Could not reach AiMagic backend. Check your internet connection." };
     }
   });
 
@@ -135,8 +137,8 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession })
     guard(e);
     const parsed = verifySchema.safeParse(req);
     if (!parsed.success) return { ok: false, error: "Enter a valid email and 6-digit code." };
-    const baseUrl = normalizeBaseUrl(parsed.data.baseUrl || readAuthEnv().baseUrl);
     try {
+      const baseUrl = normalizeBaseUrl(parsed.data.baseUrl || readAuthEnv().baseUrl);
       const body = { email: parsed.data.email, otp: parsed.data.otp };
       if (parsed.data.referralCode) body.referralCode = parsed.data.referralCode;
       const res = await backendFetch(baseUrl, "/auth/verify", { method: "POST", body });
@@ -153,7 +155,7 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession })
       notifySession?.(session);
       return { ok: true, session, message: res.data.message || "Signed in successfully." };
     } catch (err) {
-      return { ok: false, error: err?.name === "SecretError" ? err.message : "Could not complete sign-in. Try again." };
+      return { ok: false, error: err instanceof AiMagicOriginError || err?.name === "SecretError" ? err.message : "Could not complete sign-in. Try again." };
     }
   });
 

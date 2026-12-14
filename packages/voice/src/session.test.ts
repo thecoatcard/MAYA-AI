@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { Permissions, ToolRegistry, type Tool } from "@coatcard/core";
-import { LiveSession, liveOptionsFromEnv, type LiveOptions, type LivePilotGuard } from "./index.js";
+import { LiveSession, type LiveOptions, type LivePilotGuard } from "./index.js";
 import type { ConnectArgs, LiveTransport, ToolResp } from "./transport.js";
 
 const tick = () => new Promise((r) => setTimeout(r, 5));
@@ -274,10 +274,6 @@ describe("LiveSession", () => {
     expect(h2.events.onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("liveOptionsFromEnv", () => {
-    expect(liveOptionsFromEnv({ GEMINI_API_KEY: "a" } as any)).toEqual({ keys: ["a"], models: ["gemini-3.8-live", "gemini-3.8-live-extended-thinking"] });
-    expect(liveOptionsFromEnv({ GEMINI_API_KEYS: "a, b", COATCARD_LIVE_MODELS: "x" } as any)).toEqual({ keys: ["a", "b"], models: ["x"] });
-  });
 });
 
 describe("LiveSession hardening", () => {

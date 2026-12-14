@@ -1,6 +1,6 @@
 import { redactError, redactSecrets, registerSecret, type Permissions, ToolContext, ToolRegistry } from "@coatcard/core";
 import { LiveSlotPicker, type LiveSlot } from "./picker.js";
-import { geminiTransport, type LiveTransport, type ToolCallReq, type ToolResp, type TransportFactory } from "./transport.js";
+import { type LiveTransport, type ToolCallReq, type ToolResp, type TransportFactory } from "./transport.js";
 
 export interface LiveEvents {
   onAudio(pcm24k: Uint8Array): void;
@@ -66,7 +66,8 @@ export class LiveSession {
   private constructor(private o: LiveOptions) {
     o.keys.forEach(registerSecret);
     this.picker = new LiveSlotPicker(o.keys, o.models, o.now);
-    this.factory = o.transport ?? geminiTransport;
+    if (!o.transport) throw new Error("AiMagic Live transport is unavailable.");
+    this.factory = o.transport;
   }
 
   static async start(opts: LiveOptions): Promise<LiveSession> {
@@ -300,11 +301,4 @@ export class LiveSession {
       return fail(errText(e), "error");
     }
   }
-}
-
-export function liveOptionsFromEnv(env = process.env): Pick<LiveOptions, "keys" | "models"> {
-  const split = (v?: string) => (v ?? "").split(",").map((s) => s.trim()).filter(Boolean);
-  const keys = split(env.GEMINI_API_KEYS || env.GEMINI_API_KEY);
-  const models = split(env.COATCARD_LIVE_MODELS);
-  return { keys, models: models.length ? models : ["gemini-3.8-live", "gemini-3.8-live-extended-thinking"] };
 }
