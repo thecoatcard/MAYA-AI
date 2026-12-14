@@ -23,7 +23,7 @@ const dirs: string[] = [];
 const tmp = async (p = "cc-desk-") => { const d = await mkdtemp(join(tmpdir(), p)); dirs.push(d); return d; };
 afterEach(async () => { for (const d of dirs.splice(0)) await rm(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); });
 
-interface Opts { env?: NodeJS.ProcessEnv; probes?: Deps["probes"]; disk?: boolean; stateFile?: boolean; agent?: (h: AgentHandlers, history: Message[]) => TextAgentLike["send"]; taskAgent?: Deps["makeTaskAgent"] }
+interface Opts { env?: NodeJS.ProcessEnv; probes?: Deps["probes"]; disk?: boolean; stateFile?: boolean; agent?: (h: AgentHandlers, history: Message[]) => TextAgentLike["send"]; taskAgent?: Deps["makeTaskAgent"]; startVoice?: Deps["startVoice"] }
 async function setup(o: Opts = {}) {
   const cwd = await tmp();
   const stateDir = await tmp("cc-state-");
@@ -54,10 +54,10 @@ async function setup(o: Opts = {}) {
       return a;
     },
     makeTaskAgent: o.taskAgent,
-    startVoice: async ({ events }) => {
+    startVoice: o.startVoice ?? (async ({ events }) => {
       voiceEvents = events;
       return { sendAudio: vi.fn(), sendText: vi.fn(), close: vi.fn() };
-    },
+    }),
   };
   const rpc = new Rpc(deps, (event, data) => events.push({ event, data }));
   const call = (method: string, params?: any) => rpc.handle({ id: 1, method, params });
@@ -597,4 +597,25 @@ it("registers versioned Office edits from nested folders as desktop artifacts", 
     expect.objectContaining({ path: "revisions/report.v2.docx", kind: "document" }),
   ]));
   expect(model.generate).not.toHaveBeenCalled();
+});
+
+describe("pending voice connection", () => {
+  it("does not acknowledge readiness twice and aborts when the user stops before handshake", async () => {
+    let signal: AbortSignal | undefined;
+    let resolveStart!: (session: { sendAudio: () => void; sendText: () => void; close: () => void }) => void;
+    const close = vi.fn();
+    const s = await setup({ disk: false, startVoice: (options) => {
+      signal = options.signal;
+      return new Promise(resolve => { resolveStart = resolve; });
+    } });
+    const first = s.call("voice.start");
+    await until(() => !!signal);
+    expect(await s.ok("voice.start")).toEqual({ ok: false, connecting: true });
+    expect(await s.ok("voice.audio", { pcmBase64: "AAA=" })).toEqual({ ok: false });
+    expect(await s.ok("voice.stop")).toEqual({ ok: true });
+    expect(signal?.aborted).toBe(true);
+    resolveStart({ sendAudio: vi.fn(), sendText: vi.fn(), close });
+    expect((await first).result).toEqual({ ok: false, stopped: true });
+    expect(close).toHaveBeenCalledOnce();
+  });
 });

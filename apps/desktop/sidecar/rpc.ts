@@ -128,7 +128,7 @@ export interface TaskAgentHandlers {
 export interface Deps {
   /** Build the text agent; `ask` routes permission prompts to the UI. */
   makeAgent(h: AgentHandlers): TextAgentLike;
-  startVoice(h: { ask: AskFn; askUser: AskUser; events: VoiceEventsLike; cwd: string; modes: ModeController; pilotTools?: LivePilotTools }): Promise<VoiceSessionLike>;
+  startVoice(h: { ask: AskFn; askUser: AskUser; events: VoiceEventsLike; cwd: string; modes: ModeController; signal: AbortSignal; pilotTools?: LivePilotTools }): Promise<VoiceSessionLike>;
   /** Separate agent (own history) for background tasks. Defaults to makeAgent with no-op text handlers. */
   makeTaskAgent?(h: TaskAgentHandlers): TaskAgentLike;
   workspace?: Workspace;
@@ -297,7 +297,7 @@ export class Rpc {
   private agent?: TextAgentLike;
   private voice?: VoiceSessionLike;
   private voiceGen = 0;
-  private voiceStarting = false;
+  private voiceStarting?: AbortController;
   private speechRequests = new Map<string, AbortController>();
   private instagramDraft?: AbortController;
   private chatQueue: Promise<unknown> = Promise.resolve();
@@ -748,6 +748,8 @@ export class Rpc {
     const v = this.voice;
     this.voice = undefined;
     this.voiceGen++;
+    this.voiceStarting?.abort();
+    this.voiceStarting = undefined;
     v?.close();
     this.denyPending("voice");
     if (v) this.emit("voice.closed", { reason });
@@ -1087,8 +1089,10 @@ export class Rpc {
         this.cancelSpeech(p.requestId.toLowerCase());
         return { ok: true };
       case "voice.start": {
-        if (this.voice || this.voiceStarting) return { ok: true, already: true };
-        this.voiceStarting = true;
+        if (this.voice) return { ok: true, already: true };
+        if (this.voiceStarting) return { ok: false, connecting: true };
+        const start = new AbortController();
+        this.voiceStarting = start;
         const gen = ++this.voiceGen;
         const current = this.workspacePilotCurrent(cwd);
         const vsteps = (this.voiceSteps = new VoiceSteps(this.emit));
@@ -1103,6 +1107,7 @@ export class Rpc {
         try {
           const session = await this.deps.startVoice({
             ...(pilotTools ? { pilotTools } : {}),
+            signal: start.signal,
             ask: this.askFor("voice"),
             askUser: this.questions.asker("voice", { turnId: () => "voice" }),
             cwd,
@@ -1142,10 +1147,11 @@ export class Rpc {
           this.voice = session;
           this.activity.push("voice", "Voice started", "ok");
         } catch (e) {
+          if (start.signal.aborted) return { ok: false, stopped: true };
           this.activity.push("error", `Voice failed to start: ${userError(e).message}`, "error");
           throw e;
         } finally {
-          this.voiceStarting = false;
+          if (this.voiceStarting === start) this.voiceStarting = undefined;
         }
         return { ok: true };
       }
@@ -1161,6 +1167,8 @@ export class Rpc {
         const v = this.voice;
         this.voice = undefined;
         this.voiceGen++; // invalidates a start in flight and any late events
+        this.voiceStarting?.abort();
+        this.voiceStarting = undefined;
         v?.close();
         this.denyPending("voice");
         if (v) this.activity.push("voice", "Voice stopped", "ok");
@@ -1319,6 +1327,8 @@ export class Rpc {
     this.instagramDraft?.abort();
     for (const id of this.speechRequests.keys()) this.cancelSpeech(id);
     this.voiceGen++;
+    this.voiceStarting?.abort();
+    this.voiceStarting = undefined;
     this.voice?.close();
     this.voice = undefined;
     this.tasks.abortAll();

@@ -124,12 +124,14 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
     };
     const release = () => {
       if (!pttRequested.current) return;
-      pttRequested.current = false; setPttHeld(false); void open(false);
+      pttRequested.current = false; setPttHeld(false);
+      if (!handsFreeRef.current && starting.current) stopSession();
+      else void open(false);
     };
     window.addEventListener("keydown", down); window.addEventListener("keyup", up);
     window.addEventListener("blur", release);
     return () => { window.removeEventListener("keydown", down); window.removeEventListener("keyup", up); window.removeEventListener("blur", release); };
-  }, [open]);
+  }, [open, stopSession]);
 
   // Mock mode has no real audio: simulate mic and playback levels so the voice visuals can be exercised.
   useEffect(() => {
@@ -145,7 +147,11 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
     return () => { cancelAnimationFrame(raf); emitLevel("mic", 0); emitLevel("play", 0); };
   }, [tp, live]);
 
-  useEffect(() => () => { attempt.current?.abort(); audio.close(); }, [audio]);
+  useEffect(() => () => {
+    attempt.current?.abort();
+    if (starting.current || liveRef.current) tp.call("voice.stop");
+    audio.close();
+  }, [audio, tp]);
 
   // Expose the already-enforced gate to the renderer, including temporary unmute for push-to-talk.
   const micActive = live && micOpen({ talking, userMuted: muted, handsFree, pttHeld });
