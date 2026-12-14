@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { Permissions, ToolRegistry, type Tool } from "@coatcard/core";
-import { LiveSession, liveOptionsFromEnv, type LiveOptions } from "./index.js";
+import { LiveSession, liveOptionsFromEnv, type LiveOptions, type LivePilotGuard } from "./index.js";
 import type { ConnectArgs, LiveTransport, ToolResp } from "./transport.js";
 
 const tick = () => new Promise((r) => setTimeout(r, 5));
@@ -68,6 +68,120 @@ describe("LiveSession", () => {
     expect(d.sent.tool[0][0]).toMatchObject({ isError: true, output: "User denied this action." });
     expect(d.events.onToolStatus).toHaveBeenCalledWith("echo", "denied");
   });
+
+  it("holds a write until its permission resolves, then returns the original call ID", async () => {
+    const h = harness();
+    let approve!: (value: "allow") => void;
+    const pending = new Promise<"allow">((resolve) => { approve = resolve; });
+    const ask = vi.fn(() => pending);
+    h.o.permissions = new Permissions(ask);
+    const s = await LiveSession.start(h.o);
+    try {
+      h.connects[0].handlers.onToolCalls([{ id: "pending-write", name: "echo", args: { x: 11 } }]);
+      await vi.waitFor(() => expect(ask).toHaveBeenCalledTimes(1));
+      expect(h.ran).not.toHaveBeenCalled();
+      expect(h.sent.tool).toEqual([]);
+      expect(h.events.onToolStatus).not.toHaveBeenCalledWith("echo", "run");
+
+      approve("allow");
+      await vi.waitFor(() => expect(h.sent.tool).toEqual([[{
+        id: "pending-write", name: "echo", output: "got 11",
+      }]]));
+      expect(h.ran).toHaveBeenCalledExactlyOnceWith({ x: 11 }, { cwd: "." });
+      expect(h.events.onToolStatus.mock.calls).toEqual([["echo", "run"], ["echo", "done"]]);
+    } finally {
+      approve("allow");
+      s.close();
+    }
+  });
+
+  it("advertises only pilot tools and never falls back to a legacy write", async () => {
+    const h = harness();
+    const spec = { ...h.o.tools.get("echo")!, name: "pilot_read" };
+    const execute = vi.fn(async () => ({ id: "wrong-id", name: "wrong-name", output: "test content" }));
+    h.o.pilotTools = { tools: new ToolRegistry([spec]), execute };
+    const s = await LiveSession.start(h.o);
+    try {
+      expect(h.connects[0].tools.map((tool) => tool.name)).toEqual(["pilot_read"]);
+      h.connects[0].handlers.onToolCalls([
+        { id: "legacy", name: "echo", args: { x: 1 } },
+        { id: "pilot", name: "pilot_read", args: { x: 1 } },
+      ]);
+      await vi.waitFor(() => expect(h.sent.tool).toEqual([[
+        { id: "legacy", name: "echo", output: "Tool unavailable in the workspace pilot.", isError: true },
+        { id: "pilot", name: "pilot_read", output: "test content" },
+      ]]));
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(h.ran).not.toHaveBeenCalled();
+    } finally {
+      s.close();
+    }
+  });
+
+  it.each(["reconnect", "close", "parent cancel"] as const)(
+    "invalidates pending pilot approval before an old connection can act: %s",
+    async (scenario) => {
+      const h = harness({ keys: ["k1"], models: ["m1"] });
+      const parent = new AbortController();
+      h.o.ctx.signal = parent.signal;
+      let resolveApproval!: () => void;
+      const approval = new Promise<void>((resolve) => { resolveApproval = resolve; });
+      let resolveOldObserved!: () => void;
+      const oldObserved = new Promise<void>((resolve) => { resolveOldObserved = resolve; });
+      const effect = vi.fn();
+      let oldGuard: LivePilotGuard | undefined;
+      const tools = new ToolRegistry([{ ...h.o.tools.get("echo")!, name: "pilot_edit" }]);
+      const execute: NonNullable<LiveOptions["pilotTools"]>["execute"] = async (c, guard) => {
+        if (c.id === "old") {
+          oldGuard = guard;
+          await approval;
+          // The real host and executor must both honour this guard. This fake models the effect boundary.
+          if (guard.isCurrent()) effect(c.id);
+          resolveOldObserved();
+        } else if (guard.isCurrent()) effect(c.id);
+        return { id: c.id, name: c.name, output: "fake result" };
+      };
+      const exec = vi.fn(execute);
+      h.o.pilotTools = { tools, execute: exec };
+      const s = await LiveSession.start(h.o);
+      try {
+        const original = h.connects[0].handlers;
+        original.onToolCalls([
+          { id: "old", name: "pilot_edit", args: { x: 1 } },
+          { id: "queued-old", name: "pilot_edit", args: { x: 2 } },
+        ]);
+        expect(oldGuard?.isCurrent()).toBe(true);
+        if (scenario === "reconnect") original.onGoAway();
+        else if (scenario === "close") s.close();
+        else parent.abort();
+        expect(oldGuard?.signal.aborted).toBe(true);
+        expect(oldGuard?.isCurrent()).toBe(false);
+        resolveApproval();
+        await oldObserved;
+        // Let Voice unwind its await before checking the outgoing responses.
+        await Promise.resolve();
+        expect(h.sent.tool).toEqual([]);
+        expect(effect).not.toHaveBeenCalled();
+        expect(exec).toHaveBeenCalledTimes(1);
+        expect(h.ran).not.toHaveBeenCalled();
+
+        if (scenario === "reconnect") {
+          await vi.waitFor(() => expect(h.events.onReconnect).toHaveBeenCalledTimes(1));
+          original.onToolCalls([{ id: "late-old", name: "pilot_edit", args: { x: 3 } }]);
+          h.connects[1].handlers.onToolCalls([{ id: "fresh", name: "pilot_edit", args: { x: 4 } }]);
+          await vi.waitFor(() => expect(h.sent.tool).toEqual([[
+            { id: "fresh", name: "pilot_edit", output: "fake result" },
+          ]]));
+          expect(effect.mock.calls).toEqual([["fresh"]]);
+          expect(exec).toHaveBeenCalledTimes(2);
+          expect(exec.mock.calls[1][1]).not.toBe(oldGuard);
+        }
+      } finally {
+        resolveApproval();
+        s.close();
+      }
+    },
+  );
 
   it("fails over on quota at start, then mid-session with summary", async () => {
     const h = harness({ failConnect: (_a, n) => (n === 1 ? { status: 429, message: "quota" } : undefined) });

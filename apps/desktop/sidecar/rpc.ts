@@ -10,6 +10,13 @@ import {
 import { PlanBroker, planReplySchema } from "./plans.js";
 import { QuestionBroker, questionReplySchema, type AskUser } from "./questions.js";
 import { previewField } from "./preview.js";
+import { ChatFilePilot, chatFilePilotEnabled, type FilePilotDiff } from "./chat-file-pilot.js";
+import { createVoiceFilePilot, voiceFilePilotEnabled } from "./voice-file-pilot.js";
+import type { LivePilotTools } from "@coatcard/voice";
+import type { FilePilotEffects } from "@coatcard/tools-fs";
+import { WorkspaceRunLedger } from "./workspace-run-ledger.js";
+import { guardedWorkerStatus } from "./guarded-workers.js";
+import type { AgentOptions } from "@coatcard/core";
 import { RagManager, type RagApi } from "./rag.js";
 import { redactSecrets, jobOutput, killJob, listJobsFor, onJobEvent, shutdownJobs } from "@coatcard/tools-fs";
 import { ActivityLog, summarizeArgs } from "./activity.js";
@@ -63,6 +70,7 @@ export interface TextAgentLike {
 }
 export interface AgentHandlers {
   ask: AskFn;
+  executeTool?: AgentOptions["executeTool"];
   /** ask_user: routes the model's question to the UI (question.request / question.reply). Resolves {cancelled:true} when abandoned. */
   askUser: AskUser;
   /** Optional: a rendered preview (e.g. gmail_preview) for the UI. */
@@ -121,7 +129,7 @@ export interface TaskAgentHandlers {
 export interface Deps {
   /** Build the text agent; `ask` routes permission prompts to the UI. */
   makeAgent(h: AgentHandlers): TextAgentLike;
-  startVoice(h: { ask: AskFn; askUser: AskUser; events: VoiceEventsLike; cwd: string; modes: ModeController }): Promise<VoiceSessionLike>;
+  startVoice(h: { ask: AskFn; askUser: AskUser; events: VoiceEventsLike; cwd: string; modes: ModeController; pilotTools?: LivePilotTools }): Promise<VoiceSessionLike>;
   /** Separate agent (own history) for background tasks. Defaults to makeAgent with no-op text handlers. */
   makeTaskAgent?(h: TaskAgentHandlers): TaskAgentLike;
   workspace?: Workspace;
@@ -247,6 +255,8 @@ const schemas = {
   "mode.set": z.object({ mode: z.enum(PERMISSION_MODES as unknown as [PermissionMode, ...PermissionMode[]]) }),
   "plan.reply": planReplySchema,
   "checkpoint.list": empty,
+  "chat.filePilot.recovery": empty,
+  "agents.workerPolicy": empty,
   "checkpoint.restore": z.object({ id: z.string().regex(/^[\w.-]{1,80}$/) }),
   "project.info": z.object({ refresh: z.boolean().optional() }),
   "rag.status": empty,
@@ -276,6 +286,10 @@ export function userError(e: unknown): UserError {
 const rpcMsg = (e: unknown) => { const u = describeError(e); return u.kind === "unknown" ? shortDetail(e, 300) : [u.message, u.hint].filter(Boolean).join(" "); };
 
 type Origin = "text" | "voice" | "task";
+const PILOT_TRANSITION_ACTIONS = new Set([
+  "chat.send", "voice.start", "workspace.set", "tasks.create", "tasks.start", "tasks.run", "task.run",
+  "chat.filePilot.recovery", "rag.reindex", "rag.status",
+]);
 
 /** Optional plain-text summary a tool wants shown with its approval card (e.g. create_agent: tools it will be granted). */
 const approvalNoteField = (tool: object, args: unknown, cwd: string): { note?: string } => {
@@ -299,7 +313,12 @@ export class Rpc {
   private checkpoints: CheckpointStore;
   /** Live permission controller of every running task (its OWN mode; the global one never reaches it). */
   private taskModes = new Map<string, ModeController>();
-  private pending = new Map<string, { resolve: (d: Decision | DecisionDetail) => void; origin: Origin; taskId?: string; tool: ToolLike; args: unknown; cwd: string; patch: Record<string, unknown> }>();
+  private pending = new Map<string, { resolve: (d: Decision | DecisionDetail) => void; origin: Origin; taskId?: string; tool: ToolLike; args: unknown; cwd: string; patch: Record<string, unknown>; filePilot?: true }>();
+  private chatFilePilot?: ChatFilePilot;
+  private chatFilePilotRoot?: string;
+  private filePilotModeRevision = 0;
+  private readonly filePilotLedgers = new Map<string, WorkspaceRunLedger>();
+  private filePilotRecoveryUpdate = 0;
 
   readonly workspace: Workspace;
   readonly activity: ActivityLog;
@@ -313,6 +332,8 @@ export class Rpc {
   readonly rag: RagManager;
   readonly secrets: SecretsApplier;
   private agentStale = false;
+  private pilotWorkspaceSwitching = false;
+  private pilotWorkspaceReservations = 0;
   private sessions: SessionStore;
   private env: NodeJS.ProcessEnv;
   private sid?: string;
@@ -338,7 +359,9 @@ export class Rpc {
     this.mcp = deps.mcp ?? new McpManager({ env: this.env, cwd: this.workspace.cwd });
     this.offMcp = this.mcp.onStatus((e) => this.emit("mcp.status", e)); // {server, scope, status, error?, toolCount}
     this.activity = new ActivityLog((item) => this.emit("activity", { item }));
-    this.rag = new RagManager(this.emit, deps.rag, this.env);
+    this.rag = new RagManager((event, data) => {
+      if (!this.workspacePilotEnabled() || (!this.pilotWorkspaceSwitching && (data as { cwd?: string })?.cwd === this.workspace.cwd)) this.emit(event, data);
+    }, deps.rag, this.env);
     this.modes = deps.modes ?? new ModeController("manual");
     this.checkpoints = new CheckpointStore(this.workspace.cwd);
     this.mentions = new MentionHost({
@@ -351,6 +374,13 @@ export class Rpc {
     });
     // Mode changes are surfaced (event + activity) and persisted per workspace (never allow-all, never the startup load itself).
     this.modes.subscribe((mode, reason, prev) => {
+      this.filePilotModeRevision++;
+      // Old diffs do not become approvable again when returning to the previous mode.
+      for (const [id, pending] of this.pending) if (pending.filePilot) {
+        this.pending.delete(id);
+        pending.resolve("deny");
+        this.emit("permission.cancel", { id });
+      }
       this.emit("mode", { mode, ...(reason ? { reason } : {}) });
       this.activity.push("session", `Mode: ${prev} -> ${mode}${reason ? ` (${reason})` : ""}`, "ok");
       if (reason !== "startup" && PERSISTABLE_MODES.includes(mode)) saveWorkspaceMode(this.workspace.cwd, mode);
@@ -454,6 +484,32 @@ export class Rpc {
     return new Promise<Decision | DecisionDetail>((resolve) => { this.pending.set(id, { resolve, origin, taskId, tool, args, cwd: this.workspace.cwd, patch: {} }); this.refreshWaiting(taskId); });
   };
 
+  private askFilePilot(diff: FilePilotDiff, expiresAt: number, origin: "text" | "voice" = "text", signal?: AbortSignal): Promise<boolean> {
+    if (this.pending.size >= LIMITS.pendingPermissions || Date.now() >= expiresAt || signal?.aborted || this.modes.get() === "plan") return Promise.resolve(false);
+    const id = randomUUID();
+    return new Promise((resolve) => {
+      const finish = (allowed: boolean) => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", cancel);
+        resolve(allowed && Date.now() < expiresAt && !signal?.aborted);
+      };
+      const cancel = () => {
+        if (this.pending.delete(id)) {
+          finish(false);
+          this.emit("permission.cancel", { id });
+        }
+      };
+      const timer = setTimeout(cancel, Math.max(0, expiresAt - Date.now()));
+      timer.unref?.();
+      this.pending.set(id, {
+        resolve: (d) => finish(d === "allow"), origin, tool: { name: "edit_file", risk: "write" },
+        args: { path: diff.path }, cwd: this.workspace.cwd, patch: {}, filePilot: true,
+      });
+      signal?.addEventListener("abort", cancel, { once: true });
+      this.emit("permission.request", { id, tool: "edit_file", risk: "write", args: { path: diff.path }, fileDiff: diff, turnId: origin === "voice" ? "voice" : this.turn?.id });
+    });
+  }
+
   /** Deny (and tell the UI to drop the card for) every pending request of an origin (optionally of one task). Pending questions are cancelled too. */
   private denyPending(origin?: Origin, taskId?: string) {
     this.questions.cancel(origin, taskId);
@@ -489,9 +545,112 @@ export class Rpc {
     this.activity.push("error", m, "error");
   }
 
+  private workspacePilotEnabled(): boolean {
+    return chatFilePilotEnabled(this.env) || voiceFilePilotEnabled(this.env);
+  }
+
+  /** Equality alone is insufficient when a request outlives a switch from A to B and back to A. */
+  private workspacePilotCurrent(root = this.workspace.cwd): () => boolean {
+    const generation = this.workspace.generation;
+    return () => this.workspace.cwd === root && this.workspace.generation === generation && !this.pilotWorkspaceSwitching;
+  }
+
+  private async reservePilotWorkspace<T>(run: (assertCurrent: () => void) => Promise<T>): Promise<T> {
+    if (!this.workspacePilotEnabled()) return run(() => {});
+    const current = this.workspacePilotCurrent();
+    const assertCurrent = () => { if (!current()) throw new Error("Workspace changed. Run the action again in the selected workspace."); };
+    assertCurrent();
+    this.pilotWorkspaceReservations++;
+    try { return await run(assertCurrent); }
+    finally { this.pilotWorkspaceReservations--; }
+  }
+
+  private filePilotDurableEnabled(): boolean {
+    return this.env.COATCARD_DESKTOP_DURABLE_PILOT === "1"
+      && (chatFilePilotEnabled(this.env) || voiceFilePilotEnabled(this.env));
+  }
+
+  private filePilotLedgerFor(root: string): WorkspaceRunLedger {
+    const key = process.platform === "win32" ? root.toLowerCase() : root;
+    let ledger = this.filePilotLedgers.get(key);
+    if (!ledger) {
+      if (this.filePilotLedgers.size >= 32) throw new Error("Restart the app before opening another durable pilot workspace.");
+      ledger = new WorkspaceRunLedger({ root, userData: desktopMemoryDir(this.env) });
+      this.filePilotLedgers.set(key, ledger);
+    }
+    return ledger;
+  }
+
+  private async filePilotRecovery(root: string) {
+    if (!this.filePilotDurableEnabled()) return { enabled: false, blocked: false, attempts: [] };
+    try {
+      const { blocked, blockedReason, entries } = await this.filePilotLedgerFor(root).status();
+      return { enabled: true, blocked, ...(blockedReason ? { blockedReason } : {}), attempts: entries };
+    } catch {
+      return { enabled: true, blocked: true, blockedReason: "ledger_unavailable", attempts: [] };
+    }
+  }
+
+  private emitFilePilotRecovery(root: string) {
+    const current = this.workspacePilotCurrent(root);
+    if (!current()) return;
+    const revision = ++this.filePilotRecoveryUpdate;
+    void this.filePilotRecovery(root).then((state) => {
+      if (current() && this.filePilotRecoveryUpdate === revision) this.emit("chat.filePilot.recovery", state);
+    }).catch(() => {});
+  }
+
+  private filePilotEffects(root: string, surface: "chat" | "voice"): FilePilotEffects | undefined {
+    if (!this.filePilotDurableEnabled()) return undefined;
+    const ledger = this.filePilotLedgerFor(root);
+    const current = this.workspacePilotCurrent(root);
+    const assertCurrent = () => { if (!current()) throw new Error("Workspace changed. Request a fresh file action."); };
+    const notify = () => { if (current()) this.emitFilePilotRecovery(root); };
+    const assertCanMutate = async () => {
+      assertCurrent();
+      const state = await this.filePilotRecovery(root);
+      assertCurrent();
+      if (state.blocked) {
+        notify();
+        throw new Error(state.blockedReason === "running" ? "Another workspace file operation is running." : "Workspace recovery is required before more edits.");
+      }
+    };
+    return {
+      assertCanMutate,
+      begin: async (intent) => {
+        assertCurrent();
+        let attemptId: string;
+        try { ({ attemptId } = await ledger.begin({ ...intent, surface })); }
+        finally { notify(); }
+        return {
+          assertActive: async () => { assertCurrent(); await ledger.assertActive(attemptId); assertCurrent(); },
+          finish: async (outcome, receiptId) => {
+            // Always finalize the original workspace's journal; only its UI event can go stale.
+            try { await ledger.finish(attemptId, { outcome, ...(receiptId ? { receiptId } : {}) }); }
+            finally { notify(); }
+          },
+        };
+      },
+    };
+  }
+
   private getAgent(): TextAgentLike {
+    if (chatFilePilotEnabled(this.env) && this.chatFilePilotRoot !== this.workspace.cwd) {
+      this.chatFilePilotRoot = this.workspace.cwd;
+      const current = this.workspacePilotCurrent();
+      this.chatFilePilot = new ChatFilePilot({
+        root: this.workspace.cwd,
+        effects: this.filePilotEffects(this.workspace.cwd, "chat"),
+        runId: () => this.turn?.id,
+        isCurrentWorkspace: (root) => current() && this.workspace.cwd === root,
+        canEdit: () => this.modes.get() !== "plan", modeRevision: () => this.filePilotModeRevision,
+        ask: (diff, expiresAt) => current() ? this.askFilePilot(diff, expiresAt) : Promise.resolve(false),
+        receipt: (receipt) => { if (current()) this.emit("chat.filePilot.receipt", receipt); },
+      });
+    }
     return (this.agent ??= this.deps.makeAgent({
       ask: this.askFor("text"),
+      ...(this.chatFilePilot ? { executeTool: this.chatFilePilot.execute } : {}),
       askUser: this.questions.asker("text", { turnId: () => this.turn?.id }),
       showPreview: (p) => this.emit("tool.preview", { turnId: this.turn?.id, ...previewField(p) }),
       cwd: this.workspace.cwd,
@@ -610,18 +769,25 @@ export class Rpc {
     }
     const p = parsed.data as any;
     const cwd = this.workspace.cwd;
+    if (this.pilotWorkspaceSwitching && PILOT_TRANSITION_ACTIONS.has(method)) {
+      throw new Error("Wait for the workspace switch to finish.");
+    }
     switch (method) {
-      case "chat.send": {
+      case "chat.send": return this.reservePilotWorkspace(async (assertCurrent) => {
         // `@` mentions and `/` commands are expanded here (shared by every typed path); the UI gets chips + notices.
         // Pasted images are validated (magic bytes, caps) before anything else; a rejection is a plain RPC error and nothing is emitted.
         const pasted = p.images?.length ? decodeImages(p.images) : [];
         const prep = await this.mentions.prepare(p.text, { imageSlots: IMAGE_LIMITS.count - pasted.length, imageBytes: IMAGE_LIMITS.totalBytes - pasted.reduce((n, d) => n + d.bytes.length, 0) });
+        assertCurrent();
         if (prep.command) { this.emit("command.result", prep.command); this.emit("chat.done", { command: true }); return { ok: true, command: prep.command }; }
         const imgs: DecodedImage[] = [...pasted, ...(prep.images ?? [])];
         const imageParts: ImagePart[] = imgs.map(imagePart);
         if (imgs.length) {
           if (!this.sid) { this.sid = this.newId(); this.sTitle = ""; this.sRenamed = false; this.emitSession(); }
-          for (const d of imgs) await saveAttachment(cwd, this.sid, d.bytes, d.mime); // stored under .coatcard/attachments/<session>/; throws "storage full" before anything is emitted
+          for (const d of imgs) {
+            await saveAttachment(cwd, this.sid, d.bytes, d.mime);
+            assertCurrent();
+          }
         }
         this.emit("chat.user", { text: prep.display, mentions: prep.mentions, ...(imageParts.length ? { images: imageRefs({ role: "user", parts: imageParts }) } : {}) });
         for (const w of prep.warnings) this.emit("notice", { level: "warn", message: redactSecrets(w).slice(0, 300) });
@@ -651,6 +817,7 @@ export class Rpc {
           .catch((e) => { this.fail(e); })
           .finally(async () => {
             if (this.pending.size) this.denyPending("text");
+            if (turn) this.chatFilePilot?.cancelRun(turn.id);
             await this.autosave(agent, sid, cwd);
             this.chatsInFlight--;
             this.turn = undefined;
@@ -658,8 +825,9 @@ export class Rpc {
             this.emit("chat.done", {}); // exactly once per chat.send: after the last reply, an error, or chat.abort
           });
         return { ok: true };
-      }
+      });
       case "chat.abort":
+        if (this.turn) this.chatFilePilot?.cancelRun(this.turn.id);
         try { this.agent?.abort?.(); } catch { /* ignore */ }
         this.denyPending("text");
         return { ok: true };
@@ -667,22 +835,37 @@ export class Rpc {
         return this.workspace.info();
       case "workspace.set": {
         this.assertIdle("switch workspace");
-        await this.closeConversationVoice("workspace changed");
-        const info = await this.workspace.set(p.path);
-        // Everything bound to the old folder is dropped: agent (tools ctx), conversation, voice context, tasks.
-        this.agent = undefined;
-        this.sid = undefined; this.sTitle = ""; this.sRenamed = false;
-        void shutdownJobs(cwd).catch(() => {}); // background jobs belong to the folder being left
-        this.plans.cancel();
-        this.checkpoints = new CheckpointStore(info.cwd);
-        this.modes.set(loadWorkspaceMode(info.cwd), "startup"); // each workspace has its own mode (allow-all never carries over)
-        void projectInfo(info.cwd).catch(() => {});
-        await this.tasks.load(info.cwd);
-        this.rag.open(info.cwd); // stops the previous folder's indexing first
-        void this.mcp.useWorkspace(info.cwd).then(() => this.mcp.warmup()).catch(() => {}); // servers of the old folder are stopped (process trees killed)
+        const guarded = this.workspacePilotEnabled();
+        if (guarded && this.pilotWorkspaceReservations) throw new Error("Wait for the current workspace action to finish preparing.");
+        if (guarded) this.pilotWorkspaceSwitching = true;
+        let info: ReturnType<Workspace["info"]>;
+        try {
+          await this.closeConversationVoice("workspace changed");
+          info = await this.workspace.set(p.path);
+          if (guarded) {
+            this.rag.stop();
+            this.chatFilePilot = undefined;
+            this.chatFilePilotRoot = undefined;
+          }
+          // Everything bound to the old folder is dropped: agent (tools ctx), conversation, voice context, tasks.
+          this.agent = undefined;
+          this.sid = undefined; this.sTitle = ""; this.sRenamed = false;
+          void shutdownJobs(cwd).catch(() => {}); // background jobs belong to the folder being left
+          this.plans.cancel();
+          this.checkpoints = new CheckpointStore(info.cwd);
+          this.modes.set(loadWorkspaceMode(info.cwd), "startup"); // each workspace has its own mode (allow-all never carries over)
+          void projectInfo(info.cwd).catch(() => {});
+          await this.tasks.load(info.cwd);
+          this.rag.open(info.cwd); // stops the previous folder's indexing first
+          void this.mcp.useWorkspace(info.cwd).then(() => this.mcp.warmup()).catch(() => {}); // servers of the old folder are stopped (process trees killed)
+        } finally {
+          if (guarded) this.pilotWorkspaceSwitching = false;
+        }
         this.emit("workspace", { cwd: info.cwd, name: info.name });
+        if (guarded) this.emit("rag.status", this.rag.status(info.cwd));
+        if (this.filePilotDurableEnabled()) this.emitFilePilotRecovery(info.cwd);
         this.emitSession();
-        this.activity.push("session", `Workspace: ${info.name}`, "ok");
+        this.activity.push("session", "Workspace: " + info.name, "ok");
         return info;
       }
       case "sessions.list":
@@ -912,9 +1095,19 @@ export class Rpc {
         if (this.voice || this.voiceStarting) return { ok: true, already: true };
         this.voiceStarting = true;
         const gen = ++this.voiceGen;
+        const current = this.workspacePilotCurrent(cwd);
         const vsteps = (this.voiceSteps = new VoiceSteps(this.emit));
+        const pilotTools = voiceFilePilotEnabled(this.env) ? createVoiceFilePilot({
+          root: cwd,
+          effects: this.filePilotEffects(cwd, "voice"),
+          current: () => gen === this.voiceGen && current(),
+          canEdit: () => this.modes.get() !== "plan", modeRevision: () => this.filePilotModeRevision,
+          ask: (diff, expiresAt, signal) => current() ? this.askFilePilot(diff, expiresAt, "voice", signal) : Promise.resolve(false),
+          receipt: (receipt) => { if (current()) this.emit("chat.filePilot.receipt", receipt); },
+        }) : undefined;
         try {
           const session = await this.deps.startVoice({
+            ...(pilotTools ? { pilotTools } : {}),
             ask: this.askFor("voice"),
             askUser: this.questions.asker("voice", { turnId: () => "voice" }),
             cwd,
@@ -997,6 +1190,14 @@ export class Rpc {
         return { ok: true };
       case "checkpoint.list":
         return { checkpoints: await this.checkpoints.list() };
+      case "agents.workerPolicy":
+        return guardedWorkerStatus(this.env);
+      case "chat.filePilot.recovery": {
+        const current = this.workspacePilotCurrent(cwd);
+        const recovery = await this.filePilotRecovery(cwd);
+        if (recovery.enabled && !current()) throw new Error("Workspace changed. Check recovery in the selected workspace.");
+        return recovery;
+      }
       case "checkpoint.restore": {
         this.assertIdle("restore a checkpoint");
         const restored = await this.checkpoints.restore(p.id);
@@ -1031,6 +1232,12 @@ export class Rpc {
       case "permission.reply": {
         const r = this.pending.get(p.id);
         if (!r) throw new Error("unknown permission id"); // unknown or already answered (duplicate)
+        if (r.filePilot) {
+          if ((p.decision !== "allow" && p.decision !== "deny") || p.prefix !== undefined || p.feedback !== undefined) throw new Error("This edit accepts only one-time approval or denial.");
+          this.pending.delete(p.id);
+          r.resolve(p.decision);
+          return { ok: true };
+        }
         if (p.decision === "revise") {
           if (!p.feedback?.text) throw new Error("revise requires feedback.text");
           if (r.origin === "voice") throw new Error("revise is not supported for voice requests");
@@ -1117,6 +1324,7 @@ export class Rpc {
     for (const id of this.speechRequests.keys()) this.cancelSpeech(id);
     if (this.voice || this.voiceStarting) this.stopVoice("client closed");
     void this.flushVoiceTranscript();
+    if (this.turn) this.chatFilePilot?.cancelRun(this.turn.id);
     this.denyPending();
   }
 
@@ -1131,6 +1339,7 @@ export class Rpc {
     this.offJobs?.(); this.offJobs = undefined;
     void shutdownJobs().catch(() => {});
     try { this.agent?.abort?.(); } catch { /* ignore */ }
+    if (this.turn) this.chatFilePilot?.cancelRun(this.turn.id);
     this.denyPending();
     const ragClosed = this.rag.close();
     this.offMcp?.(); this.offMcp = undefined;

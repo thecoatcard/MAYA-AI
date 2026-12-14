@@ -96,6 +96,43 @@ describe("tasks.* CRUD", () => {
     s.rpc.shutdown();
   });
 
+  it("cancels only its own task approval and rejects duplicate or stale replies", async () => {
+    const asks = new Map<string, Parameters<NonNullable<Deps["makeTaskAgent"]>>[0]["ask"]>();
+    const s = await setup((h) => {
+      asks.set(h.taskId, h.ask);
+      return { send: () => new Promise<string>(() => {}) };
+    });
+    try {
+      const first = (await s.ok("tasks.create", { prompt: "edit a.txt" })).id;
+      const second = (await s.ok("tasks.create", { prompt: "edit b.txt" })).id;
+      await s.ok("tasks.start", { id: first });
+      await s.ok("tasks.start", { id: second });
+
+      const tool = { name: "write_file", risk: "write" } as const;
+      const a = asks.get(first)!(tool, { path: "a.txt" });
+      const b = asks.get(second)!(tool, { path: "b.txt" });
+      const aCard = s.of("permission.request").find((event) => event.taskId === first);
+      const bCard = s.of("permission.request").find((event) => event.taskId === second);
+      expect((await s.ok("tasks.get", { id: first })).status).toBe("waiting-input");
+      expect((await s.ok("tasks.get", { id: second })).status).toBe("waiting-input");
+
+      await s.ok("tasks.cancel", { id: first });
+      expect(await a).toBe("deny");
+      expect(s.of("permission.cancel")).toEqual([{ id: aCard.id }]);
+      expect((await s.ok("tasks.get", { id: first })).status).toBe("cancelled");
+      expect((await s.call("permission.reply", { id: aCard.id, decision: "allow" })).error).toMatch(/unknown permission id/);
+      expect((await s.ok("tasks.get", { id: second })).status).toBe("waiting-input");
+
+      await s.ok("permission.reply", { id: bCard.id, decision: "allow" });
+      expect(await b).toBe("allow");
+      expect((await s.ok("tasks.get", { id: second })).status).toBe("running");
+      expect((await s.call("permission.reply", { id: bCard.id, decision: "allow" })).error).toMatch(/unknown permission id/);
+    } finally {
+      await s.rpc.shutdown();
+      await s.rpc.tasks.flush();
+    }
+  });
+
   it("a finished task can be re-run with a fresh log; legacy task.run still works", async () => {
     let n = 0;
     const s = await setup((h) => ({ send: async () => { h.onText(`run${++n}`); return `r${n}`; } }));

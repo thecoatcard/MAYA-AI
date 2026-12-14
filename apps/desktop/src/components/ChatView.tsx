@@ -15,6 +15,7 @@ import { Button } from "../ui/index.js";
 import { PlusIcon } from "./Icons.js";
 import { ModeBar, usePanelAvailable } from "./ModeBar.js";
 import { PermissionCard } from "./PermissionCard.js";
+import { filePilotRecoveryMessage } from "../lib/filePilotRecovery.js";
 import { PlanCard } from "./PlanCard.js";
 import { TodoPanel } from "./TodoPanel.js";
 import { revealPanel } from "../lib/workbench/bus.js";
@@ -55,6 +56,7 @@ export function ChatView({ chat, mode, jobs, checkpoints, workspaceName, onManag
   const plan = chat.pendingPlan;
   const planInPanel = usePanelAvailable("rightPanel", "plan");
   const interrupts = !!plan || chat.perms.length > 0;
+  const recovery = chat.filePilotRecovery && filePilotRecoveryMessage(chat.filePilotRecovery);
   const toolbar = (
     <ModeBar mode={mode.mode} pending={mode.pending} onSet={(m) => void mode.setMode(m)} modeSupported={!mode.unsupported}
       jobs={jobs} cps={checkpoints} busy={chat.busy} onNotice={chat.notice} />
@@ -65,12 +67,21 @@ export function ChatView({ chat, mode, jobs, checkpoints, workspaceName, onManag
         <PageToolbar title={chat.title} actions={<><span className="mode" aria-label="Mode">{voiceOn ? "Voice" : "Text"}</span><Button variant="primary" size="sm" onClick={onNewConversation}><PlusIcon size={16} /> New conversation</Button></>} />
         {empty ? <EmptyState onPick={(t) => setDraft(t)} workspaceName={workspaceName} onManage={onManage} /> : <MessageList items={shown.items} turns={shown.turns} busy={chat.busy} onRegenerate={chat.regenerate} questions={shown.questions} onAnswerQuestion={chat.answerQuestion} />}
         <div className="dock">
+          {recovery && <div className="dock-blocks" role="status" aria-live="polite">
+            <div className="int">
+              <strong>{recovery.title}</strong>
+              <p>{recovery.message}</p>
+            </div>
+          </div>}
           {interrupts && (
             <div className="dock-blocks">
               {plan && <PlanCard key={plan.req.id} entry={plan} onReply={chat.replyPlan} onOpenPanel={() => revealPanel("rightPanel", "plan")} />}
               {chat.perms.map((p) => <PermissionCard key={p.id} perm={p} onReply={chat.reply} onPreview={chat.previewPerm} onRevise={chat.revisePerm} />)}
             </div>
           )}
+          {chat.filePilotReceipt && <div className="dock-blocks">
+            <span>Edited {chat.filePilotReceipt.path}</span>
+          </div>}
           <TodoPanel todos={chat.todos} inPanel={planInPanel} />
           <Composer value={draft} onChange={setDraft} workspaceName={workspaceName} onManage={onManage}
             busy={chat.busy} waitingForAnswer={!!chat.pendingQuestion || !!plan} answering={!!chat.pendingQuestion?.req.allowFreeText} voiceOn={voiceOn} voiceConnecting={voiceOn && !voiceLive} voiceTalking={voiceTalking} onToggleVoice={onToggleVoice} muted={muted} onToggleMute={onToggleMute}
