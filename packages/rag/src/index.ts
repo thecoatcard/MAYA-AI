@@ -9,17 +9,19 @@ export { ragTools, defang, MAX_OUTPUT, type RagToolsOptions } from "./tools.js";
 export { hybridSearch, type SearchHit, type SearchOptions, type SearchResult } from "./search.js";
 export { runIndex, walk, decodeText, type IndexOptions, type IndexResult, type Progress } from "./indexer.js";
 export { chunkText, ftsQuery, splitIdent, type Chunk, type ChunkOptions } from "./chunk.js";
-export { aimagicEmbedder, geminiEmbedder, localEmbedder, autoEmbedder, probeLocal, embedderFromEnv, spaceId, normalize, classifyEmbedError, EmbedUnavailableError, LOCAL_INSTALL_HINT, type Embedder, type EmbedKind, type AiMagicEmbedderOptions, type GeminiEmbedderOptions, type LocalEmbedderOptions } from "./embed.js";
+export { aimagicEmbedder, embedderFromEnv, spaceId, normalize, EmbedUnavailableError, type Embedder, type EmbedKind, type AiMagicEmbedderOptions } from "./embed.js";
 export { loadSession, saveSession, pruneSessions, type SessionState } from "./session.js";
 export { RagStore, type Stats } from "./store.js";
 export { getWorkspace, startIndex, closeWorkspaces, guardWorkspace, realWorkspace, type Workspace } from "./workspace.js";
 export { globToRegex, parseGitignore, IgnoreStack, languageOf } from "./ignore.js";
 
 export interface AutoIndexOptions {
-  /** Default: Gemini from env; null/absent key => keyword-only. */
+  /** Default: AI Magic Backend from env; null => keyword-only. */
   embedder?: Embedder | null;
   onProgress?: (p: Progress) => void;
   signal?: AbortSignal;
+  /** Explicitly rebuild the full semantic index instead of refreshing it incrementally. */
+  full?: boolean;
   /** Limit to these top-level paths. */
   roots?: string[];
 }
@@ -47,7 +49,7 @@ export function autoIndex(cwd: string, o: AutoIndexOptions = {}): AutoIndexHandl
     return unavailable(`index failed: ${redactSecrets(error instanceof Error ? error.message : String(error))}`, true);
   }
   const embedder = o.embedder === undefined ? embedderFromEnv() : o.embedder;
-  const extra: Omit<IndexOptions, "signal"> = { onProgress: o.onProgress, roots: o.roots };
+  const extra: Omit<IndexOptions, "signal"> = { onProgress: o.onProgress, roots: o.roots, full: o.full };
   const done = startIndex(ws, embedder, { ...extra, signal: o.signal });
   const ctl = ws.ctl;
   return {

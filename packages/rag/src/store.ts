@@ -58,9 +58,10 @@ export class RagStore {
   readonly path: string;
   private closed = false;
 
-  constructor(cwd: string) {
+  constructor(cwd: string, filename = "index.sqlite") {
+    if (filename !== "index.sqlite" && !/^index-migration-[0-9a-f-]{36}\.sqlite$/.test(filename)) throw new Error("Invalid RAG index filename");
     const dir = storageDirectory(cwd, true);
-    this.path = join(dir, "index.sqlite");
+    this.path = join(dir, filename);
     for (const path of [this.path, this.path + "-wal", this.path + "-shm", this.path + "-journal"]) {
       try {
         const entry = lstatSync(path);
@@ -86,6 +87,31 @@ export class RagStore {
     } catch (error) {
       this.close();
       throw error;
+    }
+  }
+
+  version(): number {
+    return Number((this.db.prepare("PRAGMA data_version").get() as { data_version: number }).data_version);
+  }
+
+  /** Install a completely built replacement atomically; failures leave the previous public index untouched. */
+  replaceFrom(path: string, expectedVersion: number, expectedSpace: string | undefined) {
+    this.db.prepare("ATTACH DATABASE ? AS rag_replacement").run(path);
+    try {
+      this.tx(() => {
+        if (this.version() !== expectedVersion || this.getMeta("space") !== expectedSpace) {
+          throw new Error("Index changed during rebuild. No replacement was installed.");
+        }
+        this.db.exec(`
+          DELETE FROM fts; DELETE FROM chunks; DELETE FROM files; DELETE FROM meta;
+          INSERT INTO files(path,mtime,size,hash,lang) SELECT path,mtime,size,hash,lang FROM rag_replacement.files;
+          INSERT INTO chunks(id,path,start,end_,lang,text,h,emb) SELECT id,path,start,end_,lang,text,h,emb FROM rag_replacement.chunks;
+          INSERT INTO fts(rowid,body,path) SELECT rowid,body,path FROM rag_replacement.fts;
+          INSERT INTO meta(key,value) SELECT key,value FROM rag_replacement.meta;
+        `);
+      });
+    } finally {
+      this.db.exec("DETACH DATABASE rag_replacement");
     }
   }
 

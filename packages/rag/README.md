@@ -20,32 +20,19 @@ const handle = autoIndex(cwd);                               // background incre
 - **Guards:** filesystem roots, the user profile and its Documents/Desktop/Downloads, and OS directories are refused;
   workspaces with more than 50k indexable files are refused unless `reindex {full:true}`.
 
-## Embeddings (`COATCARD_EMBED_PROVIDER`)
+## Embeddings
 
-| value | behaviour |
-| --- | --- |
-| `auto` (default) | local Ollama if reachable (cached probe, re-probed every ~60s), else Gemini key pool, else keyword-only |
-| `local` | Ollama at `COATCARD_EMBED_URL` (default `http://127.0.0.1:11434`), model `nomic-embed-text` (768d); `mxbai-embed-large` (1024d) and `bge-m3` work too, the dimension is read from the first response |
-| `gemini` | `gemini-embedding-001`, 768d, rotating `GEMINI_API_KEYS` with cooldown |
-| `none` | keyword-only |
+Semantic retrieval uses only the approved AI Magic Backend over HTTPS. It requires a signed-in account.
+Eligible indexed code chunks and search queries are sent to that gateway for embeddings. To keep retrieval
+keyword-only, set `COATCARD_EMBED_PROVIDER=none`. There is no Ollama, direct Gemini, or alternate-origin fallback.
+The older `auto` and `gemini` values also select the Backend. A stored `local` setting or legacy
+`COATCARD_EMBED_URL` must be removed explicitly before Backend embeddings are used.
 
-`COATCARD_EMBED_MODEL` applies to the chosen provider (in `auto`, a `gemini*` name goes to Gemini, anything else to local);
-`COATCARD_EMBED_DIM` is optional. The index records `provider:model` and the dimension; changing either re-embeds the vectors
-(never mixes spaces) while keyword search keeps working. In `auto` the active backend sticks to the index's vector space when it
-is available, so a temporarily stopped Docker server does not trigger a full re-embed.
-
-## Local embeddings (Docker)
-
-```
-docker compose up -d --wait embeddings     # or: pnpm embeddings:up   (first run downloads the model, ~275 MB for nomic)
-curl http://127.0.0.1:11434/api/embed -d '{"model":"nomic-embed-text","input":["hello"]}'
-pnpm embeddings:logs / pnpm embeddings:down   # down keeps the model volume
-```
-
-Switch provider with `COATCARD_EMBED_PROVIDER=local|gemini|auto|none` in `.env`. Other models: set `EMBED_MODEL` for compose and
-`COATCARD_EMBED_MODEL` for the app to the same name. Privacy: in `local` mode code never leaves the machine; in `auto`/`gemini`
-chunks are sent to Gemini whenever the local server is not used. The port binds to 127.0.0.1 only. CPU only is fine (batches of 16,
-2 in parallel); about 1 GB RAM for nomic; a GPU block is provided commented out in `docker-compose.yml`.
+The vector space records the Backend route, requested model and native dimension. An old or incompatible
+index is not overwritten on startup; keyword results remain available. After signing in, use
+Settings > Workspace index > Rebuild semantic index (then Confirm rebuild), or call `reindex {full:true}` to build a separate replacement. It is installed only after a complete successful run.
+A failed or cancelled rebuild leaves the existing index intact. `COATCARD_EMBED_MODEL` optionally selects a
+Backend embedding model. `COATCARD_EMBED_DIM`, when set, must match the Backend's native vector length.
 
 ## Limits
 

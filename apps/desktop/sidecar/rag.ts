@@ -5,12 +5,12 @@ export interface RagStatus { cwd: string; state: RagState; mode?: "semantic" | "
 
 /** Structural subset of @coatcard/rag so the sidecar is testable with a fake. */
 export interface RagHandleLike {
-  status(): { running: boolean; progress?: { filesDone: number; filesTotal: number; chunks: number; embedded: number }; stats: { files: number; chunks: number; embedded: number; model: string | null }; last?: { refused?: string; embedError?: string }; error?: string };
-  done: Promise<{ refused?: string; embedError?: string; cancelled?: boolean }>;
+  status(): { running: boolean; progress?: { filesDone: number; filesTotal: number; chunks: number; embedded: number }; stats: { files: number; chunks: number; embedded: number; model: string | null }; last?: { refused?: string; embedError?: string; embedNotice?: string }; error?: string };
+  done: Promise<{ refused?: string; embedError?: string; embedNotice?: string; cancelled?: boolean }>;
   stop(): void;
 }
 export interface RagApi {
-  autoIndex(cwd: string, o?: { onProgress?: (p: { filesDone: number; filesTotal: number; chunks: number; embedded: number }) => void }): RagHandleLike;
+  autoIndex(cwd: string, o?: { full?: boolean; onProgress?: (p: { filesDone: number; filesTotal: number; chunks: number; embedded: number }) => void }): RagHandleLike;
   closeWorkspaces(cwd?: string): Promise<void>;
 }
 
@@ -54,18 +54,18 @@ export class RagManager {
     }
     const refused = s.last?.refused;
     if (refused) return { cwd, state: /^disabled/i.test(refused) ? "disabled" : "refused", message: redactSecrets(refused).slice(0, 300) };
-    const note = s.last?.embedError;
+    const note = s.last?.embedError && (s.last.embedNotice ?? "Semantic indexing is unavailable; using keyword-only search.");
     if (s.error && !note) return { cwd, state: "error", ...base, message: redactSecrets(s.error).slice(0, 300) };
     return { cwd, state: "idle", mode: base.embedded > 0 && !note ? "semantic" : "lexical", ...base, ...(note ? { message: redactSecrets(note).slice(0, 300) } : {}) };
   }
 
-  reindex(cwd: string): RagStatus {
-    if (this.status(cwd).state !== "indexing") this.open(cwd);
+  reindex(cwd: string, full = false): RagStatus {
+    if (this.status(cwd).state !== "indexing") this.open(cwd, !full, full);
     return this.status(cwd);
   }
 
   /** Start (or restart for a new folder) indexing; the previous handle is stopped first. Never throws. */
-  open(cwd: string, retryCancelled = true): void {
+  open(cwd: string, retryCancelled = true, full = false): void {
     if (cwd === this.cwd && this.handle && this.status(cwd).state === "indexing") return;
     this.stop();
     this.cwd = cwd;
@@ -75,6 +75,7 @@ export class RagManager {
     let h: RagHandleLike;
     try {
       h = this.api.autoIndex(cwd, {
+        full,
         onProgress: () => { if (gen === this.gen && this.handle) this.publish(this.read(this.handle, cwd), false); },
       });
     } catch (e) {
