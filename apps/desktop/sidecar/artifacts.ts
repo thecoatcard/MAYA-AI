@@ -18,7 +18,7 @@ export const kindOf = (name: string) => KINDS[extname(name).toLowerCase()] ?? "f
 
 /** Tools whose successful run produces a file, and the arg holding its path. */
 export const ARTIFACT_TOOLS: Record<string, string> = {
-  write_file: "path", create_pptx: "path", create_docx: "path", create_xlsx: "path", create_pdf: "path", merge_pdf: "out",
+  write_file: "path", create_pptx: "path", create_docx: "path", edit_docx: "out", create_xlsx: "path", edit_xlsx: "out", create_pdf: "path", merge_pdf: "out",
 };
 
 const indexFile = (cwd: string) => join(cwd, ".coatcard", "artifacts.json");

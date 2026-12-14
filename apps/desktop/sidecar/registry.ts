@@ -49,9 +49,11 @@ export function trackArtifacts(tools: Tool[], record: (cwd: string, path: string
     return {
       ...t,
       async run(args: any, ctx) {
-        const out = await t.run(args, ctx);
+        const reported = new Set<string>();
+        const out = await t.run(args, { ...ctx, reportArtifact: (path) => { reported.add(path); } });
         const p = args?.[key];
-        if (typeof p === "string" && p) await record(ctx.cwd, p); // recorder validates containment and never throws
+        if (!reported.size && typeof p === "string" && p) reported.add(p);
+        for (const path of reported) await record(ctx.cwd, path); // recorder validates containment and never throws
         return out;
       },
     };

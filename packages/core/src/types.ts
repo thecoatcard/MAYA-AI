@@ -33,6 +33,8 @@ export interface ToolContext {
   /** Ask the user to approve a plan (exit_plan_mode). Absent when nobody can answer (headless). */
   /** Snapshot paths before modification. May reject when a snapshot is incomplete so the Agent can report that undo is unavailable. */
   checkpoint?: (paths: string[]) => Promise<void>;
+  /** Report a file produced by a successful tool run when its path is chosen at runtime. */
+  reportArtifact?: (path: string) => void;
   reviewPlan?: (plan: string) => Promise<PlanReview>;
 }
 

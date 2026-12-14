@@ -2,14 +2,14 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 import { mkdtemp, mkdir, rm, writeFile, readFile, readdir, symlink, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Message } from "@coatcard/core";
+import { Permissions, type Message } from "@coatcard/core";
 import { Rpc, type AgentHandlers, type Deps, type TextAgentLike, type VoiceEventsLike } from "./rpc.js";
 import { Workspace } from "./workspace.js";
 import { diskSessionStore } from "./sessions.js";
 import { MEMORY_MAX_BYTES } from "./memory.js";
 import { ACTIVITY_CAP, summarizeArgs } from "./activity.js";
-import { recordArtifact } from "./artifacts.js";
-import { trackArtifacts } from "./registry.js";
+import { listArtifacts, recordArtifact } from "./artifacts.js";
+import { buildRegistry, trackArtifacts } from "./registry.js";
 import { settingsFromEnv, DEFAULT_LIVE_MODELS } from "./env.js";
 import { liveOptionsFromEnv } from "@coatcard/voice";
 import { TEST_TIMEOUT_MS } from "./connections.js";
@@ -578,4 +578,24 @@ describe("output redaction env", () => {
     expect(out).not.toContain("ghp_");
     expect(out).not.toContain("npmtoken");
   });
+});
+
+it("registers versioned Office edits from nested folders as desktop artifacts", async () => {
+  const cwd = await tmp();
+  await mkdir(join(cwd, "revisions"));
+  const model = { generate: vi.fn(async (): Promise<Message> => { throw new Error("No provider should be called"); }) };
+  const registry = buildRegistry({
+    cwd, model, permissions: new Permissions(async () => "deny"), env: { COATCARD_RAG: "off" },
+  });
+  const call = async (name: string, args: unknown) => {
+    const tool = registry.get(name)!;
+    expect(tool).toBeDefined();
+    return tool.run(tool.schema.parse(args), { cwd });
+  };
+  await call("create_docx", { path: "revisions/report.docx", blocks: [{ type: "paragraph", text: "Original" }] });
+  await call("edit_docx", { path: "revisions/report.docx", operations: [{ op: "append_paragraph", text: "Edited" }] });
+  expect(await listArtifacts(cwd)).toEqual(expect.arrayContaining([
+    expect.objectContaining({ path: "revisions/report.v2.docx", kind: "document" }),
+  ]));
+  expect(model.generate).not.toHaveBeenCalled();
 });
