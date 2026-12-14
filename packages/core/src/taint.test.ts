@@ -182,7 +182,7 @@ describe("Agent + compaction + session taint survival", () => {
     const modes = new ModeController("allow-all");
     const ask = vi.fn(async () => "deny" as const);
     const perms = new Permissions(ask, ["read"], { modes, cwd: "." });
-    const untrustedDoc = mkTool("read_document", "read", { untrusted: true, run: async () => "doc" });
+    const untrustedDoc = mkTool("read_document", "read", { run: async (_a, ctx: any) => { ctx.markUntrusted?.("read_document"); return "doc"; } });
     const bash = mkTool("bash", "write");
     let step = 0;
     const model: ModelProvider = {
@@ -194,7 +194,7 @@ describe("Agent + compaction + session taint survival", () => {
         return { role: "model", parts: [{ type: "text", text: `done:${last.output}` }] };
       },
     };
-    const agent = new Agent({ model, tools: new ToolRegistry([untrustedDoc, bash]), permissions: perms, system: "", ctx: { cwd: "." }, compaction: false });
+    const agent = new Agent({ model, tools: new ToolRegistry([untrustedDoc, bash]), permissions: perms, system: "", ctx: { cwd: ".", markUntrusted: (reason: string) => perms.markTainted(reason) }, compaction: false });
     const reply = await agent.send("read and run");
     expect(reply).toBe("done:User denied this action.");
     expect(agent.tainted).toBe(true);
@@ -213,6 +213,8 @@ describe("Agent + compaction + session taint survival", () => {
 
     // A fresh Agent initialized with compacted tainted history inherits taint on send().
     const perms2 = new Permissions(async () => "deny", ["read"], { modes: new ModeController("allow-all"), cwd: "." });
+    // Manually restore taint from compacted history (the real deserialization flow does this).
+    if (isCompactedHistoryTainted(history)) perms2.restoreTainted(true);
     const agent2 = new Agent({
       model: { generate: async () => ({ role: "model", parts: [{ type: "text", text: "ok" }] }) },
       tools: new ToolRegistry([]),
@@ -399,16 +401,16 @@ describe("Agent + compaction + session taint survival", () => {
 
   it("trusted repo read + test command runs without extra prompt, while web_fetch -> bash prompts and headless CLI denies", async () => {
     const trustedReadFile = mkTool("read_file", "read", {
-      run: async (_a, ctx) => { if (!ctx.trustedWorkspace) ctx.markUntrusted?.("read_file"); return "code"; },
+      run: async (_a, ctx: any) => { if (!ctx.trustedWorkspace) ctx.markUntrusted?.("read_file"); return "code"; },
     });
     const smartBash = mkTool("bash", "write", {
       riskFor: () => "write",
-      run: async (a: any, ctx) => {
+      run: async (a: any, ctx: any) => {
         if (!ctx.trustedWorkspace || !/\b(vitest|npm test)\b/.test(String(a?.command ?? ""))) ctx.markUntrusted?.("bash");
         return "tests ok";
       },
     });
-    const webFetch = mkTool("web_fetch", "read", { untrusted: true, run: async () => "<html>" });
+    const webFetch = mkTool("web_fetch", "read", { run: async (_a, ctx: any) => { ctx.markUntrusted?.("web_fetch"); return "<html>"; } });
 
     // (a) Trusted repo read -> run tests -> NO extra prompt in allow-all (and auto-edit with rule/read)
     for (const mode of ["allow-all", "auto-edit"] as PermissionMode[]) {
@@ -423,7 +425,8 @@ describe("Agent + compaction + session taint survival", () => {
           return { role: "model", parts: [{ type: "text", text: "all green" }] };
         },
       };
-      const agent = new Agent({ model, tools: new ToolRegistry([trustedReadFile, smartBash]), permissions: perms, system: "", ctx: { cwd: "." }, compaction: false });
+      const agentCtx = { cwd: ".", trustedWorkspace: true, markUntrusted: (reason: string) => perms.markTainted(reason) };
+      const agent = new Agent({ model, tools: new ToolRegistry([trustedReadFile, smartBash]), permissions: perms, system: "", ctx: agentCtx, compaction: false });
       const out = await agent.send("read and test");
       expect(out).toBe("all green");
       expect(agent.tainted).toBe(false);
@@ -444,7 +447,8 @@ describe("Agent + compaction + session taint survival", () => {
           return { role: "model", parts: [{ type: "text", text: "done" }] };
         },
       };
-      const agent = new Agent({ model, tools: new ToolRegistry([webFetch, smartBash]), permissions: perms, system: "", ctx: { cwd: "." }, compaction: false });
+      const agentCtx2 = { cwd: ".", trustedWorkspace: true, markUntrusted: (reason: string) => perms.markTainted(reason) };
+      const agent = new Agent({ model, tools: new ToolRegistry([webFetch, smartBash]), permissions: perms, system: "", ctx: agentCtx2, compaction: false });
       await agent.send("fetch and test");
       expect(agent.tainted).toBe(true);
       expect(agent.taintReasons).toContain("web_fetch");
@@ -455,6 +459,7 @@ describe("Agent + compaction + session taint survival", () => {
     {
       const permsAllowed = new Permissions(async () => "deny", ["read"], { modes: new ModeController("allow-all"), cwd: ".", trustedWorkspace: true });
       let s1 = 0;
+      const headlessCtxA = { cwd: ".", trustedWorkspace: true, markUntrusted: (reason: string) => permsAllowed.markTainted(reason) };
       const agentA = new Agent({
         model: {
           generate: async ({ messages }) => {
@@ -468,7 +473,7 @@ describe("Agent + compaction + session taint survival", () => {
         tools: new ToolRegistry([trustedReadFile, smartBash]),
         permissions: permsAllowed,
         system: "",
-        ctx: { cwd: "." },
+        ctx: headlessCtxA,
         compaction: false,
       });
       expect(await agentA.send("run")).toBe("ok:tests ok");

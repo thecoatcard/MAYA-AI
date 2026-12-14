@@ -94,6 +94,11 @@ export class Agent {
   private approved = new Map<string, ApprovedBy>();
   constructor(private o: AgentOptions) {}
 
+  /** Whether this session has been tainted by untrusted content (delegates to permissions). */
+  get tainted(): boolean { return this.o.permissions.tainted; }
+  /** Reasons why this session is tainted (delegates to permissions). */
+  get taintReasons(): string[] { return this.o.permissions.getTaintReasons?.() ?? []; }
+
   /** Cancel the in-flight send(). */
   abort() {
     this.ctrl?.abort(new Error("Aborted"));
@@ -110,6 +115,8 @@ export class Agent {
     // A previous turn may have died mid-flight (or the session was resumed): make the history valid first.
     repairHistory(this.history);
     this.revisions = 0;
+    // Attached images are untrusted content.
+    if (opts.images?.length) this.o.permissions.markTainted("image");
     this.history.push({ role: "user", parts: [{ type: "text", text }, ...(opts.images ?? [])] });
     try {
       return await this.loop(ctx, signal, check, opts.thinking, text);

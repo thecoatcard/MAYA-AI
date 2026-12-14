@@ -99,6 +99,8 @@ export interface AgentHandlers {
   thinking(): boolean;
   /** A custom-agent child took a tool step (pass to buildRegistry({onAgentStep})); forwarded as `agent.step`. */
   onAgentStep?(s: ChildStepLike): void;
+  /** System prompt overflow or other runtime notice; forwarded as `notice`. */
+  onNotice?(message: string): void;
 }
 export interface TaskAgentHandlers {
   ask: AskFn;
@@ -674,6 +676,7 @@ export class Rpc {
       onTodos: (todos) => this.emit("todos", { todos }),
       onOutput: (c, id) => { if (id) this.emit("tool.output", { turnId: this.turn?.id, id, stream: c.stream, text: c.text }); },
       onAgentStep: (s) => this.emit("agent.step", agentStepEvent(s, { turnId: this.turn?.id })),
+      onNotice: (message) => this.emit("notice", { level: "warn", message }),
     }));
   }
 

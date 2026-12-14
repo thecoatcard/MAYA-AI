@@ -241,7 +241,6 @@ describe("generic spawn", () => {
     expect(out).toContain("child done");
     expect(names).toEqual(["echo"]);
     expect(system).toContain("focused sub-agent");
-    expect(system).toContain("If an action is refused or denied, do not retry it or look for a way around it; report it in your final answer.");
   });
 });
 

@@ -22,7 +22,7 @@ export const BUILTIN_COMMANDS: readonly BuiltinCommand[] = [
   { name: "help", description: "List commands", surface: "both" },
   { name: "clear", description: "Start a fresh session", surface: "both", aliases: ["new"] },
   { name: "new", description: "Start a fresh session (alias of /clear)", surface: "desktop" },
-  { name: "mode", description: "Permission mode: manual | auto-edit | allow-all | plan", argumentHint: "[manual|auto-edit|plan]", surface: "both" },
+  { name: "mode", description: "Permission mode: manual | auto-edit | allow-all | plan", argumentHint: "[manual|auto-edit|allow-all|plan]", surface: "both" },
   { name: "project", description: "Show the project context the model sees", argumentHint: "[refresh]", surface: "cli" },
   { name: "memory", description: "List, add or forget saved memories", argumentHint: "[add <text> | forget <id>]", surface: "cli" },
   { name: "skills", description: "List and manage skills", argumentHint: "[show|enable|disable <name>]", surface: "cli" },

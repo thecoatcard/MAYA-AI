@@ -108,20 +108,25 @@ export function makeSpawnAgentTool(d: SpawnAgentDeps): Tool {
       get system() {
         return buildSystemPrompt({
           cwd, persona: `a sub-agent working for Coatcard`,
+          toolNames: names,
           dynamic: [modeNote(capped.get()), AGENT_FRAME(def), skillLines.length ? `Skills you may load with use_skill:\n${skillLines.join("\n")}` : undefined,
             "If an action is refused or denied, do not retry it or look for a way around it; report it in your final answer."],
         });
       },
-      ctx: { cwd, signal, ask: ctx.ask },
+      ctx: { cwd, signal, ask: ctx.ask, markUntrusted: (reason: string) => { permissions.markTainted(reason); } },
       maxSteps: Math.min(def.maxSteps ?? d.maxSteps ?? AGENT_LIMITS.defaultSteps, AGENT_LIMITS.maxSteps),
       onTool: (tool, args, status) => { try { d.onStep?.({ agent: def.name, tool, args, status }); } catch { /* host callback must not break the child */ } },
     });
     const prompt = `${context?.trim() ? `Context from the delegating assistant:\n${context.trim().slice(0, 8000)}\n\n` : ""}Task:\n${task}`;
     try {
       const out = (await child.send(prompt)) || lastText(child.history) || "(sub-agent returned no text)";
+      // Propagate taint back from child to parent permissions.
+      if (permissions.tainted && !d.permissions.tainted) d.permissions.restoreTainted(true, permissions.getTaintReasons?.() ?? []);
       return frameAgentResult(def.name, out);
     } catch (e) {
       if (ctx.signal?.aborted) throw e;
+      // Propagate taint back even on partial/limit results.
+      if (permissions.tainted) d.permissions.restoreTainted(true, permissions.getTaintReasons?.() ?? []);
       const msg = (e as Error)?.message ?? "";
       const partial = lastText(child.history);
       if (/max steps/i.test(msg)) return frameAgentResult(def.name, `[partial: step limit]${partial ? `\n${partial}` : ""}`);
@@ -155,10 +160,13 @@ export function makeSpawnAgentTool(d: SpawnAgentDeps): Tool {
           tools: d.registry.subset(names),
           permissions: d.permissions,
           system: d.system ?? "You are a focused sub-agent. Complete the task and reply with a concise final report.",
-          ctx: { cwd: d.cwd, signal: ctx.signal, ask: ctx.ask },
+          ctx: { cwd: d.cwd, signal: ctx.signal, ask: ctx.ask, markUntrusted: (reason: string) => { d.permissions.markTainted(reason); } },
           maxSteps: d.maxSteps ?? 15,
         });
-        return (await child.send(context?.trim() ? `${context.trim()}\n\n${task}` : task)) || "(sub-agent returned no text)";
+        const out = await child.send(context?.trim() ? `${context.trim()}\n\n${task}` : task) || "(sub-agent returned no text)";
+        // Propagate taint back from child to parent permissions.
+        if (child.tainted && !d.permissions.tainted) d.permissions.restoreTainted(true, child.taintReasons);
+        return frameAgentResult("sub-agent", out);
       } finally {
         gate.release();
       }
