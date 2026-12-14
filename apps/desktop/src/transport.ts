@@ -29,6 +29,7 @@ declare global {
         clear(): Promise<void>;
         onSelection(cb: (text: string) => void): () => void;
       };
+      updates?: import("./pages/settings/UpdatesSection.js").UpdatesApi;
       secrets?: SecretsApi; versions?: { electron?: string; chrome?: string; node?: string; platform?: string };
       pickFolder?(): Promise<string | null>; openPath?(path: string): Promise<void>; openExternal?(url: string): Promise<void>; win?: WinApi;
     };
@@ -51,7 +52,17 @@ export function createRpcCore(send: (line: string) => void, timeoutMs = 15000) {
     let m: any;
     try { m = JSON.parse(line); } catch { return; }
     if (!m || typeof m !== "object") return;
-    if (m.event) return emit(m.event, m.data);
+    if (m.event) {
+      if (m.event === "sidecar.disconnected") {
+        const interrupted = [...pending.values()];
+        pending.clear();
+        for (const p of interrupted) {
+          clearTimeout(p.timer);
+          p.reject(new RpcError("The local assistant stopped before responding. No request was automatically retried."));
+        }
+      }
+      return emit(m.event, m.data);
+    }
     const p = typeof m.id === "number" ? pending.get(m.id) : undefined;
     if (p) {
       pending.delete(m.id); clearTimeout(p.timer);

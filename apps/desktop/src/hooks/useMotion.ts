@@ -23,13 +23,14 @@ export function useEnter(ref: RefObject<HTMLElement | null>, kind: EnterKind, en
   }, { scope: ref, dependencies: [enabled] });
 }
 
-/** Subtle repeating glow on a card that needs the user's input. Stops when `active` goes false or on unmount. */
+/** One brief highlight when a card needs input; the visible border and text remain without animation. */
 export function useAttention(ref: RefObject<HTMLElement | null>, active: boolean) {
+  const pref = useMotionPref();
   useGSAP(() => {
     const el = ref.current;
     if (!el || !active || prefersReducedMotion()) return;
-    gsap.fromTo(el, { "--attn": 0 }, { "--attn": 1, duration: 1.1, ease: "sine.inOut", yoyo: true, repeat: -1 });
-  }, { scope: ref, dependencies: [active] });
+    gsap.fromTo(el, { "--attn": 0 }, { "--attn": 1, duration: 0.24, ease: "sine.inOut", yoyo: true, repeat: 1, clearProps: "--attn" });
+  }, { scope: ref, dependencies: [active, pref], revertOnUpdate: true });
 }
 
 /**

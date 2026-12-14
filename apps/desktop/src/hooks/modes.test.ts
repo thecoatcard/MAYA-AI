@@ -6,7 +6,6 @@ import { reduceTurns } from "./useTurns.js";
 import { isPlanBlock, MAX_OUTPUT_CHARS, reduceOutputs } from "./useToolOutput.js";
 import { canRevise, EMPTY_PLANS, firstPendingPlan, normalizePlan, reducePlans, type PlanState } from "./usePlans.js";
 import { EMPTY_JOBS, normalizeJob, normalizeStatus, reduceJobs, runningCount } from "./useJobs.js";
-import { EMPTY_CHECKPOINTS, newerCount, normalizeCheckpoint, reduceCheckpoints } from "./useCheckpoints.js";
 
 describe("modes", () => {
   it("cycles manual -> auto-edit -> plan and skips allow-all", () => {
@@ -161,28 +160,5 @@ describe("jobs reducer", () => {
     expect(s.available).toBe(true);
     expect(reduceJobs(EMPTY_JOBS, { type: "event", data: { nothing: true } })).toBe(EMPTY_JOBS);
     expect(reduceJobs(EMPTY_JOBS, { type: "list", jobs: "nope" }).available).toBe(false);
-  });
-});
-
-describe("checkpoints reducer", () => {
-  it("normalises the list and counts newer checkpoints", () => {
-    expect(normalizeCheckpoint({})).toBeNull();
-    const s = reduceCheckpoints(EMPTY_CHECKPOINTS, { type: "list", data: { checkpoints: [
-      { id: "c3", createdAt: 3, label: "third", files: 1, bytes: 10, skipped: [{ path: "a", reason: "big" }] },
-      { id: "c2", createdAt: 2, label: " ", files: 2, bytes: 20 },
-      { id: "c1", createdAt: 1, label: "first", files: 3, bytes: 30 },
-      { nope: true },
-    ] } });
-    expect(s.loaded).toBe(true);
-    expect(s.items.map((c) => c.id)).toEqual(["c3", "c2", "c1"]);
-    expect(s.items[0]!.skipped).toBe(1);
-    expect(s.items[1]!.label).toBe("Agent turn");
-    expect(newerCount(s.items, "c3")).toBe(0);
-    expect(newerCount(s.items, "c1")).toBe(2);
-    expect(newerCount(s.items, "zz")).toBe(0);
-  });
-  it("marks unsupported separately from other errors", () => {
-    expect(reduceCheckpoints(EMPTY_CHECKPOINTS, { type: "failed", message: "x", unsupported: true })).toMatchObject({ unsupported: true, error: undefined });
-    expect(reduceCheckpoints(EMPTY_CHECKPOINTS, { type: "failed", message: "boom", unsupported: false })).toMatchObject({ unsupported: false, error: "boom" });
   });
 });

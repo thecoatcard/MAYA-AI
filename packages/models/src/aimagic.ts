@@ -2,7 +2,7 @@ import { registerSecret, type GenerateRequest, type Message, type ModelProvider,
 
 export const DEFAULT_AIMAGIC_BASE_URL = "https://aimagicbackend.onrender.com";
 
-const MAX_SYSTEM_INSTRUCTION_CHARS = 8192;
+import { MAX_SYSTEM_INSTRUCTION_CHARS } from "@coatcard/core";
 
 export function normalizeBaseUrl(url?: string): string {
   const raw = (url ?? "").trim() || DEFAULT_AIMAGIC_BASE_URL;
@@ -102,6 +102,7 @@ async function jsonRequest<T>(
       headers,
       body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
       signal: opts.signal,
+      redirect: "error",
     });
   } catch (err) {
     if (opts.signal?.aborted) throw opts.signal.reason ?? err;
@@ -231,17 +232,9 @@ function messageToParts(m: Message): any[] {
 function buildBackendPayload(req: GenerateRequest, model?: string): Record<string, unknown> {
   const history: Array<{ role: "user" | "model" | "function"; parts: any[] }> = [];
 
-  // AiMagicBackend /v1/generate & /v1/generate/stream cap systemInstruction at 8192 chars.
-  let systemInstruction: string | undefined;
+  // System prompt bounding is handled upstream by buildSystemPromptBounded().
   const sys = (req.system ?? "").trim();
-  if (sys.length > MAX_SYSTEM_INSTRUCTION_CHARS) {
-    systemInstruction = sys.slice(0, MAX_SYSTEM_INSTRUCTION_CHARS);
-    const overflow = sys.slice(MAX_SYSTEM_INSTRUCTION_CHARS);
-    history.push({ role: "user", parts: [{ text: `[Additional system context]\n${overflow}` }] });
-    history.push({ role: "model", parts: [{ text: "Understood." }] });
-  } else if (sys.length > 0) {
-    systemInstruction = sys;
-  }
+  const systemInstruction = sys.length > 0 ? sys : undefined;
 
   const msgs = req.messages ?? [];
   let lastParts: any[] = [{ text: "Continue." }];
@@ -373,6 +366,7 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
           },
           body: JSON.stringify(payload),
           signal: req.signal,
+          redirect: "error",
         });
       } catch (err) {
         if (req.signal?.aborted) throw req.signal.reason ?? err;
@@ -391,6 +385,7 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
       const decoder = new TextDecoder();
       let buf = "";
       let started = false;
+      let receivedDone = false;
       const acc: any[] = [];
       let reason: string | undefined;
       let usage: any;
@@ -399,7 +394,8 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
         const trimmed = line.trim();
         if (!trimmed || trimmed.startsWith(":") || !trimmed.startsWith("data:")) return;
         const dataStr = trimmed.slice(5).trim();
-        if (!dataStr || dataStr === "[DONE]") return;
+        if (dataStr === "[DONE]") { receivedDone = true; return; }
+        if (!dataStr) return;
         let chunk: any;
         try { chunk = JSON.parse(dataStr); } catch { return; }
         if (chunk?.error) {
@@ -438,15 +434,32 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
 
       try {
         for (;;) {
+          req.signal?.throwIfAborted();
           const { done, value } = await reader.read();
+          req.signal?.throwIfAborted();
           if (done) break;
           buf += decoder.decode(value, { stream: true });
           const lines = buf.split(/\r?\n/);
           buf = lines.pop() ?? "";
-          for (const line of lines) processLine(line);
+          for (const line of lines) {
+            req.signal?.throwIfAborted();
+            processLine(line);
+          }
         }
         buf += decoder.decode();
         if (buf.trim()) processLine(buf);
+        // Legacy app SSE forwards Gemini frames without necessarily sending [DONE].
+        // Do not return partial text or tool calls on an otherwise clean TCP EOF.
+        if (!reason && !(receivedDone && started)) {
+          throw new AiMagicError("AiMagic response ended before completion. Try again.", { status: 502, code: "INCOMPLETE_STREAM" });
+        }
+      } catch (error) {
+        void reader.cancel().catch(() => {});
+        if (req.signal?.aborted) throw req.signal.reason ?? error;
+        if (error instanceof AiMagicError) throw error;
+        throw new AiMagicError("Could not finish the AiMagic response. Check your internet connection.", {
+          status: 0, code: "NETWORK_ERROR",
+        });
       } finally {
         reader.releaseLock();
       }

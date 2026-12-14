@@ -40,6 +40,18 @@ describe("renameArtifact", () => {
     await expect(renameArtifact(cwd, "nope.md", "x.md")).rejects.toThrow();
     await expect(renameArtifact(cwd, "dir", "x")).rejects.toThrow(/regular file/);
   });
+  it("serializes competing renames instead of overwriting the winner", async () => {
+    const cwd = await tmp();
+    await writeFile(join(cwd, "first.md"), "first");
+    await writeFile(join(cwd, "second.md"), "second");
+    const results = await Promise.allSettled([
+      renameArtifact(cwd, "first.md", "target.md"),
+      renameArtifact(cwd, "second.md", "target.md"),
+    ]);
+    expect(results.map(({ status }) => status)).toEqual(["fulfilled", "rejected"]);
+    expect(await readFile(join(cwd, "target.md"), "utf8")).toBe("first");
+    expect(await readFile(join(cwd, "second.md"), "utf8")).toBe("second");
+  });
   it("blocks traversal, absolute paths outside, protected locations and .env", async () => {
     const cwd = await tmp();
     const outside = await tmp();

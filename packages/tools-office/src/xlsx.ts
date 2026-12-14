@@ -4,8 +4,8 @@ import { dirname } from "node:path";
 import ExcelJS from "exceljs";
 import type { Tool } from "@coatcard/core";
 import { inside } from "./util.js";
+import { resolveDocTheme, stripHexHash } from "./theme.js";
 
-const HEADER_FILL = "1F3A5F";
 const thin = { style: "thin" as const, color: { argb: "FFBFBFBF" } };
 
 function sheetName(raw: string, used: Set<string>): string {
@@ -45,6 +45,8 @@ export const createXlsx: Tool = {
   }),
   async run({ path, sheets }, { cwd }) {
     const abs = inside(cwd, path);
+    const docTheme = await resolveDocTheme(cwd);
+    const headerFill = stripHexHash(docTheme.colors.primary);
     const wb = new ExcelJS.Workbook();
     wb.creator = "Coatcard";
     wb.calcProperties = { fullCalcOnLoad: true } as any;
@@ -58,7 +60,7 @@ export const createXlsx: Tool = {
         r.eachCell({ includeEmpty: false }, (cell, col) => {
           if (isHeader) {
             cell.font = { bold: true, color: { argb: "FFFFFFFF" } };
-            cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF" + HEADER_FILL } };
+            cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF" + headerFill } };
             cell.alignment = { vertical: "middle", horizontal: "left", wrapText: true };
           } else {
             const fmt = s.formats?.[col - 1];

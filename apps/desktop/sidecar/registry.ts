@@ -3,20 +3,19 @@
 import { ToolRegistry, guardConfigDirs, type AgentManager, type MemoryStore, type ModeController, type ModelProvider, type Permissions, type SkillManager, type Tool } from "@coatcard/core";
 import { fsTools } from "@coatcard/tools-fs";
 import { officeTools } from "@coatcard/tools-office";
-import { gmailTools } from "@coatcard/tools-gmail";
-import { githubTools } from "@coatcard/tools-github";
-import { notionTools } from "@coatcard/tools-notion";
 import { webTools } from "@coatcard/tools-web";
-import { makeAgentTools, makeCreateAgentTool, makeAskUserTool, makeDecideTool, makeExitPlanModeTool, makeMemoryTools, makeSkillTools, makeSpawnAgentTool } from "@coatcard/tools-agent";
+import { makeAgentTools, makeCreateAgentTool, makeAskUserTool, makeDecideTool, makeExitPlanModeTool, makeMemoryTools, makeSkillTools, makeSpawnAgentTool, type GuardedWorkerPolicy } from "@coatcard/tools-agent";
 import { ragTools } from "@coatcard/rag";
 import { ARTIFACT_TOOLS, recordArtifact } from "./artifacts.js";
 import type { McpManager } from "@coatcard/mcp";
 import { composioTools } from "./composio.js";
+import { guardedWorkersEnabled } from "./guarded-workers.js";
 
 export interface RegistryOptions {
   cwd: string;
   model: ModelProvider;
   permissions: Permissions;
+  guardedWorker?: GuardedWorkerPolicy;
   /** Test seam / override for the artifact recorder. */
   record?: (cwd: string, path: string) => Promise<void>;
   /** Extra/replacement base tools (tests). Defaults to the full production set. */
@@ -49,9 +48,11 @@ export function trackArtifacts(tools: Tool[], record: (cwd: string, path: string
     return {
       ...t,
       async run(args: any, ctx) {
-        const out = await t.run(args, ctx);
+        const reported = new Set<string>();
+        const out = await t.run(args, { ...ctx, reportArtifact: (path) => { reported.add(path); } });
         const p = args?.[key];
-        if (typeof p === "string" && p) await record(ctx.cwd, p); // recorder validates containment and never throws
+        if (!reported.size && typeof p === "string" && p) reported.add(p);
+        for (const path of reported) await record(ctx.cwd, path); // recorder validates containment and never throws
         return out;
       },
     };
@@ -60,7 +61,7 @@ export function trackArtifacts(tools: Tool[], record: (cwd: string, path: string
 
 export function buildRegistry(o: RegistryOptions): ToolRegistry {
   const base = o.tools ?? [
-    ...fsTools, ...officeTools, ...gmailTools(), ...githubTools(), ...notionTools(), ...composioTools, ...webTools({ env: o.env }), makeDecideTool(), makeAskUserTool(),
+    ...fsTools, ...officeTools, ...composioTools, ...webTools({ env: o.env }), makeDecideTool(), makeAskUserTool(),
     ...(ragOff(o.env ?? process.env) ? [] : ragTools({ scope: o.scope })),
     ...(o.memory ? makeMemoryTools(o.memory) : []),
   ];
@@ -68,6 +69,11 @@ export function buildRegistry(o: RegistryOptions): ToolRegistry {
   if (o.agents) registry.add(makeCreateAgentTool({ agents: o.agents, modes: o.modes, tools: () => registry.list().map((t) => ({ name: t.name, risk: t.risk, description: t.description })) }));
   if (o.modes && !registry.get("exit_plan_mode")) registry.add(makeExitPlanModeTool({ modes: o.modes }));
   o.mcp?.bind(registry);
-  registry.add(makeSpawnAgentTool({ model: o.model, registry, permissions: o.permissions, cwd: o.cwd, agents: o.agents, skills: o.skills, onStep: o.onAgentStep }));
+  const guarded = guardedWorkersEnabled(o.env ?? process.env);
+  // Opted-in surfaces without a bound parent run (e.g. legacy Live Voice) never fall back to broad workers.
+  if (!guarded || o.guardedWorker) registry.add(makeSpawnAgentTool({
+    model: o.model, registry, permissions: o.permissions, cwd: o.cwd, agents: o.agents, skills: o.skills, onStep: o.onAgentStep,
+    ...(guarded ? { guardedWorker: o.guardedWorker } : {}),
+  }));
   return registry;
 }

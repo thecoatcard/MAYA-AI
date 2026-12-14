@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { ActivityIcon, GearIcon, PlugIcon, PuzzleIcon, TasksIcon, ToolIcon, MicIcon, AlertIcon, BrainIcon, SunIcon, FolderIcon, LockIcon, ListIcon, InfoIcon } from "../../components/Icons.js";
 import { useEvent, useRequest } from "../../hooks/useTransport.js";
 import type { AgentsList, McpList, SkillsList } from "../../lib/extensions.js";
@@ -62,7 +62,7 @@ export function ActivitySideBar() {
 
 const SECTION_ICON: Record<SettingsSectionId, React.ReactNode> = {
   general: <GearIcon size={14} />, appearance: <SunIcon size={14} />, connections: <PlugIcon size={14} />, files: <FolderIcon size={14} />, agents: <PuzzleIcon size={14} />,
-  data: <BrainIcon size={14} />, privacy: <LockIcon size={14} />, shortcuts: <ListIcon size={14} />, about: <InfoIcon size={14} />,
+  data: <BrainIcon size={14} />, privacy: <LockIcon size={14} />, shortcuts: <ListIcon size={14} />, updates: <InfoIcon size={14} />, about: <InfoIcon size={14} />,
 };
 export const settingsSectionItems = (): SectionItem[] => SETTINGS_SECTIONS.map((s) => ({ id: s.id, label: s.label, icon: SECTION_ICON[s.id] }));
 
@@ -70,10 +70,28 @@ export const settingsSectionItems = (): SectionItem[] => SETTINGS_SECTIONS.map((
 export function SettingsSideBar() {
   const wb = useWorkbench();
   const { settingsSection } = useIntents();
+  const [search, setSearch] = useState("");
+  const groups = [
+    { label: "App", ids: ["general", "appearance", "updates", "shortcuts"] },
+    { label: "Workspace", ids: ["connections", "files", "agents"] },
+    { label: "Your data", ids: ["data", "privacy"] },
+    { label: "Help", ids: ["about"] },
+  ];
+  const query = search.trim().toLowerCase();
   return (
     <ViewChrome id="settings" title="Settings">
-      <SectionList viewId="settings" label="Settings sections" items={settingsSectionItems()} selectedId={wb.page === "settings" ? settingsSection : null}
-        onSelect={(id) => { intents.setSettingsSection(id); wb.navigate("settings"); }} />
+      <div className="settings-sidebar">
+        <input className="field" type="search" aria-label="Find a setting" placeholder="Find a setting" value={search} onChange={(event) => setSearch(event.target.value)} />
+        {groups.map((group) => {
+          const items = settingsSectionItems().filter((item) => group.ids.includes(item.id) && (!query || item.label.toLowerCase().includes(query) || SETTINGS_SECTIONS.find((entry) => entry.id === item.id)?.blurb.toLowerCase().includes(query)));
+          return items.length > 0 && <section key={group.label} className="settings-sidebar-group">
+            <h3>{group.label}</h3>
+            {items.map((item) => <button type="button" key={item.id} data-key={item.id} className="settings-sidebar-item" aria-current={wb.page === "settings" && settingsSection === item.id ? "page" : undefined}
+              onClick={() => { intents.setSettingsSection(item.id); wb.navigate("settings"); }}>{item.icon}<span>{item.label}</span></button>)}
+          </section>;
+        })}
+        {query && !settingsSectionItems().some((item) => item.label.toLowerCase().includes(query) || SETTINGS_SECTIONS.find((entry) => entry.id === item.id)?.blurb.toLowerCase().includes(query)) && <p className="set-hint">No settings found.</p>}
+      </div>
     </ViewChrome>
   );
 }

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useFilePilotRecovery } from "./useFilePilotRecovery.js";
 import type { Transport } from "../transport.js";
-import type { ChatItem, ImageRef, Perm, Todo } from "../lib/types.js";
+import type { ChatItem, FilePilotReceipt, ImageRef, Perm, Todo } from "../lib/types.js";
 import { toWire, type PendingImage } from "../lib/images.js";
 import { attachmentCache } from "../lib/attachmentCache.js";
 import type { DesignPatch, Feedback } from "../lib/emailRevise.js";
@@ -12,7 +13,7 @@ import { firstPending, useQuestions } from "./useQuestions.js";
 import { toUiError } from "../lib/errors.js";
 import { reduceTodos } from "../lib/todos.js";
 import { createDeltaBatcher, type DeltaBatcher } from "../lib/streaming.js";
-import { isDesktopCommand, stripAttachments } from "../lib/mentions.js";
+import { isDesktopCommand, isRetiredDesktopCommand, stripAttachments, RETIRED_FILE_UNDO_NOTICE } from "../lib/mentions.js";
 
 /** Backend image references ({id,name,mime,bytes}) -> UI refs; anything malformed is dropped. */
 export function normalizeImages(v: unknown): ImageRef[] {
@@ -20,13 +21,12 @@ export function normalizeImages(v: unknown): ImageRef[] {
   return v.flatMap((x: any) => (x && typeof x.id === "string" && x.id ? [{ id: x.id, name: String(x.name ?? "image"), mime: String(x.mime ?? "image/png"), bytes: Number(x.bytes) || 0 }] : []));
 }
 
-/** `/undo` waits for the user: the checkpoint the sidecar proposes to restore. */
-export interface UndoRequest { id: string; label: string; files: number; paths: string[] }
-
 /** Conversation state: streaming assistant text, tool chips, todos, permission cards. */
 export function useChat(tp: Transport) {
+  const filePilotRecovery = useFilePilotRecovery(tp);
   const [items, setItems] = useState<ChatItem[]>([]);
   const [perms, setPerms] = useState<Perm[]>([]);
+  const [filePilotReceipt, setFilePilotReceipt] = useState<FilePilotReceipt | null>(null);
   const [todos, setTodos] = useState<Todo[]>([]);
   const [turns, setTurns] = useState<TurnsState>({});
   const known = useRef(new Set<string>());
@@ -37,7 +37,6 @@ export function useChat(tp: Transport) {
   const resetQuestions = questions.reset;
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [sessionTitle, setSessionTitle] = useState<string | null>(null);
-  const [undoRequest, setUndoRequest] = useState<UndoRequest | null>(null);
   const sessionRef = useRef<{ id: string | null; title: string | null }>({ id: null, title: null });
   sessionRef.current = { id: sessionId, title: sessionTitle };
   const resetRef = useRef<(m?: { role: "user" | "model"; text: string; images?: unknown; via?: "voice" }[], id?: string | null, title?: string | null) => void>(() => {});
@@ -110,6 +109,7 @@ export function useChat(tp: Transport) {
         });
         break;
       case "todos": setTodos((prev) => reduceTodos(prev, d)); break;
+      case "chat.filePilot.receipt": if (d && typeof d.id === "string" && typeof d.path === "string") setFilePilotReceipt({ id: d.id, path: d.path }); break;
       case "permission.request": if (d?.taskId) break; /* task approvals live on the Tasks page */ setPerms((p) => { const rest = p.filter((x) => !x.revised); return rest.some((x) => x.id === d.id) ? rest : [...rest, d]; }); break;
       case "permission.cancel": setPerms((p) => p.filter((x) => x.id !== d.id || x.revised)); break;
       case "chat.user": {
@@ -144,11 +144,7 @@ export function useChat(tp: Transport) {
       case "command.result": {
         // Built-in slash commands never reach the model: show the outcome as a system notice, not a chat message.
         const name = String(d?.name ?? "");
-        if (d?.action === "confirm-undo" && d.checkpoint?.id) {
-          const c = d.checkpoint;
-          setUndoRequest({ id: String(c.id), label: String(c.label ?? ""), files: Number(c.files) || 0, paths: Array.isArray(c.paths) ? c.paths.map(String) : [] });
-          break;
-        }
+        if (d?.action === "confirm-undo") break; // Ignore retired requests from older sidecars.
         if (d?.ok && (name === "clear" || name === "new")) {
           resetRef.current(undefined, sessionRef.current.id, sessionRef.current.title);
           setItems((p) => [...p, { kind: "notice", id: nid(), text: "Started a new conversation.", tone: "info" }]);
@@ -158,6 +154,15 @@ export function useChat(tp: Transport) {
         break;
       }
       case "session": setSessionId(d?.id ?? null); setSessionTitle(d?.title ?? null); break;
+      case "sidecar.disconnected":
+        batcher.current?.cancel();
+        setBusy(false);
+        setPerms([]);
+        resetQuestions();
+        resetPlans();
+        setTurns((t) => reduceTurns(t, "sidecar.disconnected", {}));
+        setItems((p) => p.map((i) => (i.kind === "msg" && i.streaming ? { ...i, streaming: false } : i)));
+        break;
       case "chat.done":
         setBusy(false);
         setPerms((p) => (p.some((x) => x.revised) ? p.filter((x) => !x.revised) : p));
@@ -169,7 +174,7 @@ export function useChat(tp: Transport) {
         break;
       }
     }
-  }), [tp, notice]);
+  }), [tp, notice, resetQuestions, resetPlans]);
 
   /**
    * A message typed while a question is pending is sent as the free-text answer to the FIRST pending question when that
@@ -180,6 +185,7 @@ export function useChat(tp: Transport) {
   const pendingRef = useRef(pending);
   pendingRef.current = pending;
   const send = useCallback((text: string, opts: { thinking?: boolean; voice?: boolean; images?: PendingImage[] } = {}) => {
+    if (isRetiredDesktopCommand(text)) { notice(RETIRED_FILE_UNDO_NOTICE, "info"); return; }
     const q = pendingRef.current;
     const pics = opts.voice ? [] : (opts.images ?? []);
     if (q && q.req.allowFreeText && !q.sending && text.trim() && !pics.length) {
@@ -189,7 +195,7 @@ export function useChat(tp: Transport) {
     }
     stopSpeaking();
     voiceGroup.current++;
-    const builtin = isDesktopCommand(text); // /mode /clear /new /undo: handled by the sidecar, no user bubble, no model turn
+    const builtin = isDesktopCommand(text); // /mode /clear /new: handled by the sidecar, no user bubble, no model turn
     const refs: ImageRef[] = pics.map((i) => ({ name: i.name, mime: i.mime, bytes: i.bytes, localUrl: i.previewUrl, localBlob: i.blob }));
     if (!builtin) setItems((p) => [...p, { kind: "msg", id: nid(), role: "user", text, via: "text", ts: Date.now(), ...(refs.length ? { images: refs } : {}) }]);
     if (opts.voice && !builtin) { tp.call("voice.text", { text }); return; }
@@ -236,16 +242,15 @@ export function useChat(tp: Transport) {
   const reset = useCallback((messages: { role: "user" | "model"; text: string; images?: unknown; via?: "voice" }[] = [], id: string | null = null, title: string | null = null) => {
     batcher.current?.cancel();
     setItems(messages.map((m) => { const images = normalizeImages(m.images); return { kind: "msg", id: nid(), role: m.role === "user" ? "user" : "model", text: m.role === "user" && m.via !== "voice" ? stripAttachments(String(m.text)) : String(m.text), ...(m.via === "voice" ? { via: m.via } : {}), ...(images.length ? { images } : {}) }; }));
-    setPerms([]); resetQuestions(); resetPlans(); setOutputs({}); planNoticed.current.clear(); setTodos([]); setTurns({}); known.current.clear(); setBusy(false); setSessionId(id); setSessionTitle(title);
+    setPerms([]); setFilePilotReceipt(null); resetQuestions(); resetPlans(); setOutputs({}); planNoticed.current.clear(); setTodos([]); setTurns({}); known.current.clear(); setBusy(false); setSessionId(id); setSessionTitle(title);
   }, [resetQuestions, resetPlans]);
 
   resetRef.current = reset;
-  const clearUndo = useCallback(() => setUndoRequest(null), []);
 
   /** Resend an earlier user message as a fresh turn. */
   const regenerate = useCallback((text: string) => { if (text.trim()) send(text); }, [send]);
 
   const firstUser = items.find((i) => i.kind === "msg" && i.role === "user");
   const title = sessionTitle || (firstUser?.kind === "msg" ? firstUser.text.replace(/\s+/g, " ").slice(0, 60) : "") || "New conversation";
-  return { items, turns, outputs, plans: plans.state, pendingPlan: plans.pending, replyPlan: plans.reply, perms, questions: questions.state, answerQuestion, pendingQuestion: pending, todos, busy, sessionId, title, send, regenerate, abort, reply, undoRequest, clearUndo, previewPerm, revisePerm, addTranscript, reset, notice, setBusy };
+  return { items, turns, outputs, plans: plans.state, pendingPlan: plans.pending, replyPlan: plans.reply, perms, questions: questions.state, answerQuestion, pendingQuestion: pending, todos, busy, sessionId, title, send, regenerate, abort, reply, filePilotReceipt, filePilotRecovery, previewPerm, revisePerm, addTranscript, reset, notice, setBusy };
 }

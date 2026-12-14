@@ -1,14 +1,14 @@
-import { isActive, isFinished, type Task } from "../tasks.js";
+import { isActive, isFinished, taskDisplayStatus, type Task } from "../tasks.js";
 
 /** Tasks side bar: filter chips, ordering (needs-input first) and status groups. Pure. */
 export type TaskFilter = "all" | "running" | "needs" | "done" | "failed";
 export const TASK_FILTERS: { id: TaskFilter; label: string }[] = [
-  { id: "all", label: "All" }, { id: "running", label: "Running" }, { id: "needs", label: "Needs input" }, { id: "done", label: "Done" }, { id: "failed", label: "Failed" },
+  { id: "all", label: "All" }, { id: "running", label: "Working" }, { id: "needs", label: "Needs input" }, { id: "done", label: "Done" }, { id: "failed", label: "Failed or stopped" },
 ];
 /** Pending approvals / questions per task id (from the task inbox). */
 export type PendingMap = Readonly<Record<string, number>>;
 
-export const needsInput = (t: Pick<Task, "id" | "status" | "waitingForUser">, pending: PendingMap = {}) => t.status === "waiting-input" || !!t.waitingForUser || (pending[t.id] ?? 0) > 0;
+export const needsInput = (t: Pick<Task, "id" | "status" | "waitingForUser">, pending: PendingMap = {}) => taskDisplayStatus(t, pending[t.id]) === "waiting-input";
 export const isFailed = (t: Pick<Task, "status">) => t.status === "failed" || t.status === "cancelled";
 
 export function matchesFilter(t: Task, f: TaskFilter, pending: PendingMap = {}): boolean {
@@ -36,7 +36,7 @@ export function sortSideTasks(tasks: readonly Task[], pending: PendingMap = {}):
 }
 
 export type TaskGroupId = "needs" | "running" | "queued" | "done" | "failed";
-export const TASK_GROUP_LABEL: Record<TaskGroupId, string> = { needs: "Needs input", running: "Running", queued: "Queued", done: "Done", failed: "Failed and cancelled" };
+export const TASK_GROUP_LABEL: Record<TaskGroupId, string> = { needs: "Needs input", running: "Working", queued: "Queued", done: "Done", failed: "Failed and stopped" };
 export function groupTasks(tasks: readonly Task[], pending: PendingMap = {}): { id: TaskGroupId; label: string; items: Task[] }[] {
   const g: Record<TaskGroupId, Task[]> = { needs: [], running: [], queued: [], done: [], failed: [] };
   for (const t of sortSideTasks(tasks, pending)) {

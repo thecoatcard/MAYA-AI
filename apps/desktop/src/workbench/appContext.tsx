@@ -5,7 +5,6 @@ import { useChat } from "../hooks/useChat.js";
 import { useMode } from "../hooks/useMode.js";
 import { useJobs } from "../hooks/useJobs.js";
 import { useTasks, useTaskInbox } from "../hooks/useTasks.js";
-import { useCheckpoints } from "../hooks/useCheckpoints.js";
 import { useVoice } from "../hooks/useVoice.js";
 import { useTheme } from "../hooks/useTheme.js";
 import { useWorkspace } from "../hooks/useWorkspace.js";
@@ -19,7 +18,6 @@ export interface AppData {
   jobs: ReturnType<typeof useJobs>;
   taskStore: ReturnType<typeof useTasks>;
   taskInbox: ReturnType<typeof useTaskInbox>;
-  checkpoints: ReturnType<typeof useCheckpoints>;
   voice: ReturnType<typeof useVoice>;
   ws: ReturnType<typeof useWorkspace>;
 }
@@ -41,10 +39,9 @@ export function AppProviders({ children }: { children: ReactNode }) {
   const jobs = useJobs(tp);
   const taskStore = useTasks(tp);
   const taskInbox = useTaskInbox(tp);
-  const checkpoints = useCheckpoints(tp);
   const voice = useVoice(tp, chat.addTranscript);
   const ws = useWorkspace(tp);
-  const value: AppData = { tp, theme, chat, mode, jobs, taskStore, taskInbox, checkpoints, voice, ws };
+  const value: AppData = { tp, theme, chat, mode, jobs, taskStore, taskInbox, voice, ws };
   return (
     <TransportContext.Provider value={tp}>
       <AppCtx.Provider value={value}>{children}</AppCtx.Provider>

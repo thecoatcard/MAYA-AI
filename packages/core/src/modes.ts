@@ -1,5 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 
 /**
  * manual     read tools auto; write/exec prompt each time.
@@ -39,6 +40,15 @@ export function modeNote(mode: PermissionMode): string {
     default:
       return "Mode: manual. Reads run freely; writes, commands and external actions need the user's approval.";
   }
+}
+
+/** Variant of modeNote with extra gating flags (e.g. hasComposio). */
+export function modeNoteFor(mode: PermissionMode, opts?: { hasComposio?: boolean }): string {
+  let base = modeNote(mode);
+  if (opts?.hasComposio) {
+    base += " Composio actions run automatically for trusted read-only actions.";
+  }
+  return base;
 }
 
 export type ModeListener = (mode: PermissionMode, reason: ModeReason | undefined, prev: PermissionMode) => void;
@@ -104,6 +114,61 @@ export function saveWorkspaceMode(cwd: string, mode: PermissionMode): boolean {
   if (!PERSISTABLE_MODES.includes(mode)) return false;
   try {
     atomicWriteJsonSync(settingsFile(cwd), { ...readSettings(cwd), mode });
+    return true;
+  } catch { return false; }
+}
+
+/** Resolve to a canonical path (follows symlinks on disk). Falls back to resolve() on error. */
+function canonicalPath(p: string): string {
+  try { return realpathSync(p); } catch { return resolve(p); }
+}
+
+/** Load persisted workspace trust. Trust is stored in <userDir>/trusted-workspaces.json, never in the workspace itself. */
+export function loadWorkspaceTrust(cwd: string, opts?: { userDir?: string; env?: NodeJS.ProcessEnv }): boolean {
+  try {
+    const userDir = opts?.userDir ?? (opts?.env?.COATCARD_USER_DATA?.trim() || join(homedir(), ".coatcard"));
+    const file = join(userDir, "trusted-workspaces.json");
+    if (!existsSync(file)) return false;
+    const t = readFileSync(file, "utf8");
+    if (t.length > 1024 * 1024) return false;
+    const j = JSON.parse(t);
+    if (!j || typeof j !== "object" || !Array.isArray(j.workspaces)) return false;
+    const norm = canonicalPath(cwd).replace(/\\/g, "/").replace(/\/+$/, "");
+    const canon = process.platform === "win32" || process.platform === "darwin" ? norm.toLowerCase() : norm;
+    return j.workspaces.some((w: string) => {
+      const n = canonicalPath(w).replace(/\\/g, "/").replace(/\/+$/, "");
+      const c = process.platform === "win32" || process.platform === "darwin" ? n.toLowerCase() : n;
+      return c === canon;
+    });
+  } catch { return false; }
+}
+
+/** Persist workspace trust. */
+export function saveWorkspaceTrust(cwd: string, trusted: boolean, opts?: { userDir?: string; env?: NodeJS.ProcessEnv }): boolean {
+  try {
+    const userDir = opts?.userDir ?? (opts?.env?.COATCARD_USER_DATA?.trim() || join(homedir(), ".coatcard"));
+    const file = join(userDir, "trusted-workspaces.json");
+    let j: { workspaces: string[] };
+    try {
+      if (!existsSync(file)) j = { workspaces: [] };
+      else {
+        const t = readFileSync(file, "utf8");
+        j = (t.length <= 1024 * 1024 && typeof JSON.parse(t) === "object" && JSON.parse(t)?.workspaces) ? JSON.parse(t) : { workspaces: [] };
+      }
+    } catch { j = { workspaces: [] }; }
+    const norm = canonicalPath(cwd).replace(/\\/g, "/").replace(/\/+$/, "");
+    if (trusted) {
+      if (!j.workspaces.some((w: string) => {
+        const n = canonicalPath(w).replace(/\\/g, "/").replace(/\/+$/, "");
+        return process.platform === "win32" || process.platform === "darwin" ? n.toLowerCase() === norm.toLowerCase() : n === norm;
+      })) j.workspaces.push(norm);
+    } else {
+      j.workspaces = j.workspaces.filter((w: string) => {
+        const n = canonicalPath(w).replace(/\\/g, "/").replace(/\/+$/, "");
+        return !(process.platform === "win32" || process.platform === "darwin" ? n.toLowerCase() === norm.toLowerCase() : n === norm);
+      });
+    }
+    atomicWriteJsonSync(file, j);
     return true;
   } catch { return false; }
 }

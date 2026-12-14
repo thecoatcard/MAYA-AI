@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { extname } from "node:path";
 import { createRequire } from "node:module";
 import type { Tool } from "@coatcard/core";
-import { inside } from "./util.js";
+import { resolveSafeDocumentPath, wrapUntrustedDocument } from "./util.js";
 
 const MAX = 200_000;
 
@@ -64,9 +64,10 @@ export const readDocument: Tool = {
   name: "read_document",
   description: "Extract plain text from a .docx, .pdf, .xlsx (TSV rows) or .pptx file.",
   risk: "read",
+  untrusted: true,
   schema: z.object({ path: z.string() }),
-  async run({ path }, { cwd }) {
-    const abs = inside(cwd, path);
+  async run({ path }, ctx) {
+    const abs = await resolveSafeDocumentPath(ctx.cwd, path);
     const ext = extname(abs).toLowerCase();
     let text: string;
     if (ext === ".docx") text = (await (await import("mammoth")).extractRawText({ path: abs })).value;
@@ -74,6 +75,8 @@ export const readDocument: Tool = {
     else if (ext === ".xlsx") text = await readXlsx(abs);
     else if (ext === ".pptx") text = await readPptx(await readFile(abs));
     else throw new Error(`Unsupported file type: ${ext || "(none)"}`);
-    return text.length > MAX ? text.slice(0, MAX) + `\n...[truncated, ${text.length} chars total]` : text;
+    ctx.markUntrusted?.("document");
+    const clipped = text.length > MAX ? text.slice(0, MAX) + `\n...[truncated, ${text.length} chars total]` : text;
+    return wrapUntrustedDocument(path, clipped);
   },
 };

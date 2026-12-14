@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { redactError, registerSecret, type GenerateRequest, type Message, type ModelProvider, type StreamDelta } from "@coatcard/core";
 import { aimagicModel, DEFAULT_AIMAGIC_BASE_URL, normalizeBaseUrl } from "./aimagic.js";
 import { gemini } from "./gemini.js";
@@ -17,8 +18,9 @@ export type Kind = "quota" | "transient" | "auth" | "model" | "fatal";
 export function classify(e: unknown): Kind {
   const s = (e as any)?.status ?? (e as any)?.code;
   const msg = String((e as any)?.message ?? e);
+  if (s === 401 || s === 403) return "auth";
   if (s === 429 || /RESOURCE_EXHAUSTED|quota|rate limit/i.test(msg)) return "quota";
-  if (s === 401 || s === 403 || /API key (not valid|expired)|PERMISSION_DENIED|UNAUTHENTICATED/i.test(msg)) return "auth";
+  if (/API key (not valid|expired)|PERMISSION_DENIED|UNAUTHENTICATED/i.test(msg)) return "auth";
   if (s === 404 || s === 408 || (typeof s === "number" && s >= 500) || /UNAVAILABLE|overloaded|DEADLINE|ECONNRESET|ETIMEDOUT|fetch failed|network/i.test(msg)) {
     return s === 404 ? "model" : "transient";
   }
@@ -69,7 +71,7 @@ export class ModelsUnavailableError extends Error {
     const mins = summary.retryAfterMs === undefined ? undefined : Math.max(1, Math.ceil(summary.retryAfterMs / 60_000));
     super(
       summary.cause === "auth"
-        ? "The AI service rejected every API key. Check your Gemini keys."
+        ? "The AI service rejected your credentials. Reconnect your account and try again."
         : `All AI models are busy or out of quota right now.${mins === undefined ? "" : ` Try again in ~${mins} min.`}`,
     );
   }
@@ -497,8 +499,15 @@ export function aimagicPoolFromEnv(env = process.env, pool: PoolOptions = {}): P
   };
   const make = () => aimagicPool({ token, baseUrl, models: models.length ? models : undefined }, opts);
   if (pool.onFallback || pool.now || pool.sleep || pool.clock) return make();
-  const id = JSON.stringify(["aimagic", token.slice(-8), baseUrl, models, opts]);
-  return pools.get(id) ?? (pools.set(id, make()), pools.get(id)!);
+  const sessionId = createHash("sha256").update(token).digest("hex");
+  const id = JSON.stringify(["aimagic", sessionId, baseUrl, models, opts]);
+  const existing = pools.get(id);
+  if (existing) return existing;
+  const next = make();
+  // Bound the number of old session-bound providers retained in this desktop process.
+  if (pools.size >= 8) pools.delete(pools.keys().next().value!);
+  pools.set(id, next);
+  return next;
 }
 
 /**

@@ -54,7 +54,6 @@ button.mchip-btn:hover .mchip-name { color: var(--accent); }
 .composer.drop-target, .task-composer.drop-target { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 
 @media (max-width: 800px) { .mm-desc { display: none; } .mm-keys { display: none; } }
-.undo-paths { margin: var(--s-2) 0 0; padding: 0; list-style: none; max-height: 160px; overflow: auto; }
 .tc-warnings { margin: var(--s-2) 0 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: var(--s-1); }
 .tc-warnings .notice { align-self: stretch; }
 

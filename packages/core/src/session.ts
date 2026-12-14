@@ -12,6 +12,10 @@ export interface SessionData {
   title: string;
   /** Additive: true once the user renamed the session; saves then keep `title` instead of re-deriving it. */
   renamed?: boolean;
+  /** Additive: true once the session has ingested untrusted content. */
+  tainted?: boolean;
+  /** Additive: reasons why the session was marked tainted. */
+  taintReasons?: string[];
   history: Message[];
 }
 export type SessionInfo = Omit<SessionData, "history"> & { messages: number };
@@ -49,8 +53,8 @@ async function atomicWrite(file: string, text: string) {
 }
 
 /** Save a session (raw payloads are never written). Saves to the same file are serialized; the write is atomic. */
-export function saveSession(cwd: string, id: string, history: Message[]): Promise<void> {
-  return writeSession(cwd, id, history);
+export function saveSession(cwd: string, id: string, history: Message[], opts?: { tainted?: boolean; taintReasons?: string[] }): Promise<void> {
+  return writeSession(cwd, id, history, undefined, opts);
 }
 
 /** Rename a session (the title then survives later saves). Title is trimmed and capped at 200 chars. */
@@ -67,7 +71,7 @@ export async function deleteSession(cwd: string, id: string): Promise<void> {
   await deleteAttachments(cwd, id); // its stored images go with it
 }
 
-function writeSession(cwd: string, id: string, history?: Message[], renameTo?: string): Promise<void> {
+function writeSession(cwd: string, id: string, history?: Message[], renameTo?: string, opts?: { tainted?: boolean; taintReasons?: string[] }): Promise<void> {
   safeId(id);
   const file = join(dir(cwd), `${id}.json`);
   const job = (queues.get(file) ?? Promise.resolve()).catch(() => {}).then(async () => {
@@ -80,8 +84,13 @@ function writeSession(cwd: string, id: string, history?: Message[], renameTo?: s
       history = prev.history;
     }
     const renamed = renameTo !== undefined || prev.renamed === true;
+    const tainted = opts?.tainted === true || (opts?.tainted === undefined && prev.tainted === true);
+    const rawReasons = opts?.tainted === false ? [] : (opts?.taintReasons ?? (tainted ? prev.taintReasons : undefined));
+    const taintReasons = tainted && Array.isArray(rawReasons)
+      ? Array.from(new Set(rawReasons.filter((x): x is string => typeof x === "string" && !!x.trim()).map((x) => x.trim())))
+      : undefined;
     const title = renameTo ?? (prev.renamed === true && typeof prev.title === "string" ? prev.title : titleOf(history));
-    const data: SessionData = { id, createdAt, updatedAt: renameTo !== undefined && prev.updatedAt ? prev.updatedAt : new Date().toISOString(), title, ...(renamed ? { renamed: true } : {}), history: stripRaw(await persistImages(cwd, id, history)) }; // image bytes live under .coatcard/attachments, never in this JSON
+    const data: SessionData = { id, createdAt, updatedAt: renameTo !== undefined && prev.updatedAt ? prev.updatedAt : new Date().toISOString(), title, ...(renamed ? { renamed: true } : {}), ...(tainted ? { tainted: true } : {}), ...(taintReasons?.length ? { taintReasons } : {}), history: stripRaw(await persistImages(cwd, id, history)) }; // image bytes live under .coatcard/attachments, never in this JSON
     await atomicWrite(file, JSON.stringify(data, null, 1));
   });
   queues.set(file, job);

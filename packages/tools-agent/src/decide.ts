@@ -3,7 +3,7 @@ import type { ModelProvider, Tool } from "@coatcard/core";
 import { aimagicPoolFromEnv } from "@coatcard/models";
 
 export const DECISION_GUIDANCE =
-  "When options are ambiguous and the next action is irreversible or leaves the machine (deleting data, sending email, pushing code), call `decide` first with the question and options, and follow its choice unless the user instructs otherwise.";
+  "When you face an analytical trade-off between technical or approach options and need a structured choice before acting (and the user's preference is not what is in question), call `decide` with the question and options; if the user's intent, preference, or approval is needed (especially for destructive, irreversible, or external actions), use `ask_user` instead. `decide` never overrides explicit user instructions.";
 
 export const optionSchema = z.object({ id: z.string(), label: z.string(), pros: z.array(z.string()).optional(), cons: z.array(z.string()).optional() });
 export const decideSchema = z.object({ question: z.string(), options: z.array(optionSchema).min(2).refine((o) => new Set(o.map((x) => x.id)).size === o.length, "option ids must be unique"), criteria: z.array(z.string()).optional() });
@@ -88,7 +88,7 @@ export function parseDecision(text: string, ids: Set<string>): Decision {
 export function makeDecideTool(provider: DecisionProvider = defaultDecisionProvider()): Tool {
   return {
     name: "decide",
-    description: "Ask a dedicated decision model to choose among options. Use before irreversible/external actions when options are ambiguous.",
+    description: "Ask a dedicated decision model to evaluate analytical trade-offs among technical or approach options when you need a structured choice before acting. Do not use it to bypass asking the user for approval or preferences, and never let it override explicit user instructions.",
     risk: "read",
     schema: decideSchema,
     async run(input: DecideInput, ctx) {

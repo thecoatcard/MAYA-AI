@@ -4,6 +4,7 @@ import { dirname } from "node:path";
 import PptxGenJS from "pptxgenjs";
 import type { Tool } from "@coatcard/core";
 import { inside, parseInlineMd, rectangular } from "./util.js";
+import { resolveDocTheme, stripHexHash } from "./theme.js";
 
 const W = 10, H = 5.625; // 16:9 inches
 const MX = 0.6; // horizontal margin
@@ -37,9 +38,9 @@ const slideSchema = z.object({
 });
 
 const themeSchema = z.object({
-  primary: z.string().optional().describe("Hex color without #, default 1F3A5F (navy)."),
-  accent: z.string().optional().describe("Hex color without #, default 2E86AB."),
-  font: z.string().optional().describe("Font family, default Calibri."),
+  primary: z.string().optional().describe("Hex color without #, defaults to document theme primary."),
+  accent: z.string().optional().describe("Hex color without #, defaults to document theme accent."),
+  font: z.string().optional().describe("Font family, defaults to document theme heading font."),
 });
 
 type Slide = z.infer<typeof slideSchema>;
@@ -123,9 +124,10 @@ export const createPptx: Tool = {
   }),
   async run({ path, title, author, theme, slideNumbers, slides }, { cwd }) {
     const abs = inside(cwd, path);
-    const primary = hex(theme?.primary, "1F3A5F");
-    const accent = hex(theme?.accent, "2E86AB");
-    const font = theme?.font?.trim() || "Calibri";
+    const docTheme = await resolveDocTheme(cwd);
+    const primary = hex(theme?.primary, stripHexHash(docTheme.colors.primary));
+    const accent = hex(theme?.accent, stripHexHash(docTheme.colors.accent));
+    const font = theme?.font?.trim() || docTheme.fonts.heading;
     const ink = "262626";
     const pptx = new ((PptxGenJS as any).default ?? PptxGenJS)();
     pptx.layout = "LAYOUT_16x9";

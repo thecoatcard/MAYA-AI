@@ -1,11 +1,11 @@
 import { z } from "zod";
 import type { Message, ModelProvider, Part, StreamDelta, ToolContext, ToolSpec, Usage } from "./types.js";
 import type { ToolRegistry } from "./registry.js";
-import { applyPatch, touchedPaths, type ApprovedBy, type Outcome, type Permissions } from "./permissions.js";
+import type { ApprovedBy, Permissions } from "./permissions.js";
+import { TOOL_DENIED_MESSAGE, ToolExecutor, type ToolExecution } from "./tool-executor.js";
 import { repairHistory } from "./repair.js";
 import { redactSecrets } from "./redact.js";
 import { compactHistory, type CompactionOptions } from "./compaction.js";
-import type { CheckpointStore } from "./checkpoints.js";
 import { isSmallTalk, looksComplex, truncateOutput } from "./prompt.js";
 import { forModel, type ImagePart } from "./images.js";
 
@@ -29,8 +29,6 @@ export interface AgentOptions {
   onToolStart?: (name: string, args: unknown, callId: string) => void;
   /** A tool call finished (ok, failed, or denied). `ms` includes any wait for permission. */
   onToolEnd?: (name: string, args: unknown, info: { ok: boolean; ms: number; error?: string; denied?: boolean; revised?: boolean; feedback?: string; approvedBy?: ApprovedBy }, callId?: string) => void;
-  /** Non-fatal operational warnings, such as unavailable undo snapshots. */
-  onWarning?: (message: string) => void;
   /** Thought summary of the current model reply: cumulative text so far; final=true once with the complete text. */
   onThought?: (text: string, final: boolean) => void;
   /** Called once per model reply (after its text/thought callbacks) with token usage ({} if unreported), the model call's duration and its time-to-first-token. */
@@ -51,14 +49,13 @@ export interface AgentOptions {
   autoThinking?: boolean;
   /** Send no tool schemas for bare greetings in a tool-free conversation (default true). */
   fastPath?: boolean;
-  /** Snapshot files before a file-modifying tool runs (one checkpoint per send()); sub-agents inherit it through ctx.checkpoint. */
-  checkpoints?: CheckpointStore;
+  /** Trusted host replacement for all tool execution on a surface; never inherited by child agents. */
+  executeTool?: (call: { id: string; name: string; args: unknown }, ctx: ToolContext, onRun: () => void) => Promise<ToolExecution>;
 }
 
 /** Tools that exist only while plan mode is active (not advertised and refused otherwise). */
 export const PLAN_ONLY_TOOLS: readonly string[] = ["exit_plan_mode"];
 
-const DENIED = "User denied this action.";
 /** Revision rounds per user turn that do not consume maxSteps; beyond this the model is told to stop and ask the user. */
 export const MAX_REVISIONS = 8;
 const reviseText = (scope: string, text: string) =>
@@ -89,13 +86,18 @@ export class Agent {
   readonly history: Message[] = [];
   todos: Todo[] = [];
   private ctrl?: AbortController;
-  private permLock: Promise<unknown> = Promise.resolve();
+  private readonly executor = new ToolExecutor();
   private truncated = new Set<string>();
   private revisions = 0;
   private revised = new Map<string, string>();
   private specCache?: { src: ToolSpec[]; plan: boolean; specs: ToolSpec[]; tokens: number };
   private approved = new Map<string, ApprovedBy>();
   constructor(private o: AgentOptions) {}
+
+  /** Whether this session has been tainted by untrusted content (delegates to permissions). */
+  get tainted(): boolean { return this.o.permissions.tainted; }
+  /** Reasons why this session is tainted (delegates to permissions). */
+  get taintReasons(): string[] { return this.o.permissions.getTaintReasons?.() ?? []; }
 
   /** Cancel the in-flight send(). */
   abort() {
@@ -107,17 +109,14 @@ export class Agent {
     const ctrl = (this.ctrl = new AbortController());
     const signal = this.o.ctx.signal ? AbortSignal.any([this.o.ctx.signal, ctrl.signal]) : ctrl.signal;
     const ctx: ToolContext = { ...this.o.ctx, signal };
-    const cps = this.o.checkpoints;
-    if (cps) {
-      const turn = cps.begin(text);
-      ctx.checkpoint = (paths) => turn.snapshot(paths);
-    }
     const check = () => {
       if (signal.aborted) throw new Error("Aborted");
     };
     // A previous turn may have died mid-flight (or the session was resumed): make the history valid first.
     repairHistory(this.history);
     this.revisions = 0;
+    // Attached images are untrusted content.
+    if (opts.images?.length) this.o.permissions.markTainted("image");
     this.history.push({ role: "user", parts: [{ type: "text", text }, ...(opts.images ?? [])] });
     try {
       return await this.loop(ctx, signal, check, opts.thinking, text);
@@ -133,7 +132,7 @@ export class Agent {
     const src = this.o.tools.specs();
     const plan = this.o.permissions.modes?.get() === "plan";
     if (this.specCache?.src !== src || this.specCache.plan !== plan) {
-      const specs = [...src.filter((s) => plan || !PLAN_ONLY_TOOLS.includes(s.name)), TODO_SPEC].sort(byName);
+      const specs = [...src.filter((s) => plan || !PLAN_ONLY_TOOLS.includes(s.name)), ...(this.o.executeTool ? [] : [TODO_SPEC])].sort(byName);
       this.specCache = { src, plan, specs, tokens: Math.ceil(JSON.stringify(specs).length / 4) };
     }
     return this.specCache;
@@ -304,7 +303,7 @@ export class Agent {
     this.o.onToolStart?.(c.name, c.args, c.id);
     const part = await this.runCall1(c, ctx);
     const err = part.type === "result" && part.isError ? part.output : undefined;
-    const denied = part.type === "result" && part.isError && part.output === DENIED;
+    const denied = part.type === "result" && part.isError && part.output === TOOL_DENIED_MESSAGE;
     const rev = this.revised.get(c.id);
     this.revised.delete(c.id);
     const by = this.approved.get(c.id);
@@ -319,7 +318,7 @@ export class Agent {
       this.o.onTool?.(c.name, c.args, status, c.id);
       return { type: "result", id: c.id, name: c.name, output, isError: true };
     };
-    if (c.name === "todo_write" && !tools.get("todo_write")) {
+    if (!this.o.executeTool && c.name === "todo_write" && !tools.get("todo_write")) {
       const p = todoSchema.safeParse(c.args);
       if (!p.success) return fail(`Invalid arguments: ${p.error.message}`, "error");
       this.todos = p.data.todos;
@@ -327,53 +326,31 @@ export class Agent {
       this.o.onTodos?.(this.todos);
       return { type: "result", id: c.id, name: c.name, output: `Todos updated (${this.todos.length}).` };
     }
-    const tool = tools.get(c.name);
-    if (!tool) return fail(`Unknown tool: ${c.name}`, "error");
-    const parsed = tool.schema.safeParse(c.args);
-    if (!parsed.success) return fail(`Invalid arguments: ${parsed.error.message}`, "error");
-    if (PLAN_ONLY_TOOLS.includes(tool.name) && permissions.modes?.get() !== "plan") return fail(`${tool.name} is only available in plan mode.`, "error");
-    // One permission prompt at a time, in call order, even while read-only tools run concurrently.
-    const gate = this.permLock.then(async () => {
-      let preview;
-      if (tool.preview && (permissions.needsApproval?.(tool, parsed.data, ctx) ?? true)) {
-        try { preview = await tool.preview(parsed.data, ctx); } catch { preview = undefined; }
-      }
-      return permissions.decide(tool, parsed.data, preview, ctx);
-    });
-    this.permLock = gate.catch(() => {});
-    const outcome: Outcome = await gate;
-    if (!outcome.allowed) {
-      if (outcome.blocked) return fail(outcome.blocked, "error");
-      if (outcome.revise) {
-        const n = ++this.revisions;
-        this.revised.set(c.id, outcome.revise.text);
-        // Not an error: the model must see this as the (non-failing) result of the call and carry on.
-        return { type: "result", id: c.id, name: c.name, output: n > MAX_REVISIONS ? reviseLimitText(outcome.revise.text) : reviseText(outcome.revise.scope, outcome.revise.text) };
-      }
-      return fail(DENIED, "denied");
+    const pilot = this.o.executeTool
+      ? await this.o.executeTool(c, ctx, () => this.o.onTool?.(c.name, c.args, "run", c.id)) : undefined;
+    if (pilot && (pilot.status === "denied" || pilot.status === "error")) {
+      this.o.onTool?.(c.name, c.args, pilot.status, c.id);
     }
-    let args = parsed.data;
-    let edited = "";
-    if (outcome.patch) {
-      const ap = applyPatch(tool, parsed.data, outcome.patch);
-      if (!ap.ok) return fail(ap.error, "error");
-      args = ap.args;
-      edited = `
-[Approved with the user's edits; final ${(tool.editable ?? []).filter((k) => (args as any)[k] !== undefined).map((k) => `${k}=${(args as any)[k]}`).join(", ")}.]`;
+    const outcome = this.o.executeTool ? (pilot ?? { status: "error" as const, message: "Pilot did not return a result." }) : await this.executor.execute(c, ctx, {
+      tools,
+      permissions,
+      blocked: (name) => PLAN_ONLY_TOOLS.includes(name) && permissions.modes?.get() !== "plan"
+        ? `${name} is only available in plan mode.` : undefined,
+      onStatus: (args, status) => this.o.onTool?.(c.name, args, status, c.id),
+    });
+    if (outcome.status === "revised") {
+      const n = ++this.revisions;
+      this.revised.set(c.id, outcome.feedback);
+      // Not an error: the model should carry on without running the call.
+      return { type: "result", id: c.id, name: c.name, output: n > MAX_REVISIONS
+        ? reviseLimitText(outcome.feedback) : reviseText(outcome.scope, outcome.feedback) };
     }
     if (outcome.approvedBy) this.approved.set(c.id, outcome.approvedBy);
+    if (outcome.status !== "success") return { type: "result", id: c.id, name: c.name, output: outcome.message, isError: true };
+    const edited = outcome.editedFields
+      ? `\n[Approved with the user's edits; final ${outcome.editedFields.join(", ")}.]` : "";
     try {
-      const touched = ctx.checkpoint ? touchedPaths(tool, args, ctx) : [];
-      let checkpointNote = "";
-      if (touched.length) {
-        try { await ctx.checkpoint!(touched); }
-        catch {
-          checkpointNote = " [Warning: checkpoint capture failed; no undo is available for this change.]";
-          try { this.o.onWarning?.("Checkpoint capture failed; no undo is available for this change."); } catch { /* diagnostics must not prevent the approved tool from running */ }
-        }
-      }
-      this.o.onTool?.(c.name, args, "run", c.id);
-      return { type: "result", id: c.id, name: c.name, output: this.clip(c, await tool.run(args, ctx)) + edited + checkpointNote };
+      return { type: "result", id: c.id, name: c.name, output: this.clip(c, outcome.output) + edited };
     } catch (e) {
       return fail(redactSecrets(e instanceof Error ? e.message : String(e)), "error");
     }

@@ -3,7 +3,7 @@ import { formatCount, isMotionPref, isReduced, resolveMotionPref, rmsToLevel, sc
 
 // GSAP is mocked so lib/motion.ts can be imported without a DOM or the real library.
 vi.mock("gsap", () => {
-  const gsap = { registerPlugin: vi.fn(), defaults: vi.fn(), config: vi.fn(), globalTimeline: { paused: vi.fn() }, matchMedia: vi.fn(), set: vi.fn(), to: vi.fn(), from: vi.fn(), fromTo: vi.fn(), utils: { clamp: vi.fn() } };
+  const gsap = { registerPlugin: vi.fn(), defaults: vi.fn(), config: vi.fn(), globalTimeline: { paused: vi.fn(), getChildren: vi.fn(() => []) }, matchMedia: vi.fn(), set: vi.fn(), to: vi.fn(), from: vi.fn(), fromTo: vi.fn(), utils: { clamp: vi.fn() } };
   return { gsap, default: gsap };
 });
 vi.mock("@gsap/react", () => ({ useGSAP: vi.fn() }));
@@ -93,6 +93,30 @@ describe("lib/motion (gsap mocked)", () => {
     const el = { textContent: "" } as HTMLElement;
     m.countUp(el, 42);
     expect(el.textContent).toBe("42");
+  });
+  it("settles finite transitions, stops loops and does not play intentionally paused visuals", async () => {
+    const m = await import("./motion.js");
+    const { gsap } = await import("gsap");
+    const finite = { repeat: () => 0, paused: () => false, totalProgress: vi.fn() };
+    const loop = { repeat: () => -1, revert: vi.fn() };
+    const paused = { repeat: () => 0, paused: () => true, totalProgress: vi.fn() };
+    vi.mocked(gsap.globalTimeline.getChildren).mockReturnValueOnce([finite, loop, paused] as never);
+    m.setMotionPref("off", false);
+    expect(finite.totalProgress).toHaveBeenCalledWith(1);
+    expect(loop.revert).toHaveBeenCalledTimes(1);
+    expect(paused.totalProgress).not.toHaveBeenCalled();
+  });
+  it("persists an explicit choice even when it matches the current OS-derived mode", async () => {
+    const storage = { getItem: vi.fn(() => null), setItem: vi.fn() };
+    vi.stubGlobal("localStorage", storage);
+    try {
+      const m = await import("./motion.js");
+      expect(m.getMotionPref()).toBe("full");
+      m.setMotionPref("full");
+      expect(storage.setItem).toHaveBeenCalledWith("coatcard.motion", "full");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
   it("notifies subscribers when the preference changes", async () => {
     const m = await import("./motion.js");

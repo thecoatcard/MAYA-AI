@@ -14,6 +14,7 @@ const RESERVED_WIN = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])$/i;
 const TEXT_EXT = new Set([".md", ".txt", ".csv", ".json", ".log", ".yml", ".yaml", ".xml", ".html", ".css", ".js", ".ts", ".tsx", ".jsx", ".py", ".sh", ".toml", ".ini", ".tsv"]);
 const IMAGE_MIME: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp" };
 const queue = new KeyedQueue();
+const renameQueue = new KeyedQueue();
 const posix = (p: string) => p.split(sep).join("/");
 const isEnvName = (n: string) => /^\.env/i.test(n);
 
@@ -67,12 +68,21 @@ async function patchIndex(cwd: string, from: string, to: string | null): Promise
 }
 
 export async function renameArtifact(cwd: string, path: string, newName: string): Promise<{ path: string; name: string }> {
+  const root = realpathSync.native(cwd);
+  return renameQueue.run(root, () => renameInWorkspace(root, path, newName));
+}
+
+async function renameInWorkspace(cwd: string, path: string, newName: string): Promise<{ path: string; name: string }> {
   const name = validateName(newName);
   const src = await resolveArtifact(cwd, path);
   if (name === src.name) throw new Error("the new name is the same as the current name");
   const dest = join(dirname(src.abs), name);
-  const existing = await lstat(dest).catch(() => null);
+  const existing = await lstat(dest).catch((error) => {
+    if (error?.code !== "ENOENT") throw error;
+    return null;
+  });
   if (existing) {
+    if (existing.isSymbolicLink()) throw new Error("Refusing to rename onto a link");
     const same = await stat(src.abs).then((a) => stat(dest).then((b) => a.ino !== 0 && a.ino === b.ino && a.dev === b.dev)).catch(() => false);
     if (!same || name.toLowerCase() !== src.name.toLowerCase()) throw new Error(`"${name}" already exists`); // case-only rename of the same file is allowed
   }

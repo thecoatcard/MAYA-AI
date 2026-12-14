@@ -24,10 +24,10 @@ export const askUserSchema = z
 export type AskUserInput = z.infer<typeof askUserSchema>;
 
 export const ASK_USER_DESCRIPTION = [
-  "Ask the user a question and wait for the answer. Use it when you are genuinely unsure what the user wants and a wrong guess would waste work or cause harm.",
-  "ASK when: the requirements are genuinely ambiguous; there are several reasonable interpretations that lead to materially different work;",
-  "an action is destructive, irreversible or leaves the machine (delete, overwrite, send, push, publish) and the user's intent is unclear;",
-  "information is missing and cannot be found with tools (check files, search_codebase and memory FIRST); or you must choose between options with real trade-offs.",
+  "Ask the user a question and wait for the answer. Use it when you need the user's preference, approval, or intent, and a wrong guess would waste work or cause harm.",
+  "ASK when: the user's requirements or preferences are genuinely ambiguous; there are several reasonable interpretations that lead to materially different work;",
+  "an action is destructive, irreversible or leaves the machine (delete, overwrite, send, push, publish) and the user's intent or approval is unclear;",
+  "information is missing and cannot be found with tools (check files, search_codebase and memory FIRST); or you must choose between options with real trade-offs that depend on user preference (for purely technical/analytical trade-offs where user intent is already clear, use `decide` instead).",
   "DO NOT ask: about trivial choices (pick a sensible default and say so); about anything you can discover with tools; or repeatedly in one task.",
   'Batch related unknowns into ONE question. Prefer giving 2-6 concrete options, with your recommended option first and its label ending in "(Recommended)".',
   "With no options the user types a free-text answer. If the user skips, proceed with your best judgment and state your assumption.",

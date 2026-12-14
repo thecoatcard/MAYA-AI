@@ -8,6 +8,8 @@ import { DECISION_GUIDANCE, MEMORY_GUIDANCE } from "@coatcard/tools-agent";
 import * as ragApi from "@coatcard/rag";
 import { Rpc, parseLine, userError, type Deps } from "./rpc.js";
 import { buildRegistry } from "./registry.js";
+import { guardedWorkersEnabled, nativeGuardedWorker } from "./guarded-workers.js";
+import { buildChatFilePilotRegistry } from "./chat-file-pilot.js";
 import { toolInfos } from "./agents.js";
 import { McpManager } from "@coatcard/mcp";
 import { realProbes } from "./probes.js";
@@ -16,14 +18,15 @@ import { outputRedactionEnv } from "./outputRedact.js";
 import { diskSessionStore } from "./sessions.js";
 import { Workspace, defaultStateFile } from "./workspace.js";
 import type { SpeechAudio } from "@coatcard/voice";
+import { unavailableDesktopLive } from "../shared/liveAvailability.js";
 
-for (const f of [".env", "../../.env"]) {
+for (const f of process.env.COATCARD_SMOKE_OFFLINE === "1" ? [] : [".env", "../../.env"]) {
   if (existsSync(f)) {
     try { process.loadEnvFile(f); } catch { /* ignore */ }
   }
 }
 
-prewarm(); // TLS/DNS preconnect so the first request skips the handshake
+if (process.env.COATCARD_SMOKE_OFFLINE !== "1") prewarm(); // TLS/DNS preconnect in normal operation
 
 const workspace = new Workspace({ cwd: process.env.COATCARD_CWD ?? process.cwd(), explicit: !!process.env.COATCARD_CWD, file: defaultStateFile() });
 
@@ -57,15 +60,16 @@ const deps: Deps = {
   rag: ragApi,
   sessions: diskSessionStore,
   probes: realProbes(() => workspace.cwd),
-  makeAgent({ ask, askUser, showPreview, cwd, modes, reviewPlan, checkpoints, onText, onDelta, onTool, onToolStart, onToolEnd, onThought, onUsage, onTodos, onOutput, thinking, onAgentStep }) {
+  makeAgent({ ask, askUser, showPreview, cwd, modes, reviewPlan, executeTool, onText, onDelta, onTool, onToolStart, onToolEnd, onThought, onUsage, onTodos, onOutput, thinking, onAgentStep }) {
     const model = geminiPoolFromEnv();
+    const guardedWorker = guardedWorkersEnabled(process.env) ? nativeGuardedWorker(workspace, cwd) : undefined;
     const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd });
     const base = systemFor(cwd, modes);
     return new Agent({
       model,
-      tools: buildRegistry({ cwd, model, permissions, scope, modes, memory: userMemory, skills, agents, mcp, onAgentStep }),
+      tools: executeTool ? buildChatFilePilotRegistry() : buildRegistry({ cwd, model, permissions, scope, modes, memory: userMemory, skills, agents, mcp, onAgentStep, guardedWorker }),
       permissions,
-      checkpoints,
+      executeTool,
       // "Thinking" is a real thinking budget (send option), not a system-prompt hint: the prompt stays byte-stable.
       get system() { return base(); },
       ctx: { cwd, ask: askUser, showPreview, reviewPlan, onOutput },
@@ -80,15 +84,15 @@ const deps: Deps = {
       onTodos,
     });
   },
-  makeTaskAgent({ taskId, ask, askUser, showPreview, reviewPlan, cwd, modes, checkpoints, onTool, onToolStart, onToolEnd, onText, onDelta, onTodos, onOutput, onAgentStep }) {
+  makeTaskAgent({ taskId, ask, askUser, showPreview, reviewPlan, cwd, modes, onTool, onToolStart, onToolEnd, onText, onDelta, onTodos, onOutput, onAgentStep }) {
     const model = geminiPoolFromEnv();
+    const guardedWorker = guardedWorkersEnabled(process.env) ? nativeGuardedWorker(workspace, cwd) : undefined;
     const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd });
     const taskSystem = systemFor(cwd, modes, TASK_HINT);
     return new Agent({
       model,
-      tools: buildRegistry({ cwd, model, permissions, scope: () => `task-${taskId}`, modes, memory: userMemory, skills, agents, mcp, onAgentStep }),
+      tools: buildRegistry({ cwd, model, permissions, scope: () => `task-${taskId}`, modes, memory: userMemory, skills, agents, mcp, onAgentStep, guardedWorker }),
       permissions,
-      checkpoints,
       // Rebuilt per model call (like chat) so memory and the mode note stay current while the task runs.
       get system() { return taskSystem(); },
       ctx: { cwd, ask: askUser, showPreview, reviewPlan, onOutput },
@@ -101,20 +105,8 @@ const deps: Deps = {
       onTodos,
     });
   },
-  async startVoice({ ask, askUser, events, cwd, modes }) {
-    const { LiveSession, liveOptionsFromEnv } = await import("@coatcard/voice");
-    const model = geminiPoolFromEnv();
-    // Apply the selected mode. Calls that need approval still use an on-screen card.
-    const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd });
-    return LiveSession.start({
-      ...liveOptionsFromEnv(),
-      system: systemFor(cwd, modes)(),
-      tools: buildRegistry({ cwd, model, permissions, scope, modes, memory: userMemory, skills, agents, mcp }),
-      permissions,
-      ctx: { cwd, ask: askUser },
-      events,
-    });
-  },
+  // A missing AiMagic enrollment must never route microphone audio to another provider.
+  startVoice: unavailableDesktopLive,
 };
 
 // Redact text output. Keep PCM bytes intact when base64 happens to match a redaction pattern.

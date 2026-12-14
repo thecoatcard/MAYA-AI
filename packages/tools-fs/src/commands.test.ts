@@ -96,6 +96,7 @@ describe("custom commands", () => {
     expect(d.items.some((i) => i.name === "mode")).toBe(true);
     expect(suggestCommands({ cwd: root, query: "/sh", commands: [mk("ship", "Ship it")] }).items[0].name).toBe("ship");
     expect(BUILTIN_COMMANDS.length).toBeGreaterThan(10);
+    expect(BUILTIN_COMMANDS.find((c) => c.name === "mode")?.argumentHint).toBe("[manual|auto-edit|allow-all|plan]");
   });
   it("resolveSlash precedence", async () => {
     const o = { cwd: root, userDir: ud, home, env: {}, hostBuiltins: new Set(["mode"]), skill: (n: string) => (n === "pdf" ? { prompt: "SKILL @src/a.ts" } : undefined) };

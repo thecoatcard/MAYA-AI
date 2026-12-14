@@ -72,7 +72,7 @@ export function FilesSection() {
         <ul className="set-facts">
           <li><b>Pictures</b> you attach are stored under <code className="md-code">.coatcard/attachments</code>, up to 50 MB per conversation or task. They are deleted together with that conversation or task.</li>
           <li><b>Deleted artifacts</b> are moved to <code className="md-code">.coatcard/trash</code> instead of being erased; the newest 200 are kept.</li>
-          <li><b>Conversations, tasks and checkpoints</b> are saved there too, so they stay with the project.</li>
+          <li><b>Conversations and tasks</b> are saved there too, so they stay with the project.</li>
         </ul>
         <div className="set-actions"><button type="button" className="btn small" disabled={!api?.openPath || !cwd} title={api?.openPath ? undefined : "Only in the desktop app"} onClick={() => void openMeta()}><PlusIcon size={14} /> Open .coatcard folder</button></div>
       </Group>
@@ -170,7 +170,7 @@ export function PrivacySection() {
           <li><b>Your messages and what the assistant reads for them</b> (file text you mention, attached pictures, tool results) go to Google's Gemini API, using your API keys, so it can answer.</li>
           <li><b>Web searches and page fetches</b> the assistant makes for you send the search words or the address to the search service or site.{typeof web === "boolean" ? <> Web search is currently <b>{web ? "on" : "off"}</b>.</> : null}</li>
           <li><b>Mail, GitHub and Notion</b> are only contacted when you ask for something that needs them, with the credentials you saved.</li>
-          <li><b>Voice</b> streams your microphone audio to Gemini Live while voice is on.</li>
+          <li><b>Live Voice</b> is unavailable until AiMagic enrollment is enabled. This build does not stream microphone audio to a fallback provider.</li>
         </ul>
       </Group>
       <Group title="How keys are kept">
@@ -232,7 +232,7 @@ export function AboutSection() {
         <div className="set-links">
           <button type="button" className="btn small" onClick={() => openSettingsSection(wb, "privacy")}>Privacy and security</button>
           <button type="button" className="btn small" onClick={() => openSettingsSection(wb, "shortcuts")}>Keyboard shortcuts</button>
-          <button type="button" className="btn small" onClick={() => openSettingsSection(wb, "connections")}>Connections</button>
+          <button type="button" className="btn small" onClick={() => openSettingsSection(wb, "connections")}>Plugin Marketplace</button>
         </div>
       </Group>
     </>
