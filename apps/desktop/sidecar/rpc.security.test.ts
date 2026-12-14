@@ -92,11 +92,13 @@ describe("permission flow", () => {
 });
 
 describe("voice lifecycle", () => {
-  it("concurrent voice.start creates one session", async () => {
+  it("concurrent voice.start creates one session without acknowledging early readiness", async () => {
     const s = setup({ startDelay: 20 });
     const [a, b] = await Promise.all([call(s.rpc, "voice.start"), call(s.rpc, "voice.start")]);
     expect(s.sessions.length).toBe(1);
-    expect([a.result, b.result]).toContainEqual({ ok: true, already: true });
+    expect([a.result, b.result]).toContainEqual({ ok: false, connecting: true });
+    expect([a.result, b.result]).toContainEqual({ ok: true });
+    expect((await call(s.rpc, "voice.start")).result).toEqual({ ok: true, already: true });
   });
   it("stop during start closes the late session", async () => {
     const s = setup({ startDelay: 20 });

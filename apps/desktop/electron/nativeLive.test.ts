@@ -1,0 +1,174 @@
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it, vi } from "vitest";
+// @ts-expect-error Electron main JavaScript is loaded natively.
+import { nativeLiveController, nativeLiveVault, LIVE_DISCLOSURE } from "./nativeLive.mjs";
+
+const origin = "https://aimagicbackend.onrender.com";
+const now = Date.UTC(2026, 0, 1);
+const email = "fixture@example.test";
+const token = "legacy-test-token-fixture";
+const access = "native-access-token-fixture";
+const refresh = "native-refresh-token-fixture";
+const registration = { product: "coatcard", installation_id: "device-fixture", access_token: access, refresh_token: refresh, access_expires_in: 600 };
+const saved = { account: email, installationId: registration.installation_id, accessToken: access, refreshToken: refresh, expiresAt: now + 600_000 };
+const response = (body: object, status = 200) => Response.json(body, { status });
+
+function setup(existing: typeof saved | null = null) {
+  let data = existing;
+  const auth = vi.fn(() => ({ AIMAGIC_TOKEN: token, AIMAGIC_BASE_URL: origin }));
+  const vault = {
+    available: vi.fn(() => true), load: vi.fn(() => data),
+    save: vi.fn((value: typeof saved) => { data = value; }),
+    clear: vi.fn(() => { data = null; }),
+    ensureWritable: vi.fn(() => {}),
+  };
+  const confirm = vi.fn(async (_message: string) => true);
+  const deliver = vi.fn(async (_identity: unknown) => {});
+  const fetch = vi.fn<typeof globalThis.fetch>();
+  const live = nativeLiveController({ auth, vault, confirm, deliver, fetch, platform: "windows", version: "0.2.0", now: () => now });
+  return { auth, vault, confirm, deliver, fetch, live };
+}
+
+describe("explicit Coatcard Live enrollment", () => {
+  it("fails closed on absent deployment preflight without consent, enrollment or stored writes", async () => {
+    const s = setup();
+    s.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({}, 404));
+    expect(await s.live.enroll()).toMatchObject({ ok: false });
+    expect(s.confirm).not.toHaveBeenCalled();
+    expect(s.fetch.mock.calls.map(([url]) => url)).toEqual([origin + "/auth/me", origin + "/auth/v2/coatcard/live/availability"]);
+    expect(s.vault.save).not.toHaveBeenCalled();
+    expect(s.deliver).not.toHaveBeenCalled();
+  });
+
+  it("asks for explicit device-displacement consent, and cancel changes nothing", async () => {
+    const s = setup();
+    s.confirm.mockResolvedValue(false);
+    s.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({ available: true }));
+    expect(await s.live.enroll()).toEqual({ ok: false, cancelled: true });
+    expect(s.confirm).toHaveBeenCalledWith(LIVE_DISCLOSURE);
+    expect(s.fetch).toHaveBeenCalledTimes(2);
+    expect(s.vault.save).not.toHaveBeenCalled();
+  });
+
+  it("uses guarded enrollment but never returns or forwards tokens to the renderer", async () => {
+    const s = setup();
+    s.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({ available: true }))
+      .mockResolvedValueOnce(response(registration, 201));
+    expect(await s.live.enroll()).toEqual({ ok: true });
+    const [url, init] = s.fetch.mock.calls[2];
+    expect(url).toBe(origin + "/auth/v2/installations/session");
+    expect(init).toMatchObject({ redirect: "error", headers: { Authorization: "Bearer " + token } });
+    expect(JSON.parse(String(init?.body))).toEqual({ product: "coatcard", purpose: "coatcard_live", platform: "windows", version: "0.2.0" });
+    expect(s.vault.save).toHaveBeenCalledWith(saved);
+    expect(s.deliver).not.toHaveBeenCalled();
+  });
+
+  it("does not send enrollment if the encrypted vault is not writable", async () => {
+    const s = setup();
+    s.vault.ensureWritable.mockImplementation(() => { throw new Error("fixture permission denied"); });
+    s.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({ available: true }));
+    expect(await s.live.enroll()).toMatchObject({ ok: false, error: expect.stringContaining("Secure") });
+    expect(s.fetch).toHaveBeenCalledTimes(2);
+    expect(s.vault.save).not.toHaveBeenCalled();
+  });
+
+  it("reports local persistence failure after accepted enrollment without reissuing it", async () => {
+    const s = setup();
+    s.vault.save.mockImplementation(() => { throw new Error("fixture disk full"); });
+    s.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({ available: true }))
+      .mockResolvedValueOnce(response(registration, 201));
+    expect(await s.live.enroll()).toMatchObject({ ok: false, error: expect.stringContaining("accepted enrollment") });
+    expect(s.fetch).toHaveBeenCalledTimes(3);
+    expect(s.deliver).not.toHaveBeenCalled();
+  });
+
+  it("warns that enrollment is uncertain after a lost reply and never retries automatically", async () => {
+    const s = setup();
+    s.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({ available: true }))
+      .mockRejectedValueOnce(new Error("fixture response lost"));
+    expect(await s.live.enroll()).toMatchObject({ ok: false, error: expect.stringContaining("Check your AiMagic devices") });
+    expect(s.fetch).toHaveBeenCalledTimes(3);
+    expect(s.vault.save).not.toHaveBeenCalled();
+  });
+
+  it("does not retry unguarded after server readiness changes after consent", async () => {
+    const s = setup();
+    s.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({ available: true }))
+      .mockResolvedValueOnce(response({ code: "GATEWAY_UNAVAILABLE" }, 503));
+    expect(await s.live.enroll()).toMatchObject({ ok: false });
+    expect(s.fetch).toHaveBeenCalledTimes(3);
+    expect(s.vault.save).not.toHaveBeenCalled();
+    expect(s.deliver).not.toHaveBeenCalled();
+  });
+
+  it("requires native Coatcard entitlement, never legacy Web capability or auto-enrollment", async () => {
+    const s = setup(saved);
+    s.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({ product: "web", capabilities: { live: true } }))
+      .mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({ product: "coatcard", capabilities: { live: true } }));
+    expect(await s.live.prepare()).toMatchObject({ ok: false });
+    expect(s.deliver).not.toHaveBeenCalled();
+    expect(await s.live.prepare()).toEqual({ ok: true });
+    expect(s.deliver).toHaveBeenCalledExactlyOnceWith({ installationId: saved.installationId, accessToken: access });
+    expect(s.fetch.mock.calls[3][1]?.headers).toMatchObject({ Authorization: "Bearer " + access });
+    expect(s.confirm).not.toHaveBeenCalled();
+    expect(s.vault.save).not.toHaveBeenCalled();
+  });
+
+  it("rotates an expiring native token once and persists the new installation pair before handoff", async () => {
+    const s = setup({ ...saved, expiresAt: now });
+    s.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({ available: true }))
+      .mockResolvedValueOnce(response({ ...registration, access_token: "rotated-native-access-token", refresh_token: "rotated-native-refresh-token" }))
+      .mockResolvedValueOnce(response({ product: "coatcard", capabilities: { live: true } }));
+    expect(await s.live.prepare()).toEqual({ ok: true });
+    expect(s.vault.clear).toHaveBeenCalledOnce();
+    expect(s.vault.save).toHaveBeenCalledExactlyOnceWith({ ...saved, accessToken: "rotated-native-access-token", refreshToken: "rotated-native-refresh-token" });
+    const [url, init] = s.fetch.mock.calls[2];
+    expect(url).toBe(origin + "/auth/v2/installations/refresh");
+    expect(JSON.parse(String(init?.body))).toEqual({ installation_id: saved.installationId, refresh_token: refresh });
+    expect(new Headers(init?.headers).has("Authorization")).toBe(false);
+  });
+
+  it("never retries a refresh token with an uncertain result and leaves legacy chat alone", async () => {
+    const s = setup({ ...saved, expiresAt: now });
+    s.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({ available: true }))
+      .mockRejectedValueOnce(new Error("fixture disconnected")).mockResolvedValueOnce(response({ email }));
+    expect(await s.live.prepare()).toMatchObject({ ok: false });
+    expect(await s.live.prepare()).toMatchObject({ ok: false, error: expect.stringContaining("Settings") });
+    expect(s.fetch.mock.calls.filter(([url]) => String(url).endsWith("/refresh"))).toHaveLength(1);
+    expect(s.vault.save).not.toHaveBeenCalled();
+    expect(s.deliver).not.toHaveBeenCalled();
+    expect(s.auth()).toMatchObject({ AIMAGIC_TOKEN: token });
+  });
+
+  it("cancels pending authorization without passing a native token to the sidecar", async () => {
+    const s = setup(saved);
+    let reply!: (value: Response) => void;
+    s.fetch.mockResolvedValueOnce(response({ email })).mockImplementationOnce(() => new Promise(resolve => { reply = resolve; }));
+    const preparing = s.live.prepare();
+    await vi.waitFor(() => expect(s.fetch).toHaveBeenCalledTimes(2));
+    await s.live.invalidate();
+    reply(response({ product: "coatcard", capabilities: { live: true } }));
+    expect(await preparing).toMatchObject({ ok: false });
+    expect(s.deliver.mock.calls).toEqual([[null]]);
+  });
+
+  it("stores only safeStorage ciphertext rather than a plaintext native credential file", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "coatcard-live-vault-test-"));
+    try {
+      const file = join(dir, "isolated.vault");
+      let protectedFixture = "";
+      const vault = nativeLiveVault({ file, safeStorage: {
+        isEncryptionAvailable: () => true,
+        encryptString: (value: string) => { protectedFixture = value; return Buffer.from("ciphertext fixture"); },
+        decryptString: (value: Buffer) => { expect(value.toString()).toBe("ciphertext fixture"); return protectedFixture; },
+      } });
+      vault.save(saved);
+      expect((await readFile(file, "utf8"))).toBe(Buffer.from("ciphertext fixture").toString("base64"));
+      expect(vault.load()).toEqual(saved);
+      vault.clear();
+      expect(vault.load()).toBeNull();
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+});

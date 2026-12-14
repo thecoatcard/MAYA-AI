@@ -6,6 +6,7 @@ import { emitLevel, simulatedLevel } from "../audio/levels.js";
 import { layoutStore } from "../lib/layout/store.js";
 import { notify } from "../lib/workbench/notify.js";
 import { liveStartNotice } from "../../shared/liveAvailability.js";
+import { getAuthApi } from "../lib/auth.js";
 
 const isTextInput = (t: EventTarget | null) => {
   const el = t as HTMLElement | null;
@@ -62,6 +63,7 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
     attempt.current?.abort();
     talkRequested.current = false; pttRequested.current = false;
     tp.call("voice.stop"); audio.stopMic(); audio.flush();
+    if (!tp.mock) void getAuthApi()?.liveCancel?.().catch(() => {});
     liveRef.current = false; handsFreeRef.current = false;
     setLive(false); setTalking(false); setHandsFree(false); setMuted(false); setPttHeld(false); setStatus("idle");
   }, [tp, audio]);
@@ -72,7 +74,17 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
     attempt.current = controller;
     setStatus("connecting");
     let connected = false;
+    let setupNotice: string | undefined;
     try {
+      const auth = !tp.mock ? getAuthApi() : null;
+      if (auth?.livePrepare) {
+        const prepared = await auth.livePrepare();
+        if (controller.signal.aborted) return false;
+        if (!prepared.ok) {
+          setupNotice = prepared.error;
+          throw new Error("Live authorization unavailable");
+        }
+      }
       const response = await tp.request<{ ok: boolean }>("voice.start", {}, 45_000);
       if (controller.signal.aborted) return false;
       if (!response?.ok) throw new Error("Voice connection closed");
@@ -85,7 +97,7 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
       if (!controller.signal.aborted) {
         stopSession();
         setStatus("unavailable");
-        notify.push({ tone: "error", key: "voice-start", text: liveStartNotice(error, connected) });
+        notify.push({ tone: "error", key: "voice-start", text: setupNotice || liveStartNotice(error, connected) });
       }
       return false;
     } finally {
@@ -149,7 +161,10 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
 
   useEffect(() => () => {
     attempt.current?.abort();
-    if (starting.current || liveRef.current) tp.call("voice.stop");
+    if (starting.current || liveRef.current) {
+      tp.call("voice.stop");
+      if (!tp.mock) void getAuthApi()?.liveCancel?.().catch(() => {});
+    }
     audio.close();
   }, [audio, tp]);
 

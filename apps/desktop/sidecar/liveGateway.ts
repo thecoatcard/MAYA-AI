@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { registerSecret } from "@coatcard/core";
 import { gatewayFetch, normalizeBaseUrl } from "@coatcard/models/gateway-policy";
 import type { VoiceEventsLike, VoiceSessionLike } from "./rpc.js";
 
@@ -64,6 +65,7 @@ export async function startCoatcardLive(o: LiveGatewayOptions): Promise<VoiceSes
     !Number.isSafeInteger(maxMessage) || maxMessage < 2 || maxMessage > 1_048_576) {
     throw new Error("AiMagic Live returned invalid connection details.");
   }
+  registerSecret(ticket.ticket);
   const socket = (o.socket ?? ((url, protocols) => new WebSocket(url, protocols)))(
     origin.replace(/^https:/, "wss:") + CONNECT_PATH,
     [SUBPROTOCOL, "ticket." + ticket.ticket],
@@ -124,7 +126,7 @@ export async function startCoatcardLive(o: LiveGatewayOptions): Promise<VoiceSes
       if (Buffer.byteLength(data) > maxMessage) { finish("AiMagic Live sent an invalid message."); return; }
       let frame;
       try { frame = JSON.parse(data); } catch { finish("AiMagic Live sent an invalid message."); return; }
-      if (frame?.type === "ready" && helloSent && !ready && socket.protocol === SUBPROTOCOL) {
+      if (frame?.type === "ready" && frame.session_id === ticket.session_id && helloSent && !ready && socket.protocol === SUBPROTOCOL) {
         ready = true;
         startSignal.removeEventListener("abort", abortStart);
         resolve(connection);

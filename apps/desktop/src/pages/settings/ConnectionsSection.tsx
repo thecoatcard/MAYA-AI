@@ -126,6 +126,31 @@ function AiMagicCard({ d }: { d: Data }) {
   const [models, setModels] = useState(""), [live, setLive] = useState(""), [decision, setDecision] = useState("");
   const modelBaseline = useRef({ models: "", live: "", decision: "" });
   const loaded = useRef(false);
+  const [voiceSetup, setVoiceSetup] = useState<{ available: boolean; enrolled: boolean } | null>(null);
+  const refreshVoiceSetup = useCallback(async () => {
+    if (!auth?.liveStatus) return;
+    try { setVoiceSetup(await auth.liveStatus()); }
+    catch { setVoiceSetup({ available: false, enrolled: false }); }
+  }, [auth]);
+
+  useEffect(() => {
+    if (session?.authenticated) void refreshVoiceSetup();
+    else setVoiceSetup(null);
+  }, [session?.authenticated, session?.email, refreshVoiceSetup]);
+
+  const enableLive = async () => {
+    if (!auth?.liveEnroll || authBusy || !voiceSetup?.available || voiceSetup.enrolled) return;
+    setAuthBusy(true); setAuthMsg(null);
+    try {
+      const result = await auth.liveEnroll();
+      if (result.cancelled) return;
+      setAuthMsg(result.ok ? { tone: "ok", text: "This device is enrolled for AiMagic Live." }
+        : { tone: "error", text: result.error || "Could not enable AiMagic Live. Try again." });
+      await refreshVoiceSetup();
+    } catch {
+      setAuthMsg({ tone: "error", text: "Could not enable AiMagic Live. Try again." });
+    } finally { setAuthBusy(false); }
+  };
 
   const refreshAuth = useCallback(async () => {
     if (!auth) return;
@@ -246,6 +271,12 @@ function AiMagicCard({ d }: { d: Data }) {
               </button>
             )}
           </div>
+          {voiceSetup?.available && !voiceSetup.enrolled && (
+            <button type="button" className="btn small" disabled={authBusy} onClick={() => void enableLive()}>Enable Live Voice</button>
+          )}
+          {voiceSetup && <span className="small muted">{voiceSetup.available
+            ? voiceSetup.enrolled ? "Live Voice is enrolled on this device." : "Live Voice requires one-time device enrollment."
+            : "Live Voice is unavailable. Text Chat remains available."}</span>}
           {quota && (
             <div style={{ display: "grid", gap: 5 }}>
               <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, opacity: 0.85 }}>

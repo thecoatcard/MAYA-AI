@@ -59,7 +59,7 @@ describe("Coatcard native Live client", () => {
     s.ws.dispatchEvent(new Event("open"));
     expect(JSON.parse(s.ws.send.mock.calls[0][0])).toEqual({ type: "hello", session_id: "fixture-session", installation_id: "fixture-device" });
     expect(complete).not.toHaveBeenCalled();
-    s.ws.frame(JSON.stringify({ type: "ready" }));
+    s.ws.frame(JSON.stringify({ type: "ready", session_id: "fixture-session" }));
     const session = await opening;
     session.sendAudio(pcm);
     expect(s.ws.send).toHaveBeenLastCalledWith(pcm);
@@ -98,7 +98,7 @@ describe("Coatcard native Live client", () => {
     s.cancel.abort(new Error("stop fixture"));
     await rejected;
     s.ws.dispatchEvent(new Event("open"));
-    s.ws.frame(JSON.stringify({ type: "ready" }));
+    s.ws.frame(JSON.stringify({ type: "ready", session_id: "fixture-session" }));
     s.ws.frame(new ArrayBuffer(2));
     expect(s.ws.close).toHaveBeenCalledOnce();
     expect(s.ws.send).not.toHaveBeenCalled();
