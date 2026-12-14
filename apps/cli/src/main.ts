@@ -4,12 +4,12 @@ for (const f of [".env", fileURLToPath(new URL("../../../.env", import.meta.url)
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import {
-  describeError, logDetail, Agent, Permissions, ToolRegistry, buildSystemPromptBounded, loadProjectInstructions, newSessionId, saveSession, loadSession, listSessions, latestSessionId,
-  SkillManager, guardConfigDirs, canAlwaysAllow, applyPatch, redactSecrets, CheckpointStore, ModeController, RuleStore, cachedProjectContext, formatProjectContext, loadWorkspaceMode, loadWorkspaceTrust, modeNote, modeNoteFor, MemoryStore, cliMemoryDir, projectInfo, saveWorkspaceMode, saveWorkspaceTrust, MODE_DESCRIPTIONS, type PermissionMode, type PlanReview, type Answer, type DecisionDetail, type Question, type ToolPreview,
+  describeError, logDetail, Agent, Permissions, ToolRegistry, buildSystemPrompt, loadProjectInstructions, newSessionId, saveSession, loadSession, listSessions, latestSessionId,
+  SkillManager, guardConfigDirs, canAlwaysAllow, applyPatch, redactSecrets, ModeController, RuleStore, cachedProjectContext, formatProjectContext, loadWorkspaceMode, modeNote, MemoryStore, cliMemoryDir, projectInfo, saveWorkspaceMode, MODE_DESCRIPTIONS, type PermissionMode, type PlanReview, type Answer, type DecisionDetail, type Question, type ToolPreview,
 } from "@coatcard/core";
 import { geminiPoolFromEnv, prewarm } from "@coatcard/models";
 import { fsTools } from "@coatcard/tools-fs";
-import { officeTools, OFFICE_SKILLS_DIR } from "@coatcard/tools-office";
+import { officeTools } from "@coatcard/tools-office";
 import { gmailTools } from "@coatcard/tools-gmail";
 import { githubTools } from "@coatcard/tools-github";
 import { notionTools } from "@coatcard/tools-notion";
@@ -93,11 +93,7 @@ const permissions = new Permissions(async (tool, args, preview, info): Promise<D
   } finally {
     if (askCtrl === ctrl) askCtrl = undefined;
   }
-}, ["read"], { modes, rules: new RuleStore(process.cwd()), cwd: process.cwd(), trustedWorkspace: loadWorkspaceTrust(process.cwd()) });
-if (!permissions.trustedWorkspace && loadProjectInstructions(process.cwd())) permissions.markTainted("project_instructions");
-permissions.subscribeTaint((tainted, reasons) => {
-  if (tainted) console.log(dim(`  protected: ${reasons.join(", ") || "untrusted content"}`));
-});
+}, ["read"], { modes, rules: new RuleStore(process.cwd()), cwd: process.cwd() });
 
 /** exit_plan_mode: show the plan, numbered choices; revise asks for feedback. Closed stdin / Ctrl+C => reject. */
 async function reviewPlan(plan: string): Promise<PlanReview> {
@@ -158,7 +154,7 @@ const cwd = process.cwd();
 const ragOff = /^(off|0|false|no)$/i.test(process.env.COATCARD_RAG ?? "on");
 let sessionId = newSessionId();
 const memory = new MemoryStore(cliMemoryDir());
-const skills = new SkillManager({ builtinDir: OFFICE_SKILLS_DIR });
+const skills = new SkillManager();
 const mcp = new McpManager({ cwd });
 mcp.installExitHook(); // last resort: kill MCP server process trees on any exit
 const agents = new AgentManager();
@@ -176,7 +172,6 @@ registry.add(makeCreateAgentTool({ agents, modes, tools: () => registry.list().m
 mcp.bind(registry); // mcp__<server>__<tool> (external by default unless the user marked a tool read-only)
 { const skipped = mcp.list().filter((x) => x.status === "needs-approval").map((x) => x.name); if (skipped.length) console.error(dim(`  MCP: project server(s) not started until you review them (/mcp trust <server>): ${skipped.join(", ")}`)); void mcp.warmup(); } // approved servers without a tool cache start once in the background
 registry.add(makeSpawnAgentTool({ model, registry, permissions, cwd, agents, skills, onStep: (e) => console.log(dim(`    [${e.agent}] . ${e.tool} ${brief(e.args)}${e.status === "run" ? "" : ` (${e.status})`}`)) }));
-const checkpoints = new CheckpointStore(cwd);
 // @ mentions: expanded by the shared core module (same code the desktop sidecar uses); one dim line per attachment.
 /** Image files named with @pic.png (checked by magic bytes, <=5 MB, <=4) ride along with the next agent.send; the CLI has no clipboard paste. */
 let pendingImages: ImagePart[] = [];
@@ -186,14 +181,10 @@ async function withMentions(text: string): Promise<string> {
   for (const m of r.mentions) {
     if (m.status !== "attached") continue;
     if (m.kind === "agent") console.log(dim(`  agent: @agent-${m.path} (delegates via spawn_agent)`));
-    else {
-      permissions.markTainted("mention");
-      console.log(dim(`  attached: ${m.path}${m.range ? `#L${m.range.start}-${m.range.end}` : ""} (${m.kind === "dir" ? "listing" : `${(m.bytes / 1024).toFixed(1)} KB`}${m.truncated ? ", truncated" : ""})`));
-    }
+    else console.log(dim(`  attached: ${m.path}${m.range ? `#L${m.range.start}-${m.range.end}` : ""} (${m.kind === "dir" ? "listing" : `${(m.bytes / 1024).toFixed(1)} KB`}${m.truncated ? ", truncated" : ""})`));
   }
   for (const w of r.warnings) console.log(dim(`  ! ${w}`));
   pendingImages = r.images.map(imagePart);
-  if (pendingImages.length) permissions.markTainted("image");
   return r.text;
 }
 /** /<skill> args or /<custom command> args -> the prompt to send (never executes anything; "!cmd" lines are left for the model to run through bash). */
@@ -237,25 +228,12 @@ const endStream = () => {
 };
 const todoLine = (x: { status: string; content: string }) => `  [${x.status === "completed" ? "x" : x.status === "in_progress" ? "~" : " "}] ${x.content}`;
 
-let lastDroppedKey = "";
 const agent = new Agent({
   model,
   tools: registry,
   permissions,
   // Rebuilt per model call: stable prefix first, project context + mode note in the dynamic tail.
-  get system() {
-    const toolNames = registry.list().map((t) => t.name);
-    const hasWeb = toolNames.some((n) => n.startsWith("web_"));
-    const hasComposio = toolNames.some((n) => n.startsWith("composio_"));
-    const { system, dropped } = buildSystemPromptBounded({ cwd, modeNote: modeNoteFor(modes.get(), { hasComposio }), toolNames, guidance: [DECISION_GUIDANCE, MEMORY_GUIDANCE], dynamic: [loadProjectInstructions(cwd, { trusted: permissions.trustedWorkspace }), cachedProjectContext(cwd), memory.promptBlock(), skills.catalogue(cwd), agents.catalogue(cwd), hasWeb ? webGuidance() : undefined] });
-    const key = dropped.join("|");
-    if (dropped.length > 0 && key !== lastDroppedKey) {
-      lastDroppedKey = key;
-      console.log(dim(`  [notice] System prompt exceeded limit; dropped/truncated: ${dropped.join(", ")}`));
-    }
-    return system;
-  },
-  checkpoints,
+  get system() { return buildSystemPrompt({ cwd, guidance: [DECISION_GUIDANCE, MEMORY_GUIDANCE], dynamic: [loadProjectInstructions(cwd), cachedProjectContext(cwd), modeNote(modes.get()), memory.promptBlock(), skills.catalogue(cwd), agents.catalogue(cwd), webGuidance()] }); },
   ctx: { cwd, ask: (q) => askUser(q), showPreview: (p) => { void printPreview(cwd, p); }, reviewPlan },
   onDelta: (d) => {
     if (d.type === "reset") {
@@ -323,8 +301,6 @@ const HELP = [
   "  /todos      show the current task list",
   "  /clear      start a fresh session",
   "  /mode [m]   permission mode: manual | auto-edit | allow-all | plan (no argument cycles; Shift+Tab cycles too)",
-  "  /undo       restore the files changed by the latest turn (asks first)",
-  "  /checkpoints list the saved checkpoints",
   "  /project    show the project context the model sees (/project refresh to recompute)",
   "  /memory     list saved memories; /memory add <text>; /memory forget <id|text>",
   "  /skills     list skills; /skills show|enable|disable <name>; /skills rescan (project skills start disabled)",
@@ -345,18 +321,9 @@ async function slash(line: string): Promise<boolean> {
     case "/clear":
       agent.history.length = 0;
       agent.todos = [];
-      agent.restoreTainted(false, []);
-      if (!permissions.trustedWorkspace && loadProjectInstructions(cwd)) permissions.markTainted("project_instructions");
       sessionId = newSessionId();
       console.log(dim("  new session"));
       return true;
-    case "/trust": {
-      const next = arg === "on" || arg === "true" ? true : arg === "off" || arg === "false" ? false : !permissions.trustedWorkspace;
-      saveWorkspaceTrust(cwd, next);
-      permissions.setTrustedWorkspace(next);
-      console.log(dim(`  workspace trust: ${next ? "trusted" : "untrusted"}`));
-      return true;
-    }
     case "/mode": {
       const want = parseModeArg(arg);
       if (!want) { console.log(dim("  usage: /mode [manual|auto-edit|allow-all|plan]")); return true; }
@@ -368,21 +335,6 @@ async function slash(line: string): Promise<boolean> {
       }
       modes.set(m, "user");
       console.log(dim(`  mode: ${m}${m === "allow-all" ? " (this session only)" : ""}. ${MODE_DESCRIPTIONS[m]}`));
-      return true;
-    }
-    case "/checkpoints": {
-      const l = await checkpoints.list();
-      console.log(l.length ? l.slice(0, 15).map((c) => `  ${c.id}  ${dim(`${c.files} files`)}  ${c.label}`).join("\n") : dim("  no checkpoints"));
-      return true;
-    }
-    case "/undo": {
-      const c = (await checkpoints.list())[0];
-      if (!c) { console.log(dim("  nothing to undo")); return true; }
-      console.log(`  Restore ${c.files} file(s) to how they were before: "${c.label}"\n${c.paths.slice(0, 15).map((p) => `    ${p}`).join("\n")}`);
-      const a = await reader.read("  restore? (y/N): ");
-      if (a?.trim().toLowerCase() !== "y") { console.log(dim("  cancelled")); return true; }
-      try { console.log(dim(`  restored: ${(await checkpoints.restore(c.id)).join(", ")}`)); }
-      catch (e) { console.log(friendlyError(e)); }
       return true;
     }
     case "/project": {
@@ -423,7 +375,7 @@ async function slash(line: string): Promise<boolean> {
       interrupts = 0;
       try { await agent.send(r.send); }
       catch (e) { endStream(); console.error(friendlyError(e)); }
-      finally { busy = false; endStream(); await saveSession(cwd, sessionId, agent.history, agent.tainted ? { tainted: true, taintReasons: agent.taintReasons } : undefined).catch(() => {}); }
+      finally { busy = false; endStream(); await saveSession(cwd, sessionId, agent.history).catch(() => {}); }
       return true;
     }
     case "/skill": {
@@ -433,7 +385,7 @@ async function slash(line: string): Promise<boolean> {
       interrupts = 0;
       try { await agent.send(r.send); }
       catch (e) { endStream(); console.error(friendlyError(e)); }
-      finally { busy = false; endStream(); await saveSession(cwd, sessionId, agent.history, agent.tainted ? { tainted: true, taintReasons: agent.taintReasons } : undefined).catch(() => {}); }
+      finally { busy = false; endStream(); await saveSession(cwd, sessionId, agent.history).catch(() => {}); }
       return true;
     }
     case "/todos":
@@ -450,7 +402,6 @@ async function slash(line: string): Promise<boolean> {
       try {
         const s = await loadSession(cwd, id);
         agent.history.splice(0, agent.history.length, ...s.history);
-        agent.restoreTainted(!!s.tainted, s.taintReasons);
         sessionId = s.id;
         console.log(dim(`  resumed ${s.id} (${s.history.length} messages)`));
       } catch (e) {
@@ -475,7 +426,6 @@ if (process.stdin.isTTY) {
 }
 console.log("Maya AI - type a request, /help for commands, /mode to change permissions, /exit to quit.");
 if (modes.get() !== "manual") console.log(dim(`  mode: ${modes.get()} (saved for this folder; /mode manual to reset)`));
-if (permissions.isTainted()) console.log(dim(`  protected: ${permissions.getTaintReasons().join(", ") || "untrusted content"}`));
 for (;;) {
   completer?.setEnabled(true);
   const raw = await reader.read(modePrompt(modes.get()));
@@ -506,7 +456,7 @@ for (;;) {
   } finally {
     busy = false;
     endStream();
-    await saveSession(cwd, sessionId, agent.history, agent.tainted ? { tainted: true, taintReasons: agent.taintReasons } : undefined).catch(() => {});
+    await saveSession(cwd, sessionId, agent.history).catch(() => {});
   }
 }
 closing = true;

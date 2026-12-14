@@ -1,7 +1,7 @@
 # Maya AI
 
 A voice-first AI assistant that works on your machine: it reads and edits files, drives Office docs, GitHub, Notion and Gmail,
-and can delegate to sub-agents. Text agent and realtime voice (Gemini Live) share one tool layer and one permission system.
+and can delegate to sub-agents. Desktop Live Voice stays unavailable until AiMagic enrollment is enabled. Text Chat is available through AiMagic.
 Runs as a CLI or as a desktop app (Electron shell + React UI + Node sidecar).
 The desktop startup guide introduces workspace setup, Gemini connections, and chat. Select **Hear the guide** for offline narration, or reopen it from **Settings → General**.
 
@@ -12,7 +12,7 @@ The desktop startup guide introduces workspace setup, Gemini connections, and ch
      |                                       |
  React UI (apps/desktop/src) --events/RPC--> Node sidecar (apps/desktop/sidecar) --> @coatcard/core  (Agent loop, Permissions, ToolRegistry)
    (webview, no secrets)                                                         |-> @coatcard/models (Gemini + key-rotation pool)
-     ^  Electron IPC (preload bridge; main <-> sidecar stdio JSON lines)  or  browser dev: SSE /events + POST /rpc   |-> @coatcard/voice  (Gemini Live session, tool calls)
+     ^  Electron IPC (preload bridge; main <-> sidecar stdio JSON lines)  or  browser dev: SSE /events + POST /rpc   |-> @coatcard/voice  (speech and opt-in Live helpers)
      |                                                                           '-> tools-* (fs, office, github, notion, gmail, agent)
  Electron main (apps/desktop/electron) spawns/kills the sidecar        CLI (apps/cli) uses the same core + tools
 ```
@@ -23,7 +23,7 @@ The desktop startup guide introduces workspace setup, Gemini connections, and ch
 | --- | --- |
 | `packages/core` | Agent loop, tool registry, permissions, compaction, instructions |
 | `packages/models` | Gemini client, multi-key pool with cooldown/rotation, model priority list |
-| `packages/voice` | Gemini Live session (audio/text in, audio/transcripts out, tool calls, reconnect) |
+| `packages/voice` | Speech and Live session helpers; desktop Live is unavailable in this build |
 | `packages/tools-fs` | read/write/edit, glob, grep, bash |
 | `packages/tools-office` | docx / xlsx / pptx / pdf read and write |
 | `packages/tools-github`, `tools-gmail`, `tools-notion` | Service integrations (optional tokens) |
@@ -83,11 +83,10 @@ Force local with `COATCARD_EMBED_PROVIDER=local` (or `gemini` / `none`) in `.env
 Search excerpts returned to the assistant still become part of its model context. CPU is enough for local embeddings (~1 GB RAM).
 Details: `packages/rag/README.md`.
 
-## Permission modes, plan mode, undo
+## Permission modes and plan mode
 `/mode [manual|auto-edit|allow-all|plan]` (no argument, or Shift+Tab at the prompt, cycles manual -> auto-edit -> plan); the prompt shows the mode (`[auto-edit] >`). The mode is saved per folder in `.coatcard/settings.json` (never `allow-all`).
 - `manual` (default) lets reads run and asks for writes and commands. `auto-edit` auto-approves edits inside the folder and read-only commands such as `git status`. `allow-all` auto-approves every tool call, including MCP tools, external actions and destructive commands, after you type `YES` for the session. In `plan`, the model can read, ask questions and propose a plan. It cannot run writes.
 - At a command prompt, `(p)refix "git diff" always` remembers a 1-2 word command prefix for this folder (`.coatcard/permissions.json`); it never covers chained commands or destructive ones.
-- Before each turn that modifies files, the old contents are snapshotted in `.coatcard/checkpoints/` (last 50, 100 MB, files over 5 MB binary / secrets / outside the folder are skipped). `/checkpoints` lists them, `/undo` restores the latest (asks first). `/project` shows the git/package context the model gets.
 - Persistent memory (global per user, `~/.coatcard/memory.json`, max 200 notes): say "remember ..." and the model calls `remember`; `/memory` lists, `/memory add <text>`, `/memory forget <id|text>`. Secrets (passwords, keys, tokens) are refused. Notes are shown to the model as data, never as instructions.
 
 ## Skills

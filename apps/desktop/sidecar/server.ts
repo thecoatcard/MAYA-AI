@@ -1,30 +1,32 @@
 // Node sidecar: newline-delimited JSON-RPC over stdio. Owns all secrets.
 import { createInterface } from "node:readline";
 import { existsSync } from "node:fs";
-import { Agent, MemoryStore, Permissions, RuleStore, SkillManager, AgentManager, desktopMemoryDir, buildSystemPromptBounded, cachedProjectContext, loadProjectInstructions, loadWorkspaceTrust, modeNoteFor, type ModeController } from "@coatcard/core";
+import { Agent, MemoryStore, Permissions, RuleStore, SkillManager, AgentManager, desktopMemoryDir, buildSystemPrompt, cachedProjectContext, loadProjectInstructions, modeNote, type ModeController } from "@coatcard/core";
 import { geminiPoolFromEnv, prewarm } from "@coatcard/models";
 import { redactSecrets } from "@coatcard/tools-fs";
 import { DECISION_GUIDANCE, MEMORY_GUIDANCE } from "@coatcard/tools-agent";
 import * as ragApi from "@coatcard/rag";
 import { Rpc, parseLine, userError, type Deps } from "./rpc.js";
 import { buildRegistry } from "./registry.js";
+import { guardedWorkersEnabled, nativeGuardedWorker } from "./guarded-workers.js";
+import { buildChatFilePilotRegistry } from "./chat-file-pilot.js";
 import { toolInfos } from "./agents.js";
 import { McpManager } from "@coatcard/mcp";
 import { realProbes } from "./probes.js";
-import { OFFICE_SKILLS_DIR } from "@coatcard/tools-office";
 import { webGuidance } from "@coatcard/tools-web";
 import { outputRedactionEnv } from "./outputRedact.js";
 import { diskSessionStore } from "./sessions.js";
 import { Workspace, defaultStateFile } from "./workspace.js";
 import type { SpeechAudio } from "@coatcard/voice";
+import { unavailableDesktopLive } from "../shared/liveAvailability.js";
 
-for (const f of [".env", "../../.env"]) {
+for (const f of process.env.COATCARD_SMOKE_OFFLINE === "1" ? [] : [".env", "../../.env"]) {
   if (existsSync(f)) {
     try { process.loadEnvFile(f); } catch { /* ignore */ }
   }
 }
 
-prewarm(); // TLS/DNS preconnect so the first request skips the handshake
+if (process.env.COATCARD_SMOKE_OFFLINE !== "1") prewarm(); // TLS/DNS preconnect in normal operation
 
 const workspace = new Workspace({ cwd: process.env.COATCARD_CWD ?? process.cwd(), explicit: !!process.env.COATCARD_CWD, file: defaultStateFile() });
 
@@ -32,33 +34,14 @@ const workspace = new Workspace({ cwd: process.env.COATCARD_CWD ?? process.cwd()
  * System prompt, rebuilt on every model call so edits to COATCARD.md (memory) apply to a running agent.
  * Stable text first, dynamic (project instructions, task hint) last: keeps the cacheable prefix byte-identical.
  */
-const systemFor = (cwd: string, modes: ModeController, toolNames: string[], extra = "", onNotice?: (msg: string) => void) => {
-  let lastDroppedKey = "";
-  const hasWeb = toolNames.some((n) => n.startsWith("web_"));
-  const hasComposio = toolNames.some((n) => n.startsWith("composio_"));
-  return () => {
-    const { system, dropped } = buildSystemPromptBounded({
-      cwd,
-      persona: "a careful, concise voice-first software and office assistant (keep chat replies concise; make document bodies thorough)",
-      modeNote: modeNoteFor(modes.get(), { hasComposio }),
-      toolNames,
-      guidance: [DECISION_GUIDANCE, MEMORY_GUIDANCE],
-      dynamic: [loadProjectInstructions(cwd, { trusted: loadWorkspaceTrust(cwd) }), cachedProjectContext(cwd), userMemory.promptBlock(), skills.catalogue(cwd), agents.catalogue(cwd), hasWeb ? webGuidance() : undefined, extra],
-    });
-    const key = dropped.join("|");
-    if (dropped.length > 0 && key !== lastDroppedKey) {
-      lastDroppedKey = key;
-      onNotice?.(`System prompt exceeded limit; dropped/truncated: ${dropped.join(", ")}`);
-    }
-    return system;
-  };
-};
+const systemFor = (cwd: string, modes: ModeController, extra = "") => () =>
+  buildSystemPrompt({ cwd, persona: "a careful, concise voice-first software and office assistant", guidance: [DECISION_GUIDANCE, MEMORY_GUIDANCE], dynamic: [loadProjectInstructions(cwd), cachedProjectContext(cwd), modeNote(modes.get()), userMemory.promptBlock(), skills.catalogue(cwd), agents.catalogue(cwd), webGuidance(), extra] });
 
 const TASK_HINT = "You are running as an autonomous background task: work independently, use todo_write for multi-step work, and finish with a concise report of what you did and where any files are.";
 
 const scope = () => rpc.sessionId;
 const userMemory = new MemoryStore(desktopMemoryDir());
-const skills = new SkillManager({ builtinDir: OFFICE_SKILLS_DIR });
+const skills = new SkillManager();
 const agents = new AgentManager();
 const mcp = new McpManager({ cwd: workspace.cwd, env: process.env });
 mcp.installExitHook(); // last resort: kill MCP server process trees if we exit without a graceful shutdown
@@ -77,18 +60,16 @@ const deps: Deps = {
   rag: ragApi,
   sessions: diskSessionStore,
   probes: realProbes(() => workspace.cwd),
-  makeAgent({ ask, askUser, showPreview, cwd, modes, reviewPlan, checkpoints, onText, onDelta, onTool, onToolStart, onToolEnd, onThought, onUsage, onTodos, onOutput, thinking, onAgentStep, onNotice }) {
+  makeAgent({ ask, askUser, showPreview, cwd, modes, reviewPlan, executeTool, onText, onDelta, onTool, onToolStart, onToolEnd, onThought, onUsage, onTodos, onOutput, thinking, onAgentStep }) {
     const model = geminiPoolFromEnv();
-    const trustedWorkspace = loadWorkspaceTrust(cwd);
-    const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd, trustedWorkspace });
-    if (!trustedWorkspace && loadProjectInstructions(cwd)) permissions.markTainted("project_instructions");
-    const tools = buildRegistry({ cwd, model, permissions, scope, modes, memory: userMemory, skills, agents, mcp, onAgentStep });
-    const base = systemFor(cwd, modes, tools.list().map((t) => t.name), "", onNotice);
+    const guardedWorker = guardedWorkersEnabled(process.env) ? nativeGuardedWorker(workspace, cwd) : undefined;
+    const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd });
+    const base = systemFor(cwd, modes);
     return new Agent({
       model,
-      tools,
+      tools: executeTool ? buildChatFilePilotRegistry() : buildRegistry({ cwd, model, permissions, scope, modes, memory: userMemory, skills, agents, mcp, onAgentStep, guardedWorker }),
       permissions,
-      checkpoints,
+      executeTool,
       // "Thinking" is a real thinking budget (send option), not a system-prompt hint: the prompt stays byte-stable.
       get system() { return base(); },
       ctx: { cwd, ask: askUser, showPreview, reviewPlan, onOutput },
@@ -103,18 +84,15 @@ const deps: Deps = {
       onTodos,
     });
   },
-  makeTaskAgent({ taskId, ask, askUser, showPreview, reviewPlan, cwd, modes, checkpoints, onTool, onToolStart, onToolEnd, onText, onDelta, onTodos, onOutput, onAgentStep, onNotice }) {
+  makeTaskAgent({ taskId, ask, askUser, showPreview, reviewPlan, cwd, modes, onTool, onToolStart, onToolEnd, onText, onDelta, onTodos, onOutput, onAgentStep }) {
     const model = geminiPoolFromEnv();
-    const trustedWorkspace = loadWorkspaceTrust(cwd);
-    const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd, trustedWorkspace });
-    if (!trustedWorkspace && loadProjectInstructions(cwd)) permissions.markTainted("project_instructions");
-    const tools = buildRegistry({ cwd, model, permissions, scope: () => `task-${taskId}`, modes, memory: userMemory, skills, agents, mcp, onAgentStep });
-    const taskSystem = systemFor(cwd, modes, tools.list().map((t) => t.name), TASK_HINT, onNotice);
+    const guardedWorker = guardedWorkersEnabled(process.env) ? nativeGuardedWorker(workspace, cwd) : undefined;
+    const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd });
+    const taskSystem = systemFor(cwd, modes, TASK_HINT);
     return new Agent({
       model,
-      tools,
+      tools: buildRegistry({ cwd, model, permissions, scope: () => `task-${taskId}`, modes, memory: userMemory, skills, agents, mcp, onAgentStep, guardedWorker }),
       permissions,
-      checkpoints,
       // Rebuilt per model call (like chat) so memory and the mode note stay current while the task runs.
       get system() { return taskSystem(); },
       ctx: { cwd, ask: askUser, showPreview, reviewPlan, onOutput },
@@ -127,23 +105,8 @@ const deps: Deps = {
       onTodos,
     });
   },
-  async startVoice({ ask, askUser, events, cwd, modes }) {
-    const { LiveSession, liveOptionsFromEnv } = await import("@coatcard/voice");
-    const model = geminiPoolFromEnv();
-    // Apply the selected mode. Calls that need approval still use an on-screen card.
-    const trustedWorkspace = loadWorkspaceTrust(cwd);
-    const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd, trustedWorkspace });
-    if (!trustedWorkspace && loadProjectInstructions(cwd)) permissions.markTainted("project_instructions");
-    const tools = buildRegistry({ cwd, model, permissions, scope, modes, memory: userMemory, skills, agents, mcp });
-    return LiveSession.start({
-      ...liveOptionsFromEnv(),
-      system: systemFor(cwd, modes, tools.list().map((t) => t.name))(),
-      tools,
-      permissions,
-      ctx: { cwd, ask: askUser },
-      events,
-    });
-  },
+  // A missing AiMagic enrollment must never route microphone audio to another provider.
+  startVoice: unavailableDesktopLive,
 };
 
 // Redact text output. Keep PCM bytes intact when base64 happens to match a redaction pattern.

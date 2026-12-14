@@ -13,7 +13,7 @@
 //     operable, Chat stays mounted (draft + scroll survive an activity switch, hidden pane is inert + aria-hidden)
 //   - editor never below 420px with the right panel open; the Composer textarea stays >= 220px wide
 //   - Stage 3: status bar (24px, items never overflow, roving tabindex, menus/popovers), bottom panel (tabs + Glide, badges, resize / maximise / close persist),
-//     toasts (max 3, aria-live, hover pause, actions), Terminal / Jobs / Problems / Output / Plan / Task / Preview / Undo panels fed by the mock
+//     toasts (max 3, aria-live, hover pause, actions), Terminal / Jobs / Problems / Output / Plan / Task / Preview panels fed by the mock
 //     "panels demo" scenario, auto-open rules (setting, narrow, focus, dismissal), right panel min 280 / editor min 420
 //   - page content column: equal left/right gaps and one width token on every page at 1200x800, 1600x900, 1920x1080 (700x600: no overflow)
 //   - Settings page sections (one at a time, one section list), Connections deep link, dialogs and popovers portalled to the document root (centred, full-window backdrop)
@@ -457,7 +457,7 @@ async function demoChecks(tag, w, h, narrow, full) {
   if (w < 1200) { await go(0); await key("b", "KeyB", 66, CTRL); await sleep(500); } // free room: 280 + 420 + 340 does not fit below ~1100px
   await key("b", "KeyB", 66, CTRL | ALT); await sleep(600); await stable();
   const rtabs = await json(`[...document.querySelectorAll('.right-panel [role=tab]')].map(t=>t.dataset.tab)`);
-  check(rtabs.join() === "plan,task,preview,checkpoints", `${tag} right panel tabs: ${rtabs.join(",")}`);
+  check(rtabs.join() === "plan,task,preview", `${tag} right panel tabs: ${rtabs.join(",")}`);
   const rw = Math.round((await rect(".right-panel")).w), ew = Math.round((await rect(".editor")).w);
   check(rw >= 280 && ew >= 419, `${tag} right panel ${rw}px (min 280), editor ${ew}px (min 420)`);
   if (w >= 1200) check(rw === 340, `${tag} right panel default width is 340px (${rw})`);
@@ -477,23 +477,12 @@ async function demoChecks(tag, w, h, narrow, full) {
   await setInput(".pn-task select", opt); await sleep(800);
   check(opt && await run(`document.querySelector('.right-panel .task-detail .td-title')?.textContent.includes('Fail on purpose')`) && await q(".right-panel .tstep") >= 1, `${tag} right > Task: the selected task's detail (steps ${await q(".right-panel .tstep")})`);
   check(await run(`document.querySelector('.right-panel [data-tab="task"]') !== null`), `${tag} right > Task tab present`);
-  await clickSel(`.right-panel [data-tab="checkpoints"]`); await sleep(400);
-  check(await q(".right-panel .cp") >= 1, `${tag} right > Undo: ${await q(".right-panel .cp")} checkpoint(s) listed`);
-  await clickSel(`.right-panel .cp .btn`); await sleep(300);
-  const dlg = await json(`(()=>{const d=document.querySelector('.ui-dialog');if(!d)return null;const s=document.querySelector('.ui-scrim').getBoundingClientRect();return {inPanel:!!d.closest('.right-panel'),w:Math.round(s.width),h:Math.round(s.height)}})()`);
-  check(dlg && !dlg.inPanel && dlg.w >= w - 2 && dlg.h >= h - 2, `${tag} right > Undo: Restore opens a confirm dialog over the whole window (${dlg?.w}x${dlg?.h})`);
-  await clickSel(".ui-dialog .ui-btn--danger"); await sleep(600);
-  check(await run(`[...document.querySelectorAll('.ui-toast')].some(t=>t.textContent.includes('Restored'))`), `${tag} right > Undo: restoring raises a toast`);
-  await run(`document.querySelectorAll('.ui-toast [aria-label="Dismiss notification"]').forEach(b=>b.click())`);
   // entry points
   await key("b", "KeyB", 66, CTRL | ALT); await sleep(500);
   await go(0);
   check(!(await panelVisible("right-panel")), `${tag} right panel closed again (it never opens by itself)`);
-  const undo = await clickText(".mode-bar .tool-pill", "Undo"); await sleep(600);
-  const ust = await stored();
-  check(undo && ust.zones.rightPanel.visible && ust.zones.rightPanel.active === "checkpoints" && !(await q(".ui-popover")), `${tag} the composer Undo button opens the Undo tab in the right panel (no popover)`);
+  check(!(await clickText(".mode-bar .tool-pill", "Undo")), `${tag} composer has no file Undo action`);
   // plan card -> panel
-  await key("b", "KeyB", 66, CTRL | ALT); await sleep(400);
   await sendChat("make a plan for the refactor");
   check(await until(() => run(`!!document.querySelector('.plan-card')`), 15000, 150), `${tag} a plan request shows the plan card in the chat`);
   check(!(await panelVisible("right-panel")), `${tag} a plan does not auto-open the right panel`);

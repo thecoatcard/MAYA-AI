@@ -235,7 +235,7 @@ describe("output log", () => {
   it("chat.done closes running chat steps and the log is capped", () => {
     let s = reduceLog(EMPTY_LOG, "step", { turnId: "t", id: "a", kind: "tool", tool: "bash", status: "running", startedAt: 1 }, 1);
     s = reduceLog(s, "chat.done", {}, 50);
-    expect(s.entries[0]!.step).toMatchObject({ status: "done", endedAt: 50 });
+    expect(s.entries[0]!.step).toMatchObject({ status: "unreported", endedAt: 50 });
     for (let i = 0; i < MAX_LOG + 5; i++) s = reduceLog(s, "step", { turnId: "t", id: `s${i}`, kind: "tool", tool: "bash", status: "done", startedAt: i }, i);
     expect(s.entries).toHaveLength(MAX_LOG);
   });

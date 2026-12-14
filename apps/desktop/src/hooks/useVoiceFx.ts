@@ -56,5 +56,5 @@ export function useVoiceFx(root: RefObject<HTMLElement | null>, enabled: boolean
       apply();
     });
     return () => { off(); rip?.kill(); };
-  }, { scope: root, dependencies: [enabled, pref] });
+  }, { scope: root, dependencies: [enabled, pref], revertOnUpdate: true });
 }

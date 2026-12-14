@@ -1,17 +1,22 @@
+import { useId } from "react";
 import { ChevronRight } from "./Icons.js";
 import { EmptyState as EmptyBlock } from "../ui/index.js";
+import { everydayStarterOptions } from "../lib/everydayStarters.js";
 
-export const SUGGESTIONS = ["Make a 10-page PDF", "Research and summarise", "Write notes in Notion", "Check my mail"];
+const starters = everydayStarterOptions();
+type StarterId = (typeof starters)[number]["id"];
 
-/** First-use state of a conversation: what this is, four things to try (each fills the message box), and the working folder once. No motion. */
-export function EmptyState({ onPick, workspaceName, onManage }: { onPick: (text: string) => void; workspaceName?: string; onManage?: () => void }) {
+/** First-use shortcuts fill the empty composer; they never submit a turn. */
+export function EmptyState({ onPick, hasDraft, workspaceName, onManage }: { onPick: (id: StarterId) => void; hasDraft: boolean; workspaceName?: string; onManage?: () => void }) {
+  const helpId = useId();
   return (
     <div className="empty">
       <div className="chat-empty">
         <EmptyBlock title="Start a conversation" text="Type a message, or use the microphone to talk. Typed and spoken turns stay in this one thread." />
-        <ul className="suggest" aria-label="Suggestions">
-          {SUGGESTIONS.map((s) => (
-            <li key={s}><button type="button" className="suggest-row" onClick={() => onPick(s)}><span>{s}</span><ChevronRight size={14} /></button></li>
+        <p className="muted small" id={helpId}><strong>Draft only.</strong> {hasDraft ? "Your current draft is kept. Clear it to use a starter." : "Fill the message box, then edit it or send it yourself."}</p>
+        <ul className="suggest" aria-label="Draft starters" aria-describedby={helpId}>
+          {starters.map(({ id, title }) => (
+            <li key={id}><button type="button" className="suggest-row" onClick={() => onPick(id)} disabled={hasDraft}><span>{title}</span><ChevronRight size={14} /></button></li>
           ))}
         </ul>
         <p className="empty-ws">

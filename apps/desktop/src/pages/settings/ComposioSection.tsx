@@ -69,7 +69,7 @@ export function ComposioSection() {
   };
   return <Group>
     <h3>Browse apps</h3>
-    <p className="set-hint">Connect an app to use it in chat. Manual asks for review unless you trust a read-only action. Auto Edit and Allow All run Composio actions automatically.</p>
+    <p className="set-hint">Connect an app to use it in chat. Connected app actions require review unless you have explicitly trusted that read-only action for this session.</p>
     <form onSubmit={(e) => { e.preventDefault(); void load(search.trim()); }} className="set-toolbar">
       <input className="field grow" aria-label="Search connected apps" placeholder="Search apps, for example Slack or Google Drive" value={search} onChange={(e) => setSearch(e.target.value)} maxLength={100} />
       <button className="btn small" type="submit" disabled={busy}>{busy ? "Loading..." : "Search apps"}</button>

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  agentFileText, agentSaveParams, agentToolsSummary, appendChild, applyDraft, buildMcpEntry, credentialVars, EMPTY_AGENT_FORM, EMPTY_MCP_FORM, filterSkills, findSpawnParent,
+  agentFileText, agentSaveLabel, agentSaveParams, agentToolsSummary, appendChild, applyDraft, buildMcpEntry, credentialVars, EMPTY_AGENT_FORM, EMPTY_MCP_FORM, fillAgentTextDraft, filterSkills, findSpawnParent,
   groupTools, mergeToolCatalogue, reduceMcpStatus, skillNeedsReview, skillScopeChips, skillWarningChips, splitArgs, splitSkillGroups, validateAgentForm,
   type McpDetail, type McpList, type SkillInfo,
 } from "./extensions.js";
@@ -225,4 +225,31 @@ describe("mock backend", () => {
     expect(() => api["agents.save"]!({ ...p, name: "z", ceiling: "allow-all" })).toThrow(/allow-all/);
   });
   it("fakeSha is 64 hex chars and deterministic", () => { expect(fakeSha("a")).toMatch(/^[0-9a-f]{64}$/); expect(fakeSha("a")).toBe(fakeSha("a")); expect(fakeSha("a")).not.toBe(fakeSha("b")); });
+});
+
+describe("agent creation guidance", () => {
+  it("fills blank goal text locally without changing authorization", () => {
+    const f = { ...EMPTY_AGENT_FORM, ceiling: "plan" as const };
+    const next = fillAgentTextDraft(f, { description: "  Review   notes.  ", body: "  Review notes.  " });
+    expect(next).toMatchObject({ name: "", description: "Review notes.", body: "Review notes.", ceiling: "plan", tools: [], scope: "project", enableNow: false });
+    expect(agentSaveParams(next, false)).not.toHaveProperty("enable");
+  });
+
+  it("does not replace any existing text or apply model-suggested access", () => {
+    const f = { ...EMPTY_AGENT_FORM, name: "mine", description: "My description", body: "My instructions", tools: ["read_file"] };
+    const model = { name: "model-name", description: "model description", body: "model body", ceiling: "auto-edit", tools: ["bash"], enableNow: true };
+    expect(fillAgentTextDraft(f, model)).toEqual(f);
+  });
+
+  it("fills only the remaining blank, within the description limit", () => {
+    const f = { ...EMPTY_AGENT_FORM, name: "mine", body: "My instructions" };
+    expect(fillAgentTextDraft(f, { name: "generated", description: "  a   descriptive goal  ", body: "ignored" }, 13))
+      .toMatchObject({ name: "mine", description: "a descriptive", body: "My instructions" });
+  });
+
+  it("labels user-scope and explicit project activation without claiming grants", () => {
+    expect(agentSaveLabel(EMPTY_AGENT_FORM)).toBe("Save disabled");
+    expect(agentSaveLabel({ scope: "project", enableNow: true })).toBe("Save and enable");
+    expect(agentSaveLabel({ scope: "user", enableNow: false })).toBe("Save and make available");
+  });
 });

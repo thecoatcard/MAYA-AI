@@ -44,8 +44,8 @@ async function expectRows(cdp, selector, count) {
 function buildScenes() {
   const S = [];
   const add = (id, fn, o = {}) => S.push({ id, fn, ...o });
-  // idle: also wait (up to 20 s) until the turn finished ("Working on it" gone). Scenes that stop on a question/approval card must not set it.
-  const settle = (c) => c.cdp.until(() => c.cdp.run(`!document.body.innerText.includes('Working on it')`), 20000, 250);
+  // idle: also wait (up to 20 s) until no WorkLog run is working or awaiting input. Scenes that stop on a question/approval card must not set it.
+  const settle = (c) => c.cdp.until(() => c.cdp.run(`!document.querySelector('[data-run-state=working], [data-run-state=needs-input]')`), 20000, 250);
   const chat = (id, prompt, ms, o = {}) => add(id, async (c) => { await c.app.sendChat(prompt); await sleep(ms); if (o.idle) { await settle(c); await sleep(400); } }, o);
 
   add("chat-empty", async () => sleep(500));

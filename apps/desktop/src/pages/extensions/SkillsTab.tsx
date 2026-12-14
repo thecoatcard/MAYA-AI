@@ -121,6 +121,14 @@ export function SkillsTab({ r, onChanged }: { r: RequestState<SkillsList>; onCha
   return (
     <div className="ext-tab">
       <Banner>Project skills are off until you approve them. Skills can only run scripts through the normal, permission-gated terminal.</Banner>
+      <details className="ext-more">
+        <summary>Add or use a project skill</summary>
+        <ol className="ext-list">
+          <li>Write its goal and reusable instructions in <code>.coatcard/skills/&lt;name&gt;/SKILL.md</code>. Add <code>name</code> and <code>description</code> in the front matter.</li>
+          <li>Refresh Extensions, open the skill, and review the file and warnings before enabling. Approval is tied to the reviewed file, not a tool grant.</li>
+          <li>When enabled and available for manual use, choose <code>/skill:&lt;name&gt;</code> in Chat. Normal tool permissions still apply.</li>
+        </ol>
+      </details>
       <RequestStatus r={r} what="skills" />
       {r.data && (
         <div className={`art-layout${sel ? " has-drawer" : ""}`}>

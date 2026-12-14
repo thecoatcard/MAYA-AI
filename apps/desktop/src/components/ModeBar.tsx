@@ -2,8 +2,6 @@ import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "re
 import type { Mode } from "../lib/modes.js";
 import { ALLOW_ALL_POINTS, MODES, modeInfo } from "../lib/modes.js";
 import { runningCount, type Job, type useJobs } from "../hooks/useJobs.js";
-import { newerCount, type Checkpoint, type useCheckpoints } from "../hooks/useCheckpoints.js";
-import { fmtDuration, formatSize, plural, timeAgo } from "../lib/format.js";
 import { AlertIcon, CheckIcon, ChevronDown, RefreshIcon, ShieldAlertIcon, SpinnerIcon, TerminalIcon } from "./Icons.js";
 import { Popover } from "./Popover.js";
 import { JobsList } from "./JobsList.js";
@@ -125,96 +123,12 @@ export function JobsMenu({ jobs }: { jobs: ReturnType<typeof useJobs> }) {
   );
 }
 
-/* ---------------- Undo ---------------- */
-
-interface UndoProps { cps: ReturnType<typeof useCheckpoints>; busy: boolean; onNotice: (text: string, tone?: "info") => void }
-
-export function UndoMenu({ cps, busy, onNotice }: UndoProps) {
-  const [open, setOpen] = useState(false);
-  const [target, setTarget] = useState<string | null>(null);
-  const [working, setWorking] = useState(false);
-  const btn = useRef<HTMLButtonElement>(null);
-  const panel = useRef<HTMLDivElement>(null);
-  const reload = cps.reload;
-  const inPanel = usePanelAvailable("rightPanel", "checkpoints");
-  const close = useCallback(() => { setOpen(false); setTarget(null); btn.current?.focus(); }, []);
-  useEffect(() => { if (open) void reload(); }, [open, reload]);
-  useEffect(() => { if (target) panel.current?.querySelector<HTMLElement>("[data-autofocus]")?.focus(); }, [target]);
-  if (cps.unsupported) return null;
-  const items = cps.items;
-
-  const restore = async (c: Checkpoint) => {
-    setWorking(true);
-    try {
-      const files = await cps.restore(c.id);
-      onNotice(`Restored ${plural(files.length, "file")} to before “${c.label.slice(0, 60)}”.`, "info");
-      close();
-    } catch (e: any) {
-      onNotice(`Could not restore: ${e?.message ?? e}`);
-      setTarget(null);
-    } finally { setWorking(false); }
-  };
-  const t = items.find((c) => c.id === target);
-  const newer = t ? newerCount(items, t.id) : 0;
+/** Mode and Jobs: the group at the left of the composer toolbar. */
+export function ModeBar({ mode, pending, onSet, jobs, modeSupported }: ModeProps & { jobs: ReturnType<typeof useJobs>; modeSupported: boolean }) {
   return (
-    <div className="menu-anchor">
-      <button ref={btn} type="button" className="tool-pill" aria-haspopup={inPanel ? undefined : "dialog"} aria-expanded={inPanel ? undefined : open} aria-label="Undo changes" title={inPanel ? "Show checkpoints in the right panel" : undefined} onClick={() => (inPanel ? revealPanel("rightPanel", "checkpoints", { focus: true }) : open ? close() : setOpen(true))}>
-        <RefreshIcon size={14} /><span>Undo</span>{items.length > 0 && <span className="count" aria-hidden="true">{items.length}</span>}
-      </button>
-      <Popover open={open && !inPanel} onClose={close} align="left" className="up panel-menu" role="dialog" label="Undo changes">
-        <div ref={panel} onKeyDown={(e) => { if (e.key === "Escape" && target) { e.stopPropagation(); setTarget(null); } }}>
-          <div className="pop-head"><b>Undo changes</b></div>
-          {busy && <p className="panel-note" role="status">Wait for the current reply to finish before restoring.</p>}
-          {t ? (
-            <div className="undo-confirm" role="alertdialog" aria-labelledby="undo-title">
-              <p id="undo-title" className="mode-confirm-title"><AlertIcon size={16} /> Restore to before “{t.label.slice(0, 80)}”?</p>
-              <p>Files go back exactly as they were. Files created since are deleted.</p>
-              {newer > 0 && <p><b>This also reverts {plural(newer, "newer checkpoint")}.</b> Those checkpoints are used up and cannot be restored again.</p>}
-              <div className="mode-confirm-actions">
-                <button type="button" className="btn small" data-autofocus disabled={working} onClick={() => setTarget(null)}>Cancel</button>
-                <button type="button" className="btn small danger" disabled={working || busy} onClick={() => void restore(t)}>{working ? "Restoring…" : "Restore"}</button>
-              </div>
-            </div>
-          ) : !cps.loaded ? <p className="panel-empty" role="status">Loading…</p>
-            : items.length === 0 ? <p className="panel-empty">No checkpoints yet. One is saved before the assistant changes files in each turn.</p>
-            : (
-              <ul className="checkpoints" aria-label="Checkpoints, newest first">
-                {items.map((c) => (
-                  <li key={c.id} className="cp">
-                    <div className="cp-body">
-                      <span className="cp-label" title={c.label}>{c.label}</span>
-                      <span className="cp-meta">{timeAgo(c.createdAt)} · {plural(c.files, "file")}{c.bytes ? ` · ${formatSize(c.bytes)}` : ""}{c.skipped ? ` · ${c.skipped} skipped` : ""}</span>
-                    </div>
-                    <button type="button" className="btn small" disabled={busy} aria-label={`Restore to before ${c.label}`} onClick={() => setTarget(c.id)}>Restore</button>
-                  </li>
-                ))}
-              </ul>
-            )}
-          {cps.error && <p className="q-error" role="alert">{cps.error}</p>}
-        </div>
-      </Popover>
-    </div>
-  );
-}
-
-/** Mode, Jobs and Undo: the group at the left of the composer toolbar. */
-export function ModeBar({ mode, pending, onSet, jobs, cps, busy, onNotice, modeSupported, workspaceTrusted, onToggleTrust }: ModeProps & { jobs: ReturnType<typeof useJobs>; cps: ReturnType<typeof useCheckpoints>; busy: boolean; onNotice: UndoProps["onNotice"]; modeSupported: boolean; workspaceTrusted?: boolean; onToggleTrust?: (trusted: boolean) => void }) {
-  return (
-    <div className="mode-bar" role="toolbar" aria-label="Permissions, jobs and undo">
+    <div className="mode-bar" role="toolbar" aria-label="Permissions and jobs">
       {modeSupported && <ModePill mode={mode} pending={pending} onSet={onSet} />}
-      {onToggleTrust && (
-        <button
-          type="button"
-          className="btn small"
-          aria-pressed={!!workspaceTrusted}
-          title={workspaceTrusted ? "Trusted workspace: local file reads and test commands do not taint the session. Click to untrust." : "Untrusted workspace: local reads and commands taint the session. Click to trust this workspace."}
-          onClick={() => onToggleTrust(!workspaceTrusted)}
-        >
-          {workspaceTrusted ? "Trusted" : "Untrusted"}
-        </button>
-      )}
       <JobsMenu jobs={jobs} />
-      <UndoMenu cps={cps} busy={busy} onNotice={onNotice} />
     </div>
   );
 }

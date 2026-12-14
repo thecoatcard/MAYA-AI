@@ -1,3 +1,4 @@
+import { ProgressGlyph } from "../../components/ProgressGlyph.js";
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { feed, useFeed } from "../../lib/workbench/feed.js";
 import { selectTerminalView, useTerminalView } from "../../lib/workbench/bus.js";
@@ -7,7 +8,7 @@ import { copyText } from "../../lib/clipboard.js";
 import { fmtDuration } from "../../lib/format.js";
 import { useNow } from "../../hooks/useNow.js";
 import { useProjectInfo } from "../../hooks/useProjectInfo.js";
-import { ArrowDownIcon, CheckCircleIcon, ChevronRight, CopyIcon, SearchIcon, SpinnerIcon, TrashIcon, XCircleIcon } from "../../components/Icons.js";
+import { ArrowDownIcon, CheckCircleIcon, ChevronRight, CopyIcon, SearchIcon, TrashIcon, XCircleIcon } from "../../components/Icons.js";
 import { Button } from "../../ui/index.js";
 import "./interactiveTerminal.css";
 
@@ -52,7 +53,7 @@ function Command({ c, now, closed, onToggle, query }: { c: TermCommand; now: num
         <button type="button" className="pn-cmd-toggle" aria-expanded={!closed} onClick={onToggle} title={closed ? "Show output" : "Hide output"}>
           <ChevronRight size={14} className="pn-chev" />
           <span className={`pn-status ${c.status}`} role="img" aria-label={STATUS_LABEL[c.status]}>
-            {c.status === "running" ? <SpinnerIcon size={14} className="spin" /> : c.status === "error" ? <XCircleIcon size={14} /> : <CheckCircleIcon size={14} />}
+            {c.status === "running" ? <ProgressGlyph /> : c.status === "error" ? <XCircleIcon size={14} /> : <CheckCircleIcon size={14} />}
           </span>
           <code className="pn-cmd-text mono" title={c.command}><span className="pn-prompt" aria-hidden="true">$</span> {c.command || "(command)"}</code>
         </button>

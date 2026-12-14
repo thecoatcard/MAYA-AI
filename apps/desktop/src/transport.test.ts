@@ -54,3 +54,23 @@ describe("transport.request", () => {
     expect(got).toEqual([["text", { text: "hi" }]]);
   });
 });
+
+describe("opt-in sidecar interruption", () => {
+  it("rejects queued chat and approvals, does not resend them on restart, and permits a new status read", async () => {
+    const { sent, core } = setup();
+    const chat = core.transport.request("chat.send", { text: "fixture" });
+    const approve = core.transport.request("permission.reply", { id: "old", decision: "allow" });
+    const settled = Promise.allSettled([chat, approve]);
+    core.dispatch(JSON.stringify({ event: "sidecar.disconnected", data: {} }));
+    expect(await settled).toEqual([
+      { status: "rejected", reason: expect.objectContaining({ message: expect.stringMatching(/No request was automatically retried/) }) },
+      { status: "rejected", reason: expect.objectContaining({ message: expect.stringMatching(/No request was automatically retried/) }) },
+    ]);
+    core.dispatch(JSON.stringify({ event: "sidecar.reconnected", data: {} }));
+    core.dispatch(JSON.stringify({ id: sent[1].id, result: { ok: true } })); // late old success cannot resurrect a request
+    expect(sent.map((req) => req.method)).toEqual(["chat.send", "permission.reply"]);
+    const recovery = core.transport.request("chat.filePilot.recovery");
+    core.dispatch(JSON.stringify({ id: sent[2].id, result: { enabled: true, blocked: true, attempts: [] } }));
+    await expect(recovery).resolves.toMatchObject({ enabled: true, blocked: true });
+  });
+});
