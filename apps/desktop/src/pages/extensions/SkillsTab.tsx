@@ -54,7 +54,7 @@ function SkillReview({ target, onClose, onDone }: { target: SkillInfo; onClose: 
       {s.reason && <p className="muted small">{s.reason}</p>}
       {s.shadowedBy && <p className="muted small">Hidden by the skill of the same name in {s.shadowedBy}. It cannot be enabled.</p>}
       {review && s.status === "disabled" && (
-        <Banner tone="warn">{isClaudeFolderSkill(s) ? "This skill comes from a Claude Code folder and is off by default." : "This skill comes from the project folder, so it is shared repository content."} Read the whole SKILL.md below. Approving pins this exact file: if it changes later, the skill turns off again.</Banner>
+        <Banner tone="warn">{s.overridesBuiltin ? "This skill overrides a built-in skill, so it is off until reviewed." : isClaudeFolderSkill(s) ? "This skill comes from a Claude Code folder and is off by default." : "This skill comes from the project folder, so it is shared repository content."} Read the whole SKILL.md below. Approving pins this exact file: if it changes later, the skill turns off again.</Banner>
       )}
       {s.changed && <Banner tone="warn">SKILL.md changed since you approved it. Review the current text before enabling it again.</Banner>}
       {d && (

@@ -61,6 +61,7 @@ export function githubTools(cfg: GithubConfig = {}): Tool[] {
       name: "gh_list_repos",
       description: "List repositories for the authenticated user, or for a given user/org (owner). Paginated via page.",
       risk: "read",
+      untrusted: true,
       schema: z.object({ owner: z.string().optional(), limit: lim, page: pg }),
       async run({ owner, limit, page }) {
         const per_page = limit ?? 30;
@@ -74,6 +75,7 @@ export function githubTools(cfg: GithubConfig = {}): Tool[] {
       name: "gh_get_repo",
       description: "Get repository details: description, stars, forks, open issues, default branch, language.",
       risk: "read",
+      untrusted: true,
       schema: z.object(repo),
       async run(a) {
         const { data: d } = await gh().repos.get(a);
@@ -84,6 +86,7 @@ export function githubTools(cfg: GithubConfig = {}): Tool[] {
       name: "gh_list_issues",
       description: "List issues of a repo (pull requests excluded). state defaults to open. Paginated via page; the PR filter is applied per page so a page may hold fewer than limit.",
       risk: "read",
+      untrusted: true,
       schema: z.object({ ...repo, state: z.enum(["open", "closed", "all"]).optional(), limit: lim, page: pg }),
       async run({ owner, repo, state, limit, page }) {
         const r = await gh().issues.listForRepo({ owner, repo, state: state ?? "open", per_page: limit ?? 30, page });
@@ -95,6 +98,7 @@ export function githubTools(cfg: GithubConfig = {}): Tool[] {
       name: "gh_get_issue",
       description: "Get one issue (or PR conversation) by number with its first 20 comments.",
       risk: "read",
+      untrusted: true,
       schema: z.object({ ...repo, number: z.number().int() }),
       async run({ owner, repo, number }) {
         const { data: i } = await gh().issues.get({ owner, repo, issue_number: number });
@@ -127,6 +131,7 @@ export function githubTools(cfg: GithubConfig = {}): Tool[] {
       name: "gh_list_prs",
       description: "List pull requests (state defaults to open). Paginated via page.",
       risk: "read",
+      untrusted: true,
       schema: z.object({ ...repo, state: z.enum(["open", "closed", "all"]).optional(), limit: lim, page: pg }),
       async run({ owner, repo, state, limit, page }) {
         const r = await gh().pulls.list({ owner, repo, state: state ?? "open", per_page: limit ?? 30, page });
@@ -137,6 +142,7 @@ export function githubTools(cfg: GithubConfig = {}): Tool[] {
       name: "gh_get_pr",
       description: "Get a pull request: title, branches, description and changed files (first 100, no diff).",
       risk: "read",
+      untrusted: true,
       schema: z.object({ ...repo, number: z.number().int() }),
       async run({ owner, repo, number }) {
         const { data: p } = await gh().pulls.get({ owner, repo, pull_number: number });
@@ -159,6 +165,7 @@ export function githubTools(cfg: GithubConfig = {}): Tool[] {
       name: "gh_get_file",
       description: "Get a file from a repository (UTF-8 text, truncated at 20k chars), or list a directory when path is a folder (path empty = repo root). ref = branch, tag or commit sha.",
       risk: "read",
+      untrusted: true,
       schema: z.object({ ...repo, path: z.string().default(""), ref: z.string().optional() }),
       async run(a) {
         const { data } = await gh().repos.getContent(a);
@@ -172,6 +179,7 @@ export function githubTools(cfg: GithubConfig = {}): Tool[] {
       name: "gh_list_workflow_runs",
       description: "List recent GitHub Actions workflow runs (id, name, status/conclusion, branch).",
       risk: "read",
+      untrusted: true,
       schema: z.object({ ...repo, limit: lim }),
       async run({ owner, repo, limit }) {
         const r = await gh().actions.listWorkflowRunsForRepo({ owner, repo, per_page: limit ?? 10 });

@@ -37,6 +37,8 @@ export function useChat(tp: Transport) {
   const resetQuestions = questions.reset;
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [sessionTitle, setSessionTitle] = useState<string | null>(null);
+  const [tainted, setTainted] = useState(false);
+  const [taintReasons, setTaintReasons] = useState<string[]>([]);
   const [undoRequest, setUndoRequest] = useState<UndoRequest | null>(null);
   const sessionRef = useRef<{ id: string | null; title: string | null }>({ id: null, title: null });
   sessionRef.current = { id: sessionId, title: sessionTitle };
@@ -157,7 +159,16 @@ export function useChat(tp: Transport) {
         setItems((p) => [...p, { kind: "notice", id: nid(), text: String(d?.message ?? (d?.ok ? "Done." : "Command failed.")), tone: d?.ok ? "info" : undefined }]);
         break;
       }
-      case "session": setSessionId(d?.id ?? null); setSessionTitle(d?.title ?? null); break;
+      case "taint":
+        setTainted(!!d?.tainted);
+        setTaintReasons(Array.isArray(d?.reasons) ? d.reasons.map(String).filter(Boolean) : []);
+        break;
+      case "session":
+        setSessionId(d?.id ?? null);
+        setSessionTitle(d?.title ?? null);
+        if (typeof d?.tainted === "boolean") setTainted(d.tainted);
+        if (Array.isArray(d?.taintReasons)) setTaintReasons(d.taintReasons.map(String).filter(Boolean));
+        break;
       case "chat.done":
         setBusy(false);
         setPerms((p) => (p.some((x) => x.revised) ? p.filter((x) => !x.revised) : p));
@@ -236,7 +247,7 @@ export function useChat(tp: Transport) {
   const reset = useCallback((messages: { role: "user" | "model"; text: string; images?: unknown; via?: "voice" }[] = [], id: string | null = null, title: string | null = null) => {
     batcher.current?.cancel();
     setItems(messages.map((m) => { const images = normalizeImages(m.images); return { kind: "msg", id: nid(), role: m.role === "user" ? "user" : "model", text: m.role === "user" && m.via !== "voice" ? stripAttachments(String(m.text)) : String(m.text), ...(m.via === "voice" ? { via: m.via } : {}), ...(images.length ? { images } : {}) }; }));
-    setPerms([]); resetQuestions(); resetPlans(); setOutputs({}); planNoticed.current.clear(); setTodos([]); setTurns({}); known.current.clear(); setBusy(false); setSessionId(id); setSessionTitle(title);
+    setPerms([]); resetQuestions(); resetPlans(); setOutputs({}); planNoticed.current.clear(); setTodos([]); setTurns({}); known.current.clear(); setBusy(false); setSessionId(id); setSessionTitle(title); setTainted(false); setTaintReasons([]);
   }, [resetQuestions, resetPlans]);
 
   resetRef.current = reset;
@@ -247,5 +258,5 @@ export function useChat(tp: Transport) {
 
   const firstUser = items.find((i) => i.kind === "msg" && i.role === "user");
   const title = sessionTitle || (firstUser?.kind === "msg" ? firstUser.text.replace(/\s+/g, " ").slice(0, 60) : "") || "New conversation";
-  return { items, turns, outputs, plans: plans.state, pendingPlan: plans.pending, replyPlan: plans.reply, perms, questions: questions.state, answerQuestion, pendingQuestion: pending, todos, busy, sessionId, title, send, regenerate, abort, reply, undoRequest, clearUndo, previewPerm, revisePerm, addTranscript, reset, notice, setBusy };
+  return { items, turns, outputs, plans: plans.state, pendingPlan: plans.pending, replyPlan: plans.reply, perms, questions: questions.state, answerQuestion, pendingQuestion: pending, todos, busy, sessionId, title, tainted, taintReasons, send, regenerate, abort, reply, undoRequest, clearUndo, previewPerm, revisePerm, addTranscript, reset, notice, setBusy };
 }

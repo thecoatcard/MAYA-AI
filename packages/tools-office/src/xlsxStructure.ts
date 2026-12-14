@@ -388,7 +388,9 @@ export const readStructure: Tool = {
   description:
     "Inspect the internal structure of an .xlsx workbook (sheets, used ranges, tables, named ranges, formulas, merged cells, charts, and pivot tables) without modifying it.",
   risk: "read",
+  autoApproveInAutoEdit: true,
   undoable: false,
+  untrusted: true,
   touches: (args) => (typeof args?.path === "string" ? [args.path] : []),
   schema: z.object({
     path: z.string().describe("Path to the .xlsx file inside the working directory."),
@@ -409,6 +411,7 @@ export const readStructure: Tool = {
 
     const buf = await readFile(abs);
     const structure = await extractXlsxStructure(buf, path);
+    ctx.markUntrusted?.("document");
     const json = redactSecrets(JSON.stringify(structure, null, 2));
     return wrapUntrustedDocument(path, json);
   },

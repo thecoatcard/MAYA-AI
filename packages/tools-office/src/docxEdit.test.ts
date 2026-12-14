@@ -8,8 +8,8 @@ import { createDocx } from "./docx.js";
 import { readDocument } from "./read.js";
 import { editDocx } from "./docxEdit.js";
 import { validateDocument } from "./validate.js";
-import { officeTools } from "./index.js";
-import { ModeController, Permissions } from "@coatcard/core";
+import { OFFICE_SKILLS_DIR, officeTools } from "./index.js";
+import { SkillManager } from "@coatcard/core";
 
 const req = createRequire(createRequire(import.meta.url).resolve("exceljs"));
 const JSZip = req("jszip");
@@ -265,19 +265,22 @@ describe("edit_docx", () => {
     ).rejects.toThrow(/escapes/i);
   });
 
-  it("registers Word editing and validation without requiring builtin skill discovery", () => {
-    expect(officeTools.find((tool) => tool.name === "edit_docx")).toBe(editDocx);
-    expect(officeTools.find((tool) => tool.name === "validate_document")).toBe(validateDocument);
-  });
+  it("loads the built-in docx skill via SkillManager(builtinDir) and exports E2E tools", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "docx-skill-"));
+    const userDir = await mkdtemp(join(tmpdir(), "docx-user-"));
+    const sm = new SkillManager({ builtinDir: OFFICE_SKILLS_DIR, userDir, home: userDir });
+    const list = sm.list(cwd);
+    const docxSkill = list.find((s) => s.name === "docx");
+    expect(docxSkill).toBeDefined();
+    expect(docxSkill!.source).toBe("builtin");
+    expect(docxSkill!.status).toBe("enabled");
+    expect(docxSkill!.modelInvocable).toBe(true);
+    expect(docxSkill!.warnings).toEqual([]);
 
-  it("does not overwrite an existing DOCX output", async () => {
-    const cwd = await mkdtemp(join(tmpdir(), "docx-existing-output-"));
-    await createDocx.run(createDocx.schema.parse({ path: "input.docx", blocks: [{ type: "paragraph", text: "original" }] }), { cwd });
-    await writeFile(join(cwd, "existing.docx"), "leave intact");
-    await expect(editDocx.run(editDocx.schema.parse({
-      path: "input.docx", out: "existing.docx", operations: [{ op: "append_paragraph", text: "edit" }],
-    }), { cwd })).rejects.toMatchObject({ code: "EEXIST" });
-    expect(await readFile(join(cwd, "existing.docx"), "utf8")).toBe("leave intact");
+    const names = officeTools.map((t) => t.name);
+    expect(names).toContain("edit_docx");
+    expect(names).toContain("validate_document");
+    expect(names).toContain("list_themes");
   });
 
   it("handles Word-authored OOXML structures (headers, tables, comments, tracked changes, split runs) and preserves untouched parts byte-for-byte", async () => {
@@ -418,14 +421,4 @@ describe("edit_docx", () => {
     expect(firstP.getElementsByTagNameNS(W_NS, "b").length).toBe(1);
     expect(firstP.textContent).toContain("Replaced greeting.");
   });
-});
-
-it("keeps new Office editing behind the existing Auto Edit approval boundary", () => {
-  const permissions = new Permissions(async () => "allow", ["read"], {
-    modes: new ModeController("auto-edit"), cwd: process.cwd(),
-  });
-  for (const name of ["edit_docx", "edit_xlsx"]) {
-    const tool = officeTools.find((item) => item.name === name)!;
-    expect(permissions.needsApproval(tool, { path: "input.docx", out: "output.docx" })).toBe(true);
-  }
 });

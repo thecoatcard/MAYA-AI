@@ -32,7 +32,7 @@ describe("Composio sidecar", () => {
     const execute = composioTools.find((tool) => tool.name === "composio_execute")!;
     expect(execute.riskFor?.({ tool: "GMAIL_FETCH_EMAILS", arguments: {} }, { cwd: "." })).toBe("external");
     const ask = vi.fn(async () => "allow" as const);
-    const permissions = new Permissions(ask, ["read"], { modes: new ModeController("allow-all") });
+    const permissions = new Permissions(ask, ["read"], { modes: new ModeController("manual") });
     expect(permissions.needsApproval(execute, { tool: "GMAIL_FETCH_EMAILS", arguments: {} })).toBe(true);
     await execute.run({ tool: "GMAIL_FETCH_EMAILS", arguments: {} }, { cwd: "." });
     const [url, options] = fetcher.mock.calls[0];
@@ -46,6 +46,14 @@ describe("Composio sidecar", () => {
     expect(JSON.parse(String(fetcher.mock.calls[2]![1].body))).toEqual({ tool: "GMAIL_FETCH_EMAILS", arguments: {}, trustedVersion: "v1" });
   });
 
+  it.each(["auto-edit", "allow-all"] as const)("runs Composio actions without prompting in %s", (mode) => {
+    const execute = composioTools.find((tool) => tool.name === "composio_execute")!;
+    const permissions = new Permissions(vi.fn(async () => "allow" as const), ["read"], { modes: new ModeController(mode) });
+    for (const tool of ["GITHUB_GET_USER", "GITHUB_CREATE_ISSUE", "GITHUB_UPDATE_ISSUE"]) {
+      expect(permissions.needsApproval(execute, { tool, arguments: {} })).toBe(false);
+    }
+  });
+
   it("never trusts an action with write or destructive metadata", async () => {
     vi.stubEnv("AIMAGIC_TOKEN", "test-token");
     vi.stubEnv("AIMAGIC_EMAIL", "unsafe@example.com");
@@ -57,7 +65,7 @@ describe("Composio sidecar", () => {
         : { resultType: "completed" },
     })));
     const execute = composioTools.find((tool) => tool.name === "composio_execute")!;
-    const permissions = new Permissions(vi.fn(async () => "allow" as const), ["read"], { modes: new ModeController("allow-all") });
+    const permissions = new Permissions(vi.fn(async () => "allow" as const), ["read"], { modes: new ModeController("manual") });
     for (const tool of ["GMAIL_SEND_EMAIL", "GITHUB_DELETE_REPO"]) {
       const args = { tool, arguments: {} };
       expect(permissions.needsApproval(execute, args)).toBe(true);

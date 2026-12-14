@@ -26,6 +26,8 @@ export interface ToolContext {
   signal?: AbortSignal;
   /** Ask the human a question and wait for the answer. Absent when nobody can answer (headless). Must resolve {cancelled:true} when abandoned. */
   ask?: (q: Question) => Promise<Answer>;
+  /** Prompt the user in-chat to connect an external app and wait for authorization. Absent when headless. */
+  connectApp?: (req: { toolkit: string; appName: string }) => Promise<{ connected: boolean; cancelled?: boolean }>;
   /** Show a rendered preview (e.g. an email) to the user, when the host supports it. Fire-and-forget. */
   showPreview?: (p: ToolPreview) => void;
   /** Live output streaming from long-running tools (e.g. bash). Fire-and-forget; hosts may drop chunks. */
@@ -36,6 +38,10 @@ export interface ToolContext {
   /** Report a file produced by a successful tool run when its path is chosen at runtime. */
   reportArtifact?: (path: string) => void;
   reviewPlan?: (plan: string) => Promise<PlanReview>;
+  /** Mark the current session/agent as tainted by untrusted content (e.g. web, email, document, MCP). */
+  markUntrusted?: (source?: string) => void;
+  /** Whether the current workspace has been explicitly trusted by the user (default: false). */
+  trustedWorkspace?: boolean;
 }
 
 export interface PlanReview {
@@ -64,6 +70,8 @@ export interface Tool<T = any> {
   risk: Risk;
   /** Require a human review even when the workspace is in allow-all mode. */
   alwaysReview?: boolean | ((args: T, ctx: ToolContext) => boolean);
+  /** Opt into direct execution in Auto Edit mode. */
+  autoApproveInAutoEdit?: boolean;
   schema: z.ZodType<T>;
   run(args: T, ctx: ToolContext): Promise<string>;
   /** Optional: render what the call would do, shown with the approval prompt. Must never throw (return undefined instead). */
@@ -80,6 +88,8 @@ export interface Tool<T = any> {
   jsonSchema?: Record<string, unknown>;
   /** Optional: false = effects cannot be undone by a checkpoint (UI copy only; default true for local tools). */
   undoable?: boolean;
+  /** Optional: true when this tool's output is untrusted external/document data; taints the session when run. */
+  untrusted?: boolean;
 }
 
 export type Part =

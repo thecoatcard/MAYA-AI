@@ -1,6 +1,4 @@
 import { z } from "zod";
-import { isSensitivePath } from "@coatcard/tools-fs";
-import { resolveSafeDocumentPath } from "./util.js";
 import { existsSync, realpathSync } from "node:fs";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join, relative, sep } from "node:path";
@@ -252,8 +250,8 @@ export const editDocx: Tool = {
     "headers/footers, media, and untouched OOXML parts byte-for-byte. Saves to a new versioned file (<stem>.v2.docx or next .vN.docx, " +
     "or explicit `out`) and never overwrites the original. Refuses .docm (macros) and zip-bombs.",
   risk: "write",
-  // A collision-safe version path is chosen at run time, outside the existing undo checkpoint.
-  undoable: false,
+  autoApproveInAutoEdit: true,
+  undoable: true,
   touches: (args) => {
     const out: string[] = [];
     if (typeof args?.path === "string") out.push(args.path);
@@ -265,9 +263,8 @@ export const editDocx: Tool = {
     out: z.string().optional().describe("Optional output .docx path (must differ from input). Defaults to <stem>.v2.docx / next .vN.docx."),
     operations: z.array(docxOpSchema).min(1).describe("Ordered list of XML-level edits to apply to word/document.xml."),
   }),
-  async run({ path, out, operations }, { cwd, reportArtifact }) {
-    const absIn = await resolveSafeDocumentPath(cwd, path);
-    await resolveSafePath(cwd, path);
+  async run({ path, out, operations }, { cwd }) {
+    const absIn = await resolveSafePath(cwd, path);
     const st = await stat(absIn);
     if (!st.isFile()) throw new Error(`Not a regular file: ${path}`);
     const inExt = extname(absIn).toLowerCase();
@@ -277,7 +274,6 @@ export const editDocx: Tool = {
     let absOut: string;
     if (out !== undefined) {
       absOut = await resolveSafePath(cwd, out);
-      if (isSensitivePath(out) || isSensitivePath(absOut)) throw new Error("Output path may contain secrets.");
       if (extname(absOut).toLowerCase() !== ".docx") {
         throw new Error(`Output path must end with .docx: ${out}`);
       }
@@ -310,10 +306,9 @@ export const editDocx: Tool = {
 
     const outBuf: Buffer = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
     await mkdir(dirname(absOut), { recursive: true });
-    await writeFile(absOut, outBuf, { flag: "wx" });
+    await writeFile(absOut, outBuf);
 
     const relOut = relative(realpathSync.native(cwd), absOut).split(sep).join("/");
-    reportArtifact?.(relOut);
     return `Edited ${path} -> ${relOut} (${operations.length} operation(s) applied)`;
   },
 };

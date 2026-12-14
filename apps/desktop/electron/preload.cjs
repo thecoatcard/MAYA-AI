@@ -61,6 +61,16 @@ contextBridge.exposeInMainWorld("coatcard", {
       return () => ipcRenderer.removeListener("auth-session-changed", h);
     },
   },
+  updates: {
+    get: () => ipcRenderer.invoke("update_get"),
+    check: () => ipcRenderer.invoke("update_check"),
+    install: () => ipcRenderer.invoke("update_install"),
+    onStatus: (cb) => {
+      const h = (_event, status) => cb(status);
+      ipcRenderer.on("update_status", h);
+      return () => ipcRenderer.removeListener("update_status", h);
+    },
+  },
   /** Runtime versions for the About page (read-only, not secret). */
   versions: { electron: process.versions.electron, chrome: process.versions.chrome, node: process.versions.node, platform: process.platform },
   /** Frameless-window controls for the custom title bar. */

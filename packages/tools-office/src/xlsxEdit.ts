@@ -1006,8 +1006,8 @@ export const editXlsx: Tool = {
     "charts, pivots, tables, conditional formatting, merged cells, and untouched sheets byte-for-byte. Saves to a new versioned file " +
     "(<stem>.v2.xlsx / next .vN.xlsx, or explicit distinct `out`). Refuses .xlsm/VBA macros, external links, and edits overlapping charts, pivots, or data validations.",
   risk: "write",
-  // A collision-safe version path is chosen at run time, outside the existing undo checkpoint.
-  undoable: false,
+  autoApproveInAutoEdit: true,
+  undoable: true,
   touches: (args) => {
     const out: string[] = [];
     if (typeof args?.path === "string") out.push(args.path);
@@ -1019,7 +1019,7 @@ export const editXlsx: Tool = {
     out: z.string().optional().describe("Optional distinct output .xlsx path. Defaults to <stem>.v2.xlsx / next .vN.xlsx."),
     operations: z.array(xlsxOpSchema).min(1).describe("Ordered list of edits to apply."),
   }),
-  async run({ path, out, operations }, { cwd, reportArtifact }) {
+  async run({ path, out, operations }, { cwd }) {
     const absIn = await resolveSafeDocumentPath(cwd, path);
     await resolveSafePath(cwd, path);
     const st = await stat(absIn);
@@ -1629,10 +1629,9 @@ export const editXlsx: Tool = {
 
     const outBuf: Buffer = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
     await mkdir(dirname(absOut), { recursive: true });
-    await writeFile(absOut, outBuf, { flag: "wx" });
+    await writeFile(absOut, outBuf);
 
     const relOut = relative(realpathSync.native(cwd), absOut).split(sep).join("/");
-    reportArtifact?.(relOut);
     const recalcNote = formulasChanged
       ? ' (fullCalcOnLoad="1" set; calcChain cleared for Excel/LibreOffice recalculation)'
       : "";

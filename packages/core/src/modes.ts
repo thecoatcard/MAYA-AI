@@ -1,5 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { userDataDir } from "./trust.js";
 
 /**
  * manual     read tools auto; write/exec prompt each time.
@@ -19,7 +20,7 @@ export const PLAN_BLOCKED_MESSAGE = "Plan mode is active: only read-only tools a
 /** Human text for what each mode auto-approves (UI / docs / CLI). */
 export const MODE_DESCRIPTIONS: Record<PermissionMode, string> = {
   manual: "Read tools run freely; every write or command asks first.",
-  "auto-edit": "File edits inside the workspace are auto-approved; commands only when read-only (e.g. git status); everything else asks.",
+  "auto-edit": "File edits inside the workspace are auto-approved; commands only when read-only (e.g. git status); connected app actions run automatically.",
   "allow-all": "All tool calls are auto-approved, including external actions and destructive commands. This mode lasts until you switch modes, change folders, or restart.",
   plan: "Read-only exploration: writes, commands and external actions are blocked (no prompts) until you approve a plan.",
 };
@@ -29,11 +30,17 @@ export const nextMode = (m: PermissionMode): PermissionMode => PERMISSION_MODES[
 
 /** One-paragraph note for the dynamic tail of the system prompt (never the stable prefix). */
 export function modeNote(mode: PermissionMode): string {
+  return modeNoteFor(mode);
+}
+
+export function modeNoteFor(mode: PermissionMode, opts?: { hasComposio?: boolean }): string {
   switch (mode) {
     case "plan":
       return "Mode: PLAN (read-only). Explore with read-only tools and codebase search (search_codebase). Ask clarifying questions with ask_user when the request is ambiguous. Do not try to write files or run modifying commands: they are refused. When you have a concrete plan, finish by calling exit_plan_mode with the plan in Markdown, and wait for the user's decision.";
     case "auto-edit":
-      return "Mode: auto-edit. File edits inside the working directory and read-only commands run without asking; other commands, deletions and external actions (email, GitHub, Notion) still need the user's approval.";
+      return opts?.hasComposio === false
+        ? "Mode: auto-edit. File edits inside the working directory and read-only commands run without asking. External actions and other commands follow their normal approval rules."
+        : "Mode: auto-edit. File edits inside the working directory and read-only commands run without asking; Composio actions run automatically. Other external actions and commands follow their normal approval rules.";
     case "allow-all":
       return "Mode: allow-all. All tool calls are approved automatically, including external actions and destructive commands. Stay within the user's request.";
     default:
@@ -104,6 +111,76 @@ export function saveWorkspaceMode(cwd: string, mode: PermissionMode): boolean {
   if (!PERSISTABLE_MODES.includes(mode)) return false;
   try {
     atomicWriteJsonSync(settingsFile(cwd), { ...readSettings(cwd), mode });
+    return true;
+  } catch { return false; }
+}
+
+// ---- user-level workspace trust: <userDir>/trusted-workspaces.json ----
+
+const MAX_TRUST_BYTES = 1024 * 1024;
+const safeTrustKey = (k: string) => k !== "__proto__" && k !== "constructor" && k !== "prototype";
+
+export interface WorkspaceTrustOptions {
+  userDir?: string;
+  trustFile?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+/** Path to the user-level trusted-workspaces.json file (outside any workspace). */
+export function workspaceTrustFile(opts?: WorkspaceTrustOptions | string): string {
+  if (typeof opts === "string") return join(opts, "trusted-workspaces.json");
+  if (opts?.trustFile) return opts.trustFile;
+  return join(opts?.userDir ?? userDataDir(opts?.env), "trusted-workspaces.json");
+}
+
+function canonicalWorkspaceKey(cwd: string): string {
+  let resolved: string;
+  try {
+    resolved = realpathSync.native(cwd);
+  } catch {
+    resolved = resolve(cwd);
+  }
+  const normalized = resolved.replace(/\\/g, "/").replace(/\/+$/, "") || "/";
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+
+function readTrustedWorkspaces(file: string): Record<string, true> {
+  const out: Record<string, true> = Object.create(null);
+  try {
+    const t = readFileSync(file, "utf8");
+    if (t.length > MAX_TRUST_BYTES) return out;
+    const j = JSON.parse(t);
+    if (!j || typeof j !== "object" || Array.isArray(j)) return out;
+    const raw = (j as { version?: unknown; trusted?: unknown }).version === 1 &&
+      (j as { trusted?: unknown }).trusted &&
+      typeof (j as { trusted?: unknown }).trusted === "object" &&
+      !Array.isArray((j as { trusted?: unknown }).trusted)
+      ? (j as { trusted: Record<string, unknown> }).trusted
+      : {};
+    for (const [k, v] of Object.entries(raw)) {
+      if (safeTrustKey(k) && v === true) out[k] = true;
+    }
+  } catch { /* absent or corrupt */ }
+  return out;
+}
+
+/** Whether the user has explicitly trusted this workspace (stored outside the repo, default: false). */
+export function loadWorkspaceTrust(cwd: string, opts?: WorkspaceTrustOptions | string): boolean {
+  const key = canonicalWorkspaceKey(cwd);
+  if (!safeTrustKey(key)) return false;
+  return readTrustedWorkspaces(workspaceTrustFile(opts))[key] === true;
+}
+
+/** Persist explicit workspace trust in <userDir>/trusted-workspaces.json (never inside the workspace). */
+export function saveWorkspaceTrust(cwd: string, trusted: boolean, opts?: WorkspaceTrustOptions | string): boolean {
+  try {
+    const file = workspaceTrustFile(opts);
+    const key = canonicalWorkspaceKey(cwd);
+    if (!safeTrustKey(key)) return false;
+    const map = readTrustedWorkspaces(file);
+    if (trusted) map[key] = true;
+    else delete map[key];
+    atomicWriteJsonSync(file, { version: 1, trusted: map });
     return true;
   } catch { return false; }
 }

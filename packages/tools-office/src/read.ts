@@ -64,6 +64,7 @@ export const readDocument: Tool = {
   name: "read_document",
   description: "Extract plain text from a .docx, .pdf, .xlsx (TSV rows) or .pptx file.",
   risk: "read",
+  untrusted: true,
   schema: z.object({ path: z.string() }),
   async run({ path }, ctx) {
     const abs = await resolveSafeDocumentPath(ctx.cwd, path);
@@ -74,6 +75,7 @@ export const readDocument: Tool = {
     else if (ext === ".xlsx") text = await readXlsx(abs);
     else if (ext === ".pptx") text = await readPptx(await readFile(abs));
     else throw new Error(`Unsupported file type: ${ext || "(none)"}`);
+    ctx.markUntrusted?.("document");
     const clipped = text.length > MAX ? text.slice(0, MAX) + `\n...[truncated, ${text.length} chars total]` : text;
     return wrapUntrustedDocument(path, clipped);
   },

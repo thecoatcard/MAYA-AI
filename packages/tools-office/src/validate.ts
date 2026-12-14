@@ -1,5 +1,4 @@
 import { z } from "zod";
-import { resolveSafeDocumentPath } from "./util.js";
 import { lstat, readFile, stat } from "node:fs/promises";
 import { realpath as realpathCb } from "node:fs";
 import { createRequire } from "node:module";
@@ -442,14 +441,14 @@ export const validateDocument: Tool = {
     "Validate an OOXML document (.docx, .xlsx, .pptx): checks ZIP integrity, zip-bomb limits, required OOXML parts " +
     "([Content_Types].xml, _rels/.rels, word/document.xml, etc.), XML well-formedness across all XML/rels parts, and macro-free status.",
   risk: "read",
+  autoApproveInAutoEdit: true,
   undoable: false,
   touches: (args) => (typeof args?.path === "string" ? [args.path] : []),
   schema: z.object({
     path: z.string().describe("Path to the .docx, .xlsx, or .pptx file inside the working directory."),
   }),
   async run({ path }, { cwd }) {
-    const abs = await resolveSafeDocumentPath(cwd, path);
-    await resolveSafePath(cwd, path);
+    const abs = await resolveSafePath(cwd, path);
     const st = await stat(abs);
     if (!st.isFile()) throw new Error(`Not a regular file: ${path}`);
     const result = await validateOoxmlFile(abs, path);

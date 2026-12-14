@@ -13,7 +13,7 @@ export type ChatItem = ChatMsg | ToolItem | NoticeItem | WorkItem;
 export interface Perm { id: string; /** set when the approval belongs to a background task (shown on the Tasks page, never in chat) */ taskId?: string; tool: string; risk: string; /** command prefix that can be remembered for this workspace (shell tools only) */ prefix?: string; args: unknown; preview?: unknown; editable?: string[]; /** Approval text from the tool (for example what create_agent will grant); plain text */ note?: string; /** Set locally once a revision was requested: the card becomes a read-only summary until the next request replaces it. */ revised?: string }
 export interface Todo { content: string; status: string }
 export interface SessionInfo { id: string; title: string; updatedAt?: number | string; messageCount?: number }
-export interface Workspace { cwd: string; name: string; recent?: { path: string; name: string }[] }
+export interface Workspace { cwd: string; name: string; trusted?: boolean; recent?: { path: string; name: string }[] }
 export interface TaskInfo {
   id: string; title: string; status: "running" | "done" | "failed" | "cancelled";
   startedAt?: number | string; finishedAt?: number | string; todos?: Todo[]; result?: string;

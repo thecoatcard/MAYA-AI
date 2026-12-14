@@ -35,7 +35,7 @@ describe("per-task mode on create", () => {
 describe("helper text follows the SELECTED task mode", () => {
   it("names the selected mode, not the global one", () => {
     expect(taskModeLine("manual")).toMatch(/^Manual for this task: /);
-    expect(taskModeLine("auto-edit")).toMatch(/^Auto-edit for this task: Edits are approved automatically/);
+    expect(taskModeLine("auto-edit")).toMatch(/^Auto-edit for this task: File edits and Composio actions are approved automatically/);
     expect(taskModeLine("plan")).toMatch(/^Plan for this task: .*read-only/);
     expect(taskModeLine("allow-all")).toMatch(/^Allow all for this task: .*external and destructive actions.*auto-approved/);
     expect(taskModeLabel(undefined)).toBe("Manual");

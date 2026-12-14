@@ -551,8 +551,9 @@ Let me know if you want more detail.`;
     latestCheckpoint: () => checkpoints[0],
   });
   const methods: Record<string, (p: any) => unknown> = {
-    "workspace.get": () => ({ cwd, name: nameOf(cwd), recent: [{ path: cwd, name: nameOf(cwd) }, { path: "C:\\Projects\\Notes", name: "Notes" }] }),
-    "workspace.set": (p) => { voiceRun++; cwd = p.path; return { cwd, name: nameOf(cwd) }; },
+    "workspace.get": () => ({ cwd, name: nameOf(cwd), trusted: false, recent: [{ path: cwd, name: nameOf(cwd) }, { path: "C:\\Projects\\Notes", name: "Notes" }] }),
+    "workspace.set": (p) => { voiceRun++; cwd = p.path; return { cwd, name: nameOf(cwd), trusted: false }; },
+    "workspace.trust": (p) => ({ cwd, name: nameOf(cwd), trusted: !!p?.trusted }),
     "rag.status": () => indexStatus(),
     "rag.reindex": () => {
       if (indexingFolder !== cwd) {

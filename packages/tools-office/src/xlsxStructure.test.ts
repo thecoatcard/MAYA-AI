@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { createRequire } from "node:module";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -144,7 +144,9 @@ describe("read_structure (xlsx)", () => {
 
     await writeFile(join(cwd, "rich.xlsx"), await zip.generateAsync({ type: "nodebuffer" }));
 
-    const raw = await readStructure.run(readStructure.schema.parse({ path: "rich.xlsx" }), { cwd });
+    const markUntrusted = vi.fn();
+    const raw = await readStructure.run(readStructure.schema.parse({ path: "rich.xlsx" }), { cwd, markUntrusted });
+    expect(markUntrusted).toHaveBeenCalledWith("document");
 
     const parsed = JSON.parse(unwrapUntrusted(raw));
     expect(parsed.format).toBe("xlsx");

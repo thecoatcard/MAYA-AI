@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { fileURLToPath } from "node:url";
 import type { Tool } from "@coatcard/core";
 import { createPptx } from "./pptx.js";
 import { createDocx } from "./docx.js";
@@ -11,10 +12,14 @@ import { editXlsx } from "./xlsxEdit.js";
 import { validateDocument } from "./validate.js";
 import { listDocThemes, loadWorkspaceDocTheme } from "./theme.js";
 
+/** Directory containing built-in Office skills (e.g. `docx/SKILL.md`). */
+export const OFFICE_SKILLS_DIR = fileURLToPath(new URL("../skills", import.meta.url));
+
 export const listThemes: Tool = {
   name: "list_themes",
   description: "List built-in document theme presets (coatcard-doc-theme/1) and any workspace .coatcard/theme.json override.",
   risk: "read",
+  autoApproveInAutoEdit: true,
   undoable: false,
   touches: () => [],
   schema: z.object({}),

@@ -4,7 +4,7 @@ import type { ToolRegistry } from "./registry.js";
 import { applyPatch, touchedPaths, type ApprovedBy, type Outcome, type Permissions } from "./permissions.js";
 import { repairHistory } from "./repair.js";
 import { redactSecrets } from "./redact.js";
-import { compactHistory, type CompactionOptions } from "./compaction.js";
+import { compactHistory, isCompactedHistoryTainted, type CompactionOptions } from "./compaction.js";
 import type { CheckpointStore } from "./checkpoints.js";
 import { isSmallTalk, looksComplex, truncateOutput } from "./prompt.js";
 import { forModel, type ImagePart } from "./images.js";
@@ -97,6 +97,36 @@ export class Agent {
   private approved = new Map<string, ApprovedBy>();
   constructor(private o: AgentOptions) {}
 
+  /** Whether this agent/session has been tainted by untrusted content. */
+  get tainted(): boolean {
+    return this.o.permissions.isTainted();
+  }
+
+  /** Reasons why this session was marked tainted. */
+  get taintReasons(): string[] {
+    return this.o.permissions.getTaintReasons();
+  }
+
+  /** Restore or clear taint state (e.g. on session load or new session). */
+  restoreTainted(v: boolean, reasons?: string[]): void {
+    this.o.permissions.restoreTainted(v, reasons);
+  }
+
+  /** Update workspace trust on this agent's permissions. */
+  setTrustedWorkspace(trusted: boolean): void {
+    this.o.permissions.setTrustedWorkspace(trusted);
+  }
+
+  /** Subscribe to taint state/reason changes. */
+  subscribeTaint(fn: (tainted: boolean, reasons: string[]) => void): () => void {
+    return this.o.permissions.subscribeTaint(fn);
+  }
+
+  /** Mark this agent/session as tainted by untrusted content. */
+  markTainted(reason?: string): void {
+    this.o.permissions.markTainted(reason);
+  }
+
   /** Cancel the in-flight send(). */
   abort() {
     this.ctrl?.abort(new Error("Aborted"));
@@ -106,7 +136,17 @@ export class Agent {
   async send(text: string, opts: { thinking?: boolean; /** Validated images (see decodeImages/imagePart) attached to this user message. */ images?: ImagePart[] } = {}): Promise<string> {
     const ctrl = (this.ctrl = new AbortController());
     const signal = this.o.ctx.signal ? AbortSignal.any([this.o.ctx.signal, ctrl.signal]) : ctrl.signal;
-    const ctx: ToolContext = { ...this.o.ctx, signal };
+    const ctx: ToolContext = {
+      ...this.o.ctx,
+      trustedWorkspace: this.o.ctx.trustedWorkspace ?? this.o.permissions.trustedWorkspace,
+      signal,
+      markUntrusted: (source) => {
+        this.o.permissions.markTainted(source);
+        this.o.ctx.markUntrusted?.(source);
+      },
+    };
+    if (isCompactedHistoryTainted(this.history)) this.o.permissions.markTainted("compaction");
+    if (opts.images?.length) this.o.permissions.markTainted("image");
     const cps = this.o.checkpoints;
     if (cps) {
       const turn = cps.begin(text);
@@ -166,7 +206,7 @@ export class Agent {
       const all = this.allSpecs();
       const fast = step === 0 && this.o.fastPath !== false && isSmallTalk(userText, this.history.slice(0, -1));
       if (this.o.compaction !== false) {
-        await compactHistory(this.history, model, { overheadTokens: Math.ceil(system.length / 4) + (fast ? 0 : all.tokens), ...(this.o.compaction || {}) }, signal);
+        await compactHistory(this.history, model, { overheadTokens: Math.ceil(system.length / 4) + (fast ? 0 : all.tokens), ...(this.o.compaction || {}), tainted: this.o.permissions.isTainted() || !!(this.o.compaction && this.o.compaction.tainted) }, signal);
       }
       const asked = thinkingOpt ?? (typeof this.o.thinking === "function" ? this.o.thinking() : this.o.thinking);
       // HIGH only when asked for or clearly complex; everything else gets the cheap budget.
@@ -373,7 +413,22 @@ export class Agent {
         }
       }
       this.o.onTool?.(c.name, args, "run", c.id);
-      return { type: "result", id: c.id, name: c.name, output: this.clip(c, await tool.run(args, ctx)) + edited + checkpointNote };
+      const resultText = await tool.run(args, ctx);
+      if (
+        tool.untrusted ||
+        tool.risk === "external" ||
+        tool.name === "web_search" ||
+        tool.name === "web_fetch" ||
+        tool.name === "read_document" ||
+        tool.name.startsWith("mcp__") ||
+        tool.name.startsWith("composio_") ||
+        tool.name.startsWith("gmail_") ||
+        tool.name.startsWith("gh_") ||
+        tool.name.startsWith("notion_")
+      ) {
+        ctx.markUntrusted?.(tool.name);
+      }
+      return { type: "result", id: c.id, name: c.name, output: this.clip(c, resultText) + edited + checkpointNote };
     } catch (e) {
       return fail(redactSecrets(e instanceof Error ? e.message : String(e)), "error");
     }

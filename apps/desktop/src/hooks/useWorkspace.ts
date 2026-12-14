@@ -31,7 +31,19 @@ export function useWorkspace(tp: Transport) {
   }, [tp, answered]);
 
   useEffect(() => { refreshWorkspace(); refreshSessions(); }, [refreshWorkspace, refreshSessions]);
-  useEffect(() => tp.onEvent((ev) => { if (ev === "session") refreshSessions(); if (ev === "text") setBackend("ready"); }), [tp, refreshSessions]);
+  useEffect(() => tp.onEvent((ev, d) => {
+    if (ev === "session") refreshSessions();
+    if (ev === "text") setBackend("ready");
+    if (ev === "workspace" && d && typeof d.cwd === "string") {
+      setWorkspace((prev) => ({ ...(prev ?? {}), cwd: d.cwd, name: String(d.name ?? prev?.name ?? ""), ...(typeof d.trusted === "boolean" ? { trusted: d.trusted } : {}) }));
+    }
+  }), [tp, refreshSessions]);
+
+  const setWorkspaceTrust = useCallback(async (trusted: boolean) => {
+    const r = await tp.request<Workspace>("workspace.trust", { trusted });
+    setWorkspace((prev) => ({ ...(prev ?? {}), ...r }));
+    return r;
+  }, [tp]);
 
   const changeWorkspace = useCallback(async (path: string) => {
     setPendingChanges((n) => n + 1);
@@ -46,5 +58,5 @@ export function useWorkspace(tp: Transport) {
     }
   }, [tp, refreshWorkspace, refreshSessions]);
 
-  return { workspace, sessions, backend, changingWorkspace: pendingChanges > 0, refreshSessions, refreshWorkspace, changeWorkspace };
+  return { workspace, sessions, backend, changingWorkspace: pendingChanges > 0, refreshSessions, refreshWorkspace, changeWorkspace, setWorkspaceTrust };
 }

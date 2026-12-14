@@ -593,12 +593,10 @@ async function settingsAndDialogChecks(w, h) {
     check(m.body === id && m.h > 40 && !!m.title, `${tag} Settings > ${m.title}: renders (${m.h}px)`);
     check(m.hs && m.over.length === 0, `${tag} Settings > ${id}: no horizontal overflow${m.over.length ? " " + JSON.stringify(m.over) : ""}`);
   }
-  // Connections: cards, badges, read-only note for .env
   await clickSection("connections");
-  const cc = await json(`(()=>{const cards=[...document.querySelectorAll('.set-conn')];return {n:cards.length,badges:cards.map(c=>c.querySelector('.set-badge')?.textContent),envNote:[...document.querySelectorAll('.ui-banner')].some(e=>e.textContent.includes('Loaded from your .env file')&&e.textContent.includes('read-only here')),pw:[...document.querySelectorAll('.set-conn input[type=password]')].length}})()`);
-  check(cc.n === 4 && cc.badges.every(Boolean), `${tag} Connections: four cards with status badges (${cc.badges.join(", ")})`);
-  check(cc.envNote, `${tag} Connections: a .env source shows the read-only note`);
-  check(cc.pw >= 3, `${tag} Connections: secret fields are password inputs (${cc.pw})`);
+  check(await run(`!!document.querySelector('input[aria-label="Search connected apps"]') && !!document.querySelector('#conn-aimagic')`), `${tag} Plugin Marketplace: search and AiMagic account render`);
+  await clickSection("updates");
+  check(await run(`!!document.querySelector('.set-update-card') && !![...document.querySelectorAll('button')].find(e => e.textContent.includes('Check for updates'))`), `${tag} Updates: status and check button render`);
   // in-page list appears exactly when the side bar is hidden (not in drawer mode)
   if (!narrow) {
     await key("b", "KeyB", 66, CTRL); await sleep(500);
@@ -618,10 +616,10 @@ async function settingsAndDialogChecks(w, h) {
   }
   // deep link: the status bar "Gemini: N keys" item opens Settings > Connections
   await go(0); await sleep(300);
-  if (await run(`!!document.querySelector('.status-bar [aria-label^="Model:"]')`)) {
-    await run(`document.querySelector('.status-bar [aria-label^="Model:"]').click()`); await sleep(700);
+  if (await run(`!!document.querySelector('.status-bar [aria-label^="AI:"]')`)) {
+    await run(`document.querySelector('.status-bar [aria-label^="AI:"]').click()`); await sleep(700);
     check(await run(`document.querySelector('.ab-item.active').dataset.activity === 'settings' && document.querySelector('[data-section-body]')?.dataset.sectionBody === 'connections'`), `${tag} status bar "Gemini" item opens Settings > Connections`);
-  } else check(false, `${tag} status bar has the Gemini item`);
+  } else check(false, `${tag} status bar has the AiMagic item`);
 
   // The Delete key on a conversation row opens a confirm dialog (never deletes directly); Escape cancels it.
   await go(0); await sleep(300);

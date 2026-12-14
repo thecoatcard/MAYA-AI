@@ -107,6 +107,7 @@ export function notionTools(cfg: NotionConfig = {}): Tool[] {
       name: "notion_search",
       description: "Search Notion pages and databases (data sources) by title. Empty query lists recent items. Results give each item's id: pass page ids to notion_get_page and data_source/database ids to notion_query_database. Paginate with cursor.",
       risk: "read",
+      untrusted: true,
       schema: z.object({
         query: z.string(),
         limit: z.number().int().min(1).max(50).optional(),
@@ -127,6 +128,7 @@ export function notionTools(cfg: NotionConfig = {}): Tool[] {
       name: "notion_get_page",
       description: "Get a Notion page: properties plus full content (all blocks, paginated, nested children, tables, toggles, callouts) rendered as markdown. Very large pages are cut at 20k chars.",
       risk: "read",
+      untrusted: true,
       schema: z.object({ pageId: z.string() }),
       async run({ pageId }) {
         const page = await nc().pages.retrieve({ page_id: pageId });
@@ -139,6 +141,7 @@ export function notionTools(cfg: NotionConfig = {}): Tool[] {
       name: "notion_query_database",
       description: "Query a Notion database (or a data source id from notion_search) and list rows with their properties. filter is a Notion API filter object, e.g. {\"property\":\"Status\",\"status\":{\"equals\":\"Done\"}} or {\"and\":[...]}; sorts e.g. [{\"property\":\"Due\",\"direction\":\"ascending\"}]. Paginate with cursor.",
       risk: "read",
+      untrusted: true,
       schema: z.object({
         databaseId: z.string(),
         filter: z.record(z.string(), z.any()).optional(),

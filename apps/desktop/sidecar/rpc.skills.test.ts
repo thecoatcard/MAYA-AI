@@ -10,9 +10,9 @@ const dirs: string[] = [];
 const tmp = () => { const d = mkdtempSync(join(tmpdir(), "coatcard-rpcsk-")); dirs.push(d); return d; };
 afterEach(() => { for (const d of dirs.splice(0)) try { rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch { /* ignore */ } });
 
-function setup() {
-  const cwd = tmp(), home = tmp(), userDir = tmp();
-  const skills = new SkillManager({ home, userDir, ttlMs: 0 });
+function setup(withBuiltin = false) {
+  const cwd = tmp(), home = tmp(), userDir = tmp(), builtinDir = withBuiltin ? tmp() : undefined;
+  const skills = new SkillManager({ home, userDir, builtinDir, ttlMs: 0 });
   const deps: Deps = {
     modes: new ModeController("manual"),
     workspace: new Workspace({ cwd }),
@@ -31,7 +31,7 @@ function setup() {
     mkdirSync(join(root, name), { recursive: true });
     writeFileSync(join(root, name, "SKILL.md"), `---\nname: ${name}\ndescription: ${desc}\n---\n${body}`);
   };
-  return { cwd, userDir, call, put, proj: join(cwd, ".coatcard", "skills"), user: join(userDir, "skills") };
+  return { cwd, userDir, builtinDir, call, put, proj: join(cwd, ".coatcard", "skills"), user: join(userDir, "skills") };
 }
 
 describe("skills.* RPC", () => {
@@ -72,5 +72,18 @@ describe("skills.* RPC", () => {
     s.put(s.user, "late");
     const l2: any = await s.call("skills.list", { refresh: true });
     expect(l2.skills).toHaveLength(1);
+  });
+  it("lists builtin root/skills and flags + pins user overrides", async () => {
+    const s = setup(true);
+    s.put(s.builtinDir!, "docx", "Built-in DOCX");
+    s.put(s.user, "docx", "User DOCX");
+    const l: any = await s.call("skills.list", {});
+    expect(l.roots.map((r: any) => r.source)).toEqual(["project", "project-claude", "user", "user-claude", "builtin"]);
+    const userDocx = l.skills.find((x: any) => x.source === "user" && x.name === "docx");
+    expect(userDocx).toMatchObject({ status: "disabled", overridesBuiltin: true });
+    const g: any = await s.call("skills.get", { name: "docx", source: "builtin" });
+    expect(g.skill).toMatchObject({ source: "builtin", status: "shadowed" });
+    const e: any = await s.call("skills.enable", { name: "docx", sha256: userDocx.sha256 });
+    expect(e.skill).toMatchObject({ source: "user", status: "enabled", overridesBuiltin: true });
   });
 });

@@ -178,7 +178,7 @@ export const needsInputCount = (list: Task[]) => list.filter((t) => t.status ===
 
 export function modeBlurb(mode: string): { label: string; text: string; auto: boolean } {
   switch (mode) {
-    case "auto-edit": return { label: "Auto-edit", text: "Edits are approved automatically. Commands and external actions can still ask.", auto: true };
+    case "auto-edit": return { label: "Auto-edit", text: "File edits and Composio actions are approved automatically. Other actions may ask.", auto: true };
     case "allow-all": return { label: "Allow all", text: "All tool calls, including external and destructive actions, are auto-approved.", auto: true };
     case "plan": return { label: "Plan", text: "Tasks are read-only until you approve a plan. The plan appears here.", auto: false };
     default: return { label: "Manual", text: "Approvals appear here, inside the task that needs them.", auto: false };

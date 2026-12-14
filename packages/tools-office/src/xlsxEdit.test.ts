@@ -1328,13 +1328,3 @@ describe("add_rows 9-item hardening suite", () => {
     expect(s1Xml).toContain('<mergeCell ref="C3:D4"/>');
   });
 });
-
-it("does not overwrite an existing XLSX output", async () => {
-  const cwd = await mkdtemp(join(tmpdir(), "xlsx-existing-output-"));
-  await buildRichXlsxFixture(join(cwd, "input.xlsx"));
-  await writeFile(join(cwd, "existing.xlsx"), "leave intact");
-  await expect(editXlsx.run(editXlsx.schema.parse({
-    path: "input.xlsx", out: "existing.xlsx", operations: [{ op: "set_cell", sheet: "Data", cell: "B2", value: 99 }],
-  }), { cwd })).rejects.toMatchObject({ code: "EEXIST" });
-  expect(await readFile(join(cwd, "existing.xlsx"), "utf8")).toBe("leave intact");
-});

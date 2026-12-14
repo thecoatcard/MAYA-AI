@@ -29,6 +29,7 @@ declare global {
         clear(): Promise<void>;
         onSelection(cb: (text: string) => void): () => void;
       };
+      updates?: import("./pages/settings/UpdatesSection.js").UpdatesApi;
       secrets?: SecretsApi; versions?: { electron?: string; chrome?: string; node?: string; platform?: string };
       pickFolder?(): Promise<string | null>; openPath?(path: string): Promise<void>; openExternal?(url: string): Promise<void>; win?: WinApi;
     };
