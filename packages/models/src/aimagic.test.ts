@@ -1,0 +1,81 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { aimagicModel } from "./aimagic.js";
+import { aimagicPool, aimagicPoolFromEnv } from "./pool.js";
+
+const baseUrl = "https://gateway.example.test";
+const token = "synthetic-coatcard-session";
+const req = { system: "Be brief", messages: [{ role: "user" as const, parts: [{ type: "text" as const, text: "Hello" }] }], tools: [] };
+const chunk = (text: string, finishReason?: string) => `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text }] }, finishReason } ] })}\n\n`;
+const sse = (text: string) => new Response(text, { headers: { "Content-Type": "text/event-stream" } });
+
+afterEach(() => vi.unstubAllGlobals());
+
+describe("AiMagic app-session Text Chat", () => {
+  it("uses the first-party legacy SSE route, model and request format, without forwarding redirects", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => sse(": ok\n\n" + chunk("He") + chunk("llo", "STOP")));
+    const first = vi.fn();
+    const delta = vi.fn();
+    const model = aimagicModel({ token, baseUrl, model: "fixture-model", fetchImpl });
+    const result = await model.stream!({ ...req, onFirstChunk: first }, delta);
+    const [url, init] = fetchImpl.mock.calls[0];
+    expect(url).toBe(baseUrl + "/v1/generate/stream");
+    expect(init).toMatchObject({ method: "POST", redirect: "error", headers: { Authorization: "Bearer " + token, Accept: "text/event-stream" } });
+    expect(JSON.parse(String(init?.body))).toMatchObject({ parts: [{ text: "Hello" }], model: "fixture-model" });
+    expect(result).toMatchObject({ finishReason: "STOP", parts: [{ type: "text", text: "Hello" }] });
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(delta.mock.calls).toEqual([[{ type: "text", text: "He" }], [{ type: "text", text: "llo" }]]);
+  });
+
+  it("rejects clean EOF without a terminal frame, while preserving backend error codes", async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(sse(chunk("Incomplete")))
+      .mockResolvedValueOnce(sse('data: {"error":"Stream interrupted","code":"STREAM_IDLE_TIMEOUT"}\n\n'));
+    const model = aimagicModel({ token, baseUrl, fetchImpl });
+    await expect(model.stream!(req, vi.fn())).rejects.toMatchObject({ code: "INCOMPLETE_STREAM" });
+    await expect(model.stream!(req, vi.fn())).rejects.toMatchObject({ code: "STREAM_IDLE_TIMEOUT" });
+  });
+
+  it("passes through caller cancellation with its original reason and emits no further text", async () => {
+    const ac = new AbortController();
+    const stop = new DOMException("Cancelled", "AbortError");
+    const body = new ReadableStream<Uint8Array>({ start(controller) {
+      controller.enqueue(new TextEncoder().encode(chunk("first") + chunk("ignored", "STOP")));
+      controller.close();
+    }});
+    const fetchImpl = vi.fn<typeof fetch>(async () => new Response(body, { headers: { "Content-Type": "text/event-stream" } }));
+    const model = aimagicModel({ token, baseUrl, fetchImpl });
+    const seen = vi.fn(() => ac.abort(stop));
+    await expect(model.stream!({ ...req, signal: ac.signal }, seen)).rejects.toBe(stop);
+    expect(seen).toHaveBeenCalledTimes(1);
+    expect(fetchImpl.mock.calls[0][1]?.signal).toBe(ac.signal);
+  });
+
+  it("reports a disconnected stream as network failure without exposing transport details", async () => {
+    const body = new ReadableStream<Uint8Array>({ start(controller) {
+      controller.error(new Error("private transport diagnostic"));
+    }});
+    const fetchImpl = vi.fn<typeof fetch>(async () => new Response(body));
+    await expect(aimagicModel({ token, baseUrl, fetchImpl }).stream!(req, vi.fn()))
+      .rejects.toMatchObject({ code: "NETWORK_ERROR", message: "Could not finish the AiMagic response. Check your internet connection." });
+  });
+
+  it("stops on a rejected session without trying another model or direct Gemini", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({ error: "Expired, check quota", code: "session_superseded" }, { status: 401 }));
+    const pool = aimagicPool({ token, baseUrl, models: ["first", "second"], fetchImpl }, { maxWaitMs: 0 });
+    await expect(pool.stream!(req, vi.fn())).rejects.toMatchObject({ summary: { cause: "auth" } });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not reuse the previous bearer when session tokens share a suffix", async () => {
+    const suffix = "identical";
+    const fetchMock = vi.fn<typeof fetch>(async () => Response.json({ text: "OK" }));
+    vi.stubGlobal("fetch", fetchMock);
+    const env = { AIMAGIC_BASE_URL: baseUrl, AIMAGIC_TOKEN: "first." + suffix };
+    const first = aimagicPoolFromEnv(env);
+    expect(aimagicPoolFromEnv(env)).toBe(first);
+    await first.generate(req);
+    await aimagicPoolFromEnv({ ...env, AIMAGIC_TOKEN: "second." + suffix }).generate(req);
+    expect(fetchMock.mock.calls.map(([url, init]) => [url, init?.headers, init?.redirect])).toEqual(
+      ["first.", "second."].map(prefix => [baseUrl + "/v1/generate", expect.objectContaining({ Authorization: "Bearer " + prefix + suffix }), "error"]),
+    );
+  });
+});
