@@ -32,7 +32,7 @@ const workspace = new Workspace({ cwd: process.env.COATCARD_CWD ?? process.cwd()
  * Stable text first, dynamic (project instructions, task hint) last: keeps the cacheable prefix byte-identical.
  */
 const systemFor = (cwd: string, modes: ModeController, extra = "") => () =>
-  buildSystemPrompt({ cwd, persona: "a careful, concise voice-first software and office assistant", guidance: [DECISION_GUIDANCE, MEMORY_GUIDANCE], dynamic: [loadProjectInstructions(cwd), cachedProjectContext(cwd), modeNote(modes.get()), userMemory.promptBlock(), skills.catalogue(cwd), agents.catalogue(cwd), webGuidance(), extra] });
+  buildSystemPrompt({ cwd, persona: "a careful, concise voice-first software and office assistant", guidance: [DECISION_GUIDANCE, MEMORY_GUIDANCE], modeNote: modeNote(modes.get()), required: [extra], dynamic: [loadProjectInstructions(cwd), cachedProjectContext(cwd), userMemory.promptBlock(), skills.catalogue(cwd), agents.catalogue(cwd), webGuidance()] });
 
 const TASK_HINT = "You are running as an autonomous background task: work independently, use todo_write for multi-step work, and finish with a concise report of what you did and where any files are.";
 

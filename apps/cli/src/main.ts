@@ -234,7 +234,7 @@ const agent = new Agent({
   tools: registry,
   permissions,
   // Rebuilt per model call: stable prefix first, project context + mode note in the dynamic tail.
-  get system() { return buildSystemPrompt({ cwd, guidance: [DECISION_GUIDANCE, MEMORY_GUIDANCE], dynamic: [loadProjectInstructions(cwd), cachedProjectContext(cwd), modeNote(modes.get()), memory.promptBlock(), skills.catalogue(cwd), agents.catalogue(cwd), webGuidance()] }); },
+  get system() { return buildSystemPrompt({ cwd, guidance: [DECISION_GUIDANCE, MEMORY_GUIDANCE], modeNote: modeNote(modes.get()), dynamic: [loadProjectInstructions(cwd), cachedProjectContext(cwd), memory.promptBlock(), skills.catalogue(cwd), agents.catalogue(cwd), webGuidance()] }); },
   checkpoints,
   ctx: { cwd, ask: (q) => askUser(q), showPreview: (p) => { void printPreview(cwd, p); }, reviewPlan },
   onDelta: (d) => {

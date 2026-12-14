@@ -35,7 +35,10 @@ export interface SystemPromptParts {
   persona?: string;
   /** Static guidance blocks (e.g. DECISION_GUIDANCE). Order is preserved. */
   guidance?: string[];
-  /** Dynamic text (project instructions, memory, task/mode hints). Always placed after the stable part. */
+  /** Permission-mode instructions and fixed safety/task guidance are never cut during budgeting. */
+  modeNote?: string;
+  required?: string[];
+  /** Optional project instructions, memory and catalogues. Always placed after the stable part. */
   dynamic?: Array<string | undefined>;
 }
 
@@ -43,8 +46,13 @@ export interface SystemPromptParts {
  * Stable part first (identity, safety, style, guidance), the per-workspace line next, dynamic content last,
  * so providers with implicit prefix caching can reuse as much of the prompt as possible. No timestamps or ids.
  */
+export const MAX_SYSTEM_PROMPT_BYTES = 8192;
+const OMITTED_CONTEXT_NOTICE = "[Some optional context was omitted to fit the system prompt limit.]";
+const utf8 = new TextEncoder();
+const bytes = (text: string) => utf8.encode(text).length;
+
 export function buildSystemPrompt(p: SystemPromptParts): string {
-  return [
+  const fixed = [
     `You are Maya AI, ${p.persona ?? "a careful software and office assistant"}. Use tools to inspect before changing things.`,
     UNTRUSTED_NOTICE,
     RESPONSE_STYLE,
@@ -53,8 +61,29 @@ export function buildSystemPrompt(p: SystemPromptParts): string {
     ...(p.guidance ?? []),
     `Working directory: ${p.cwd}`,
     NATIVE_FEATURES_GUIDANCE,
-    ...(p.dynamic ?? []),
+    p.modeNote,
+    ...(p.required ?? []),
   ].filter(Boolean).join("\n\n");
+  const fixedBytes = bytes(fixed);
+  if (fixedBytes > MAX_SYSTEM_PROMPT_BYTES) throw new Error("Required system instructions exceed the prompt limit.");
+
+  const optional = (p.dynamic ?? []).filter((part): part is string => Boolean(part)).map((text) => ({ text, size: 2 + bytes(text) }));
+  if (fixedBytes + optional.reduce((total, part) => total + part.size, 0) <= MAX_SYSTEM_PROMPT_BYTES) {
+    return [fixed, ...optional.map(({ text }) => text)].join("\n\n");
+  }
+
+  // Preserve whole sections. Cutting an untrusted document or skill section can remove its closing boundary.
+  const budget = MAX_SYSTEM_PROMPT_BYTES - fixedBytes;
+  const noteSize = 2 + bytes(OMITTED_CONTEXT_NOTICE);
+  const kept = [fixed];
+  let remaining = budget - noteSize;
+  for (const part of optional) {
+    if (part.size > remaining) continue;
+    kept.push(part.text);
+    remaining -= part.size;
+  }
+  if (budget >= noteSize) kept.push(OMITTED_CONTEXT_NOTICE);
+  return kept.join("\n\n");
 }
 
 const SMALL_TALK = /^(hi|hello|hey|hiya|yo|howdy|thanks|thank you|thx|ty|cheers|good (morning|afternoon|evening|night)|how are you|how's it going|what's up|who are you|what can you do|bye|goodbye|see you|lol|haha)( there| again| coatcard)?[.!?\s]*$/i;

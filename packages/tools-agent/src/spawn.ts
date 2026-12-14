@@ -105,8 +105,9 @@ export function makeSpawnAgentTool(d: SpawnAgentDeps): Tool {
       get system() {
         return buildSystemPrompt({
           cwd, persona: `a sub-agent working for Coatcard`,
-          dynamic: [modeNote(capped.get()), AGENT_FRAME(def), skillLines.length ? `Skills you may load with use_skill:\n${skillLines.join("\n")}` : undefined,
-            "If an action is refused or denied, do not retry it or look for a way around it; report it in your final answer."],
+          modeNote: modeNote(capped.get()),
+          required: ["If an action is refused or denied, do not retry it or look for a way around it; report it in your final answer."],
+          dynamic: [AGENT_FRAME(def), skillLines.length ? `Skills you may load with use_skill:\n${skillLines.join("\n")}` : undefined],
         });
       },
       ctx: { cwd, signal, ask: ctx.ask, checkpoint: ctx.checkpoint },
