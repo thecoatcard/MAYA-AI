@@ -186,6 +186,10 @@ function AiMagicCard({ d }: { d: Data }) {
     setAuthBusy(true); setAuthMsg(null);
     try {
       const r = await auth.logout();
+      if (!r.ok) {
+        setAuthMsg({ tone: "error", text: r.error || "Could not sign out. Try again." });
+        return;
+      }
       if (r.session) { setSession(r.session); setQuota(null); }
       setAuthMsg({ tone: "ok", text: r.warning || "Signed out." });
       d.refresh();

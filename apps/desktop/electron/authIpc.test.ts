@@ -2,14 +2,20 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 // @ts-expect-error Electron loads the native module without TypeScript.
 import { registerAuthIpc } from "./authIpc.mjs";
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 
 const origin = "https://aimagicbackend.onrender.com";
 function setup(env: Record<string, string> = {}) {
   const callbacks = new Map<string, (...a: any[]) => unknown>();
-  const store = { env: () => env, set: vi.fn(async () => {}) };
-  registerAuthIpc({ ipcMain: { handle: (name: string, fn: (...a: any[]) => unknown) => callbacks.set(name, fn) }, guard: () => {}, store, apply: async () => {} });
-  return { call: (name: string, data?: unknown) => callbacks.get(name)!({}, data), store };
+  vi.stubEnv("AIMAGIC_EMAIL", "");
+  const store = { env: () => env, set: vi.fn(async (_provider: string, updated: { token?: string | null; email?: string | null }) => {
+    if ("token" in updated) env.AIMAGIC_TOKEN = updated.token ?? "";
+    if ("email" in updated) env.AIMAGIC_EMAIL = updated.email ?? "";
+  }) };
+  const apply = vi.fn(async () => {});
+  const notifySession = vi.fn();
+  registerAuthIpc({ ipcMain: { handle: (name: string, fn: (...a: any[]) => unknown) => callbacks.set(name, fn) }, guard: () => {}, store, apply, notifySession });
+  return { call: (name: string, data?: unknown) => callbacks.get(name)!({}, data), store, apply, notifySession };
 }
 describe("Electron auth gateway policy", () => {
   it("does not send email or OTP to an unapproved origin", async () => {
@@ -37,5 +43,76 @@ describe("Electron auth gateway policy", () => {
     expect(fetch).toHaveBeenCalledOnce();
     expect(fetch).toHaveBeenCalledWith(origin + "/auth/verify", expect.objectContaining({ redirect: "error" }));
     expect(store.set).not.toHaveBeenCalled();
+  });
+});
+
+describe("legacy AiMagic session contracts", () => {
+  it("uses the profile and quota routes and expires a rejected active session", async () => {
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({ email: "fixture@example.test" }))
+      .mockResolvedValueOnce(Response.json({ code: "UNAUTHORIZED" }, { status: 401 }));
+    vi.stubGlobal("fetch", fetch);
+    const { call, store, apply, notifySession } = setup({ AIMAGIC_TOKEN: "fixture-token" });
+    expect(await call("auth_status")).toMatchObject({ authenticated: false, expired: true });
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([origin + "/v1/users/me", origin + "/v1/quota"]);
+    expect(store.set).toHaveBeenCalledWith("aimagic", { token: null });
+    expect(apply).toHaveBeenCalledOnce();
+    expect(notifySession).toHaveBeenCalledWith(expect.objectContaining({ expired: true, authenticated: false }));
+  });
+
+  it("does not report OTP success when the new session is rejected even if quota is offline", async () => {
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({ token: "new-fixture-token" }))
+      .mockResolvedValueOnce(Response.json({ code: "UNAUTHORIZED" }, { status: 401 }))
+      .mockRejectedValueOnce(new Error("fixture quota offline"));
+    vi.stubGlobal("fetch", fetch);
+    const { call, notifySession } = setup();
+    expect(await call("auth_verify_otp", { email: "fixture@example.test", otp: "123456" }))
+      .toMatchObject({ ok: false, code: "UNAUTHORIZED" });
+    expect(notifySession).toHaveBeenCalledOnce();
+    expect(notifySession).toHaveBeenCalledWith(expect.objectContaining({ authenticated: false, expired: true }));
+  });
+
+  it("preserves fresh sign-in when old quota returns 401", async () => {
+    let finishOld!: (response: Response) => void;
+    const fetch = vi.fn().mockImplementationOnce(() => new Promise<Response>(resolve => { finishOld = resolve; }))
+      .mockResolvedValueOnce(Response.json({ token: "new-fixture-token" }))
+      .mockResolvedValueOnce(Response.json({ email: "new@example.test" }))
+      .mockResolvedValueOnce(Response.json({ plan: "free" }));
+    vi.stubGlobal("fetch", fetch);
+    const { call, store, notifySession } = setup({ AIMAGIC_TOKEN: "old-fixture-token" });
+    const old = call("auth_quota");
+    expect(await call("auth_verify_otp", { email: "new@example.test", otp: "123456" })).toMatchObject({ ok: true });
+    finishOld(Response.json({ code: "UNAUTHORIZED" }, { status: 401 }));
+    expect(await old).toMatchObject({ code: "STALE_SESSION" });
+    expect(store.set).toHaveBeenCalledTimes(1);
+    expect(notifySession).toHaveBeenCalledTimes(1);
+  });
+
+  it("surfaces an invalid OTP without clearing the current session", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ code: "OTP_INVALID", error: "Invalid verification code." }, { status: 401 })));
+    const { call, store } = setup({ AIMAGIC_TOKEN: "fixture-token" });
+    expect(await call("auth_verify_otp", { email: "fixture@example.test", otp: "123456" }))
+      .toMatchObject({ ok: false, code: "OTP_INVALID", error: "Invalid verification code." });
+    expect(store.set).not.toHaveBeenCalled();
+  });
+
+  it("signs out locally when the server cannot confirm and suppresses the stale environment bearer", async () => {
+    vi.stubEnv("AIMAGIC_TOKEN", "fallback-fixture-token");
+    const fetch = vi.fn().mockResolvedValue(Response.json({ error: "Unavailable" }, { status: 503 }));
+    vi.stubGlobal("fetch", fetch);
+    const { call, store } = setup({ AIMAGIC_TOKEN: "fixture-token" });
+    expect(await call("auth_logout")).toMatchObject({ ok: true, warning: expect.stringContaining("could not be confirmed"), session: { authenticated: false } });
+    expect(fetch).toHaveBeenCalledWith(origin + "/auth/logout", expect.objectContaining({ method: "POST", headers: expect.objectContaining({ Authorization: "Bearer fixture-token" }) }));
+    expect(store.set).toHaveBeenCalledWith("aimagic", { token: null, email: null });
+    expect(await call("auth_status")).toMatchObject({ authenticated: false });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not report a successful local sign-out when storage fails", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ message: "Logged out" })));
+    const { call, store, apply, notifySession } = setup({ AIMAGIC_TOKEN: "fixture-token" });
+    store.set.mockRejectedValueOnce(new Error("fixture disk error"));
+    expect(await call("auth_logout")).toMatchObject({ ok: false, error: expect.stringContaining("Try again") });
+    expect(apply).not.toHaveBeenCalled();
+    expect(notifySession).not.toHaveBeenCalled();
   });
 });

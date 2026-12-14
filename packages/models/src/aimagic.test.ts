@@ -90,3 +90,30 @@ it("sends image input to the same locked gateway transport", async () => {
   expect(init?.redirect).toBe("error");
   expect(JSON.parse(String(init?.body))).toMatchObject({ parts: [{ inlineData: { mimeType: "image/png", data: "AA==" } }] });
 });
+
+describe("legacy AiMagic failure contracts", () => {
+  it.each(["RATE_LIMIT_EXCEEDED", "DAILY_LIMIT_EXCEEDED"])("keeps quota code and reset on one-shot inference: %s", async (code) => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({ error: "AiMagic quota exhausted.", code, reset_in_seconds: 60, limit: 30 }, { status: 429 }));
+    await expect(aimagicModel({ token, baseUrl, fetchImpl }).generate(req))
+      .rejects.toMatchObject({ code, status: 429, retryAfterMs: 60_000, limit: 30 });
+    expect(fetchImpl).toHaveBeenCalledOnce();
+    expect(fetchImpl.mock.calls[0][0]).toBe(baseUrl + "/v1/generate");
+  });
+
+  it("surfaces model-unavailable failures from the gateway without changing origin", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({ error: "The requested model is temporarily unavailable.", code: "MODEL_UNAVAILABLE" }, { status: 503 }));
+    await expect(aimagicModel({ token, baseUrl, fetchImpl }).stream!(req, vi.fn()))
+      .rejects.toMatchObject({ code: "MODEL_UNAVAILABLE", status: 503, message: "The requested model is temporarily unavailable." });
+    expect(fetchImpl).toHaveBeenCalledOnce();
+    expect(fetchImpl.mock.calls[0][0]).toBe(baseUrl + "/v1/generate/stream");
+  });
+
+  it("does not finalize a turn after the stream emits text then an error", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => sse(chunk("partial") + 'data: {"error":"Interrupted","code":"STREAM_ERROR"}\n\n'));
+    const delta = vi.fn();
+    await expect(aimagicModel({ token, baseUrl, fetchImpl }).stream!(req, delta))
+      .rejects.toMatchObject({ code: "STREAM_ERROR" });
+    expect(delta.mock.calls).toEqual([[{ type: "text", text: "partial" }]]);
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+});

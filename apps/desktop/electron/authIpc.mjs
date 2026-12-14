@@ -51,16 +51,42 @@ function friendlyError(status, data, fallback) {
  * }} o
  */
 export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession }) {
+  let mutations = Promise.resolve();
+  const serialize = (fn) => {
+    const next = mutations.then(fn);
+    mutations = next.catch(() => {});
+    return next;
+  };
+  let clearedEnvironmentToken;
   const readAuthEnv = () => {
     const env = store.env();
+    const fallback = (process.env.AIMAGIC_TOKEN || "").trim();
+    const useFallback = fallback !== clearedEnvironmentToken;
     return {
-      token: (env.AIMAGIC_TOKEN || process.env.AIMAGIC_TOKEN || "").trim(),
-      email: (env.AIMAGIC_EMAIL || process.env.AIMAGIC_EMAIL || "").trim(),
+      token: (env.AIMAGIC_TOKEN || (useFallback ? fallback : "")).trim(),
+      email: (env.AIMAGIC_EMAIL || (useFallback ? process.env.AIMAGIC_EMAIL : "") || "").trim(),
       baseUrl: env.AIMAGIC_BASE_URL || process.env.AIMAGIC_BASE_URL || DEFAULT_AIMAGIC_BASE_URL,
     };
   };
 
-  async function fetchSessionState() {
+  const signedOut = (baseUrl, options = {}) => ({
+    authenticated: false, email: null, role: null, plan: null, baseUrl, quota: null, ...options,
+  });
+
+  function clearSession({ token, baseUrl }, expired, email = null) {
+    return serialize(async () => {
+      const current = readAuthEnv();
+      if (current.token !== token || current.baseUrl !== baseUrl) return null;
+      await store.set("aimagic", expired ? { token: null } : { token: null, email: null });
+      clearedEnvironmentToken = (process.env.AIMAGIC_TOKEN || "").trim();
+      await apply();
+      const state = signedOut(baseUrl, expired ? { expired: true, email } : {});
+      notifySession?.(state);
+      return state;
+    });
+  }
+
+  async function fetchSessionState(retryStale = true) {
     const { token, email, baseUrl } = readAuthEnv();
     try { normalizeBaseUrl(baseUrl); } catch {
       return { authenticated: false, email: email || null, role: null, plan: null, baseUrl: DEFAULT_AIMAGIC_BASE_URL, quota: null, offline: true };
@@ -69,25 +95,20 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession })
       return { authenticated: false, email: email || null, role: null, plan: null, baseUrl, quota: null };
     }
     try {
-      const [meRes, quotaRes] = await Promise.all([
+      const [meResult, quotaResult] = await Promise.allSettled([
         backendFetch(baseUrl, "/v1/users/me", { token }),
         backendFetch(baseUrl, "/v1/quota", { token }),
       ]);
-      if (meRes.status === 401 || quotaRes.status === 401) {
-        await store.set("aimagic", { token: null }).catch(() => {});
-        await apply().catch(() => {});
-        const state = {
-          authenticated: false,
-          email: email || null,
-          role: null,
-          plan: null,
-          baseUrl,
-          quota: null,
-          expired: true,
-        };
-        notifySession?.(state);
-        return state;
+      const meRes = meResult.status === "fulfilled" ? meResult.value : null;
+      const quotaRes = quotaResult.status === "fulfilled" ? quotaResult.value : null;
+      if (meRes?.status === 401 || quotaRes?.status === 401) {
+        const state = await clearSession({ token, baseUrl }, true, email || null);
+        if (state) return state;
+        if (retryStale) return fetchSessionState(false);
+        const current = readAuthEnv();
+        return { ...signedOut(current.baseUrl), authenticated: !!current.token, email: current.email || null, offline: true };
       }
+      if (!meRes || !quotaRes) throw new Error("AiMagic session check incomplete.");
       const user = meRes.ok ? meRes.data : null;
       const quota = quotaRes.ok ? quotaRes.data : null;
       return {
@@ -145,13 +166,18 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession })
       if (!res.ok || !res.data?.token) {
         return { ok: false, error: friendlyError(res.status, res.data, "Invalid or expired verification code."), code: res.data?.code };
       }
-      await store.set("aimagic", {
-        token: res.data.token,
-        email: parsed.data.email,
-        baseUrl,
+      await serialize(async () => {
+        await store.set("aimagic", {
+          token: res.data.token,
+          email: parsed.data.email,
+          baseUrl,
+        });
+        await apply();
       });
-      await apply().catch(() => {});
       const session = await fetchSessionState();
+      if (!session.authenticated) {
+        return { ok: false, error: "Your session could not be verified. Please sign in again.", code: "UNAUTHORIZED" };
+      }
       notifySession?.(session);
       return { ok: true, session, message: res.data.message || "Signed in successfully." };
     } catch (err) {
@@ -165,16 +191,19 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession })
     let warning;
     if (token) {
       try {
-        await backendFetch(baseUrl, "/auth/logout", { method: "POST", token, timeoutMs: 8000 });
+        const res = await backendFetch(baseUrl, "/auth/logout", { method: "POST", token, timeoutMs: 8000 });
+        if (!res.ok && res.status !== 401) warning = "Signed out locally; server sign-out could not be confirmed.";
       } catch {
         warning = "Signed out locally; server session could not be reached.";
       }
     }
-    await store.set("aimagic", { token: null, email: null }).catch(() => {});
-    await apply().catch(() => {});
-    const session = { authenticated: false, email: null, role: null, plan: null, baseUrl, quota: null };
-    notifySession?.(session);
-    return { ok: true, session, ...(warning ? { warning } : {}) };
+    try {
+      const session = await clearSession({ token, baseUrl }, false);
+      if (!session) return { ok: false, error: "The session changed during sign-out. Try again if you still want to sign out." };
+      return { ok: true, session, ...(warning ? { warning } : {}) };
+    } catch {
+      return { ok: false, error: "Could not finish signing out on this device. Try again." };
+    }
   });
 
   ipcMain.handle("auth_quota", async (e) => {
@@ -184,10 +213,8 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession })
     try {
       const res = await backendFetch(baseUrl, "/v1/quota", { token });
       if (res.status === 401) {
-        await store.set("aimagic", { token: null }).catch(() => {});
-        await apply().catch(() => {});
-        const session = { authenticated: false, email: null, role: null, plan: null, baseUrl, quota: null, expired: true };
-        notifySession?.(session);
+        const session = await clearSession({ token, baseUrl }, true);
+        if (!session) return { ok: false, error: "The session changed while loading quota. Refresh to try again.", code: "STALE_SESSION" };
         return { ok: false, error: "Your session has expired. Please sign in again.", code: "UNAUTHORIZED" };
       }
       if (!res.ok) return { ok: false, error: friendlyError(res.status, res.data, "Could not load quota.") };
