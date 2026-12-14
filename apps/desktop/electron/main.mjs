@@ -3,6 +3,7 @@ import { app, BrowserWindow, Menu, ipcMain, session, protocol, net, dialog, shel
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { createInterface } from "node:readline";
+import { startUpdates } from "./updates.mjs";
 import { resolveAppFile } from "./appPath.mjs";
 import { classifyOpen, classifyExternalUrl, MAX_PATH } from "./openPolicy.mjs";
 import { loadState, saveState, exceedsWorkArea, MIN_WIDTH, MIN_HEIGHT } from "./windowState.mjs";
@@ -189,9 +190,9 @@ ipcMain.handle("open_external", async (e, url) => {
 function csp() {
   if (devUrl) {
     const ws = appOrigin.replace(/^http/, "ws");
-    return `default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ${ws}; img-src 'self' data:; media-src 'self' blob:; worklet-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
+    return `default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ${ws}; img-src 'self' data: https://logos.composio.dev; media-src 'self' blob:; worklet-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
   }
-  return "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; media-src 'self' blob:; worklet-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+  return "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data: https://logos.composio.dev; media-src 'self' blob:; worklet-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 }
 
 function hardenSession(ses) {
@@ -436,6 +437,7 @@ app.whenReady().then(() => {
   spawnSidecar();
   createWindow();
   if (smoke) runSmoke();
+  else startUpdates(app);
 });
 
 app.on("window-all-closed", () => app.quit());
