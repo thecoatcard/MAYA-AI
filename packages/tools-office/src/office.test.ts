@@ -54,13 +54,9 @@ describe("office tools", () => {
     await expect(call("read_document", { path: "secrets.docx" }, d)).rejects.toThrow(/secrets/i);
     await expect(call("read_document", { path: "../outside.docx" }, d)).rejects.toThrow(/escapes/);
 
-    const extDoc = join(outside, "ext.docx");
-    await writeFile(extDoc, "dummy");
-    try {
-      await symlink(extDoc, join(d, "link.docx"));
-      await expect(call("read_document", { path: "link.docx" }, d)).rejects.toThrow(/escapes/);
-    } catch (e: any) {
-      if (e?.code !== "EPERM") throw e;
-    }
+    await writeFile(join(outside, "ext.docx"), "dummy");
+    // Windows directory junctions do not require the privilege needed for file symlinks.
+    await symlink(outside, join(d, "linked"), process.platform === "win32" ? "junction" : "dir");
+    await expect(call("read_document", { path: "linked/ext.docx" }, d)).rejects.toThrow(/escapes/);
   });
 });
