@@ -170,7 +170,7 @@ export function PrivacySection() {
           <li><b>Your messages and what the assistant reads for them</b> (file text you mention, attached pictures, tool results) go to Google's Gemini API, using your API keys, so it can answer.</li>
           <li><b>Web searches and page fetches</b> the assistant makes for you send the search words or the address to the search service or site.{typeof web === "boolean" ? <> Web search is currently <b>{web ? "on" : "off"}</b>.</> : null}</li>
           <li><b>Mail, GitHub and Notion</b> are only contacted when you ask for something that needs them, with the credentials you saved.</li>
-          <li><b>Voice</b> streams your microphone audio to Gemini Live while voice is on.</li>
+          <li><b>Live Voice</b> is unavailable until AiMagic enrollment is enabled. This build does not stream microphone audio to a fallback provider.</li>
         </ul>
       </Group>
       <Group title="How keys are kept">

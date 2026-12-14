@@ -5,6 +5,7 @@ import { micOpen } from "../audio/gate.js";
 import { emitLevel, simulatedLevel } from "../audio/levels.js";
 import { layoutStore } from "../lib/layout/store.js";
 import { notify } from "../lib/workbench/notify.js";
+import { liveStartNotice } from "../../shared/liveAvailability.js";
 
 const isTextInput = (t: EventTarget | null) => {
   const el = t as HTMLElement | null;
@@ -80,13 +81,11 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
       if (controller.signal.aborted) return false;
       liveRef.current = true; setLive(true); setStatus("listening");
       return true;
-    } catch {
+    } catch (error) {
       if (!controller.signal.aborted) {
         stopSession();
         setStatus("unavailable");
-        notify.push({ tone: "error", key: "voice-start", text: connected
-          ? "Couldn’t start your microphone. Check microphone permissions and try again."
-          : "Couldn’t connect to Live Voice. Check Settings → Connections and try again." });
+        notify.push({ tone: "error", key: "voice-start", text: liveStartNotice(error, connected) });
       }
       return false;
     } finally {
