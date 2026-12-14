@@ -35,6 +35,44 @@ function harness(opts: { failConnect?: (a: ConnectArgs, n: number) => unknown; k
 }
 
 describe("LiveSession", () => {
+  it("reports a cold-start failure without waiting for a cooling slot", async () => {
+    const h = harness({
+      keys: ["k1"], models: ["m1"],
+      failConnect: (_args, n) => n === 1 ? { status: 503, message: "UNAVAILABLE" } : undefined,
+    });
+    let elapsed = 0;
+    h.o.maxWaitMs = 30_000;
+    h.o.now = () => elapsed;
+    h.o.sleep = vi.fn(async ms => { elapsed += ms; });
+    const connect = h.o.transport!;
+    h.o.transport = async args => {
+      elapsed += 120;
+      return connect(args);
+    };
+    await expect(LiveSession.start(h.o)).rejects.toThrow("Could not open a Gemini Live session");
+    expect(h.o.sleep).not.toHaveBeenCalled();
+    expect(h.connects).toHaveLength(1);
+    expect(elapsed).toBe(120);
+    expect(h.sent.audio).toHaveLength(0);
+    expect(h.events.onClose).not.toHaveBeenCalled();
+  });
+
+  it("still waits for a cooling slot during an established-session reconnect", async () => {
+    const h = harness({ keys: ["k1"], models: ["m1"] });
+    let elapsed = 0;
+    h.o.now = () => elapsed;
+    h.o.maxWaitMs = 30_000;
+    h.o.sleep = vi.fn(async ms => { elapsed += ms; });
+    const live = await LiveSession.start(h.o);
+    h.connects[0].handlers.onClose("network disconnected");
+    await tick();
+    expect(h.o.sleep).toHaveBeenCalledWith(10_000);
+    expect(h.connects).toHaveLength(2);
+    expect(h.closed()).toBe(1);
+    live.close();
+    expect(h.closed()).toBe(2);
+  });
+
   it("forwards audio/text and events", async () => {
     const h = harness();
     const s = await LiveSession.start(h.o);

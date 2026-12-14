@@ -3,7 +3,7 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import {
-  CheckpointStore, MemoryStore, describeError, logDetail, shortDetail, type UserError, ModeController, SkillManager, PERMISSION_MODES, desktopMemoryDir, PERSISTABLE_MODES, applyPatch, formatProjectContext, loadWorkspaceMode, newSessionId, patchSchema, projectInfo, saveWorkspaceMode,
+  MemoryStore, describeError, logDetail, shortDetail, type UserError, ModeController, SkillManager, PERMISSION_MODES, desktopMemoryDir, PERSISTABLE_MODES, applyPatch, formatProjectContext, loadWorkspaceMode, newSessionId, patchSchema, projectInfo, saveWorkspaceMode,
   type ApprovedBy, type AskInfo, type Decision, type DecisionDetail, type Message, type PermissionMode, type PlanReview,
   IMAGE_ID, IMAGE_LIMITS, base64Chars, decodeImages, deleteAttachments, findAttachment, imageExt, imagePart, imageRefs, readAttachment, safeImageName, saveAttachment, type DecodedImage, type ImagePart,
 } from "@coatcard/core";
@@ -34,7 +34,7 @@ import { Workspace } from "./workspace.js";
 import { handleSkills, isSkillsMethod, skillSchemas } from "./skills.js";
 import { AgentManager, type ModelProvider, type ToolInfo } from "@coatcard/core";
 import { agentSchemas, handleAgents, isAgentsMethod } from "./agents.js";
-import { MentionHost, isMentionsMethod, mentionSchemas } from "./mentions.js";
+import { MentionHost, retiredFileCommand, isMentionsMethod, mentionSchemas } from "./mentions.js";
 import { McpManager } from "@coatcard/mcp";
 import { handleMcp, isMcpMethod, mcpSchemas } from "./mcp.js";
 import { agentStepEvent, type ChildStepLike } from "./agentSteps.js";
@@ -81,8 +81,6 @@ export interface AgentHandlers {
   modes: ModeController;
   /** exit_plan_mode approval: routes the plan to the UI (plan.request / plan.reply). */
   reviewPlan: (plan: string) => Promise<PlanReview>;
-  /** Pre-modification snapshots for undo (pass to the Agent). */
-  checkpoints: CheckpointStore;
   /** Whole-reply text (non-streaming models). */
   onText(t: string): void;
   /** Streaming chunks; "reset" = discard what was streamed (failover restarted the reply). */
@@ -110,7 +108,6 @@ export interface TaskAgentHandlers {
   cwd: string;
   /** Snapshot of the mode active when the task started (own controller: later mode changes do not affect a running task). */
   modes: ModeController;
-  checkpoints: CheckpointStore;
   taskId: string;
   /** exit_plan_mode approval for this task (plan.request tagged with taskId). */
   reviewPlan: (plan: string) => Promise<PlanReview>;
@@ -254,10 +251,8 @@ const schemas = {
   "mode.get": empty,
   "mode.set": z.object({ mode: z.enum(PERMISSION_MODES as unknown as [PermissionMode, ...PermissionMode[]]) }),
   "plan.reply": planReplySchema,
-  "checkpoint.list": empty,
   "chat.filePilot.recovery": empty,
   "agents.workerPolicy": empty,
-  "checkpoint.restore": z.object({ id: z.string().regex(/^[\w.-]{1,80}$/) }),
   "project.info": z.object({ refresh: z.boolean().optional() }),
   "rag.status": empty,
   "rag.reindex": empty,
@@ -310,7 +305,6 @@ export class Rpc {
   private thinkingOn = false;
   readonly modes: ModeController;
   readonly plans: PlanBroker;
-  private checkpoints: CheckpointStore;
   /** Live permission controller of every running task (its OWN mode; the global one never reaches it). */
   private taskModes = new Map<string, ModeController>();
   private pending = new Map<string, { resolve: (d: Decision | DecisionDetail) => void; origin: Origin; taskId?: string; tool: ToolLike; args: unknown; cwd: string; patch: Record<string, unknown>; filePilot?: true }>();
@@ -363,9 +357,8 @@ export class Rpc {
       if (!this.workspacePilotEnabled() || (!this.pilotWorkspaceSwitching && (data as { cwd?: string })?.cwd === this.workspace.cwd)) this.emit(event, data);
     }, deps.rag, this.env);
     this.modes = deps.modes ?? new ModeController("manual");
-    this.checkpoints = new CheckpointStore(this.workspace.cwd);
     this.mentions = new MentionHost({
-      cwd: () => this.workspace.cwd, agents: this.agents, skills: this.skills, env: this.env, modes: this.modes, checkpoints: () => this.checkpoints,
+      cwd: () => this.workspace.cwd, agents: this.agents, skills: this.skills, env: this.env, modes: this.modes,
       newSession: async () => { this.assertIdle("start a new session"); await this.closeConversationVoice("new session"); this.resetConversation(); this.sid = this.newId(); this.emitSession(); return { id: this.sid }; },
     });
     this.plans = new PlanBroker(this.emit, {
@@ -412,6 +405,7 @@ export class Rpc {
         return out;
       },
       expandPrompt: async (text, taskId) => {
+        if (retiredFileCommand(text)) throw new Error("This command is no longer available.");
         const r = await this.mentions.prepare(text, { builtins: false });
         for (const w of r.warnings) this.emit("notice", { level: "warn", taskId, message: redactSecrets(w).slice(0, 300) });
         const send = r.send ?? text;
@@ -458,7 +452,7 @@ export class Rpc {
       this.tasks.noteMode(h.taskId, mode);
       if (prev === "plan" && reason === "user") this.plans.cancel("task", h.taskId); // leaving plan mode drops the pending plan card
     });
-    const handlers = { modes: ctl, checkpoints: new CheckpointStore(h.cwd), ask: this.askFor("task", h.taskId), askUser: this.questions.asker("task", { taskId: h.taskId }), showPreview: (p: unknown) => this.emit("tool.preview", { taskId: h.taskId, ...previewField(p) }), reviewPlan, cwd: h.cwd, taskId: h.taskId, onTool: h.onTool, onToolStart: h.onToolStart, onToolEnd: h.onToolEnd, onText: h.onText, onDelta: h.onDelta, onTodos: h.onTodos, onOutput: (c: { stream: "stdout" | "stderr"; text: string }, id?: string) => { if (id) this.emit("tool.output", { taskId: h.taskId, id, stream: c.stream, text: c.text }); }, onAgentStep: (s: ChildStepLike) => this.emit("agent.step", agentStepEvent(s, { taskId: h.taskId })) };
+    const handlers = { modes: ctl, ask: this.askFor("task", h.taskId), askUser: this.questions.asker("task", { taskId: h.taskId }), showPreview: (p: unknown) => this.emit("tool.preview", { taskId: h.taskId, ...previewField(p) }), reviewPlan, cwd: h.cwd, taskId: h.taskId, onTool: h.onTool, onToolStart: h.onToolStart, onToolEnd: h.onToolEnd, onText: h.onText, onDelta: h.onDelta, onTodos: h.onTodos, onOutput: (c: { stream: "stdout" | "stderr"; text: string }, id?: string) => { if (id) this.emit("tool.output", { taskId: h.taskId, id, stream: c.stream, text: c.text }); }, onAgentStep: (s: ChildStepLike) => this.emit("agent.step", agentStepEvent(s, { taskId: h.taskId })) };
     if (this.deps.makeTaskAgent) return this.deps.makeTaskAgent(handlers);
     return this.deps.makeAgent({ ...handlers, onThought: () => {}, onUsage: () => {}, thinking: () => false });
   }
@@ -467,7 +461,6 @@ export class Rpc {
   init(): Promise<void> {
     return (this.ready ??= (async () => {
       await this.workspace.load();
-      this.checkpoints = new CheckpointStore(this.workspace.cwd);
       this.modes.set(loadWorkspaceMode(this.workspace.cwd), "startup");
       void projectInfo(this.workspace.cwd).catch(() => {});
       await this.tasks.load(this.workspace.cwd);
@@ -656,7 +649,6 @@ export class Rpc {
       cwd: this.workspace.cwd,
       modes: this.modes,
       reviewPlan: this.plans.reviewer("text", { turnId: () => this.turn?.id }),
-      checkpoints: this.checkpoints,
       thinking: () => this.thinkingOn,
       onText: (text) => { this.turnEmitted = true; this.turn?.addChars(text.length); this.emit("text", { text, turnId: this.turn?.id }); },
       onDelta: (d) => {
@@ -852,7 +844,6 @@ export class Rpc {
           this.sid = undefined; this.sTitle = ""; this.sRenamed = false;
           void shutdownJobs(cwd).catch(() => {}); // background jobs belong to the folder being left
           this.plans.cancel();
-          this.checkpoints = new CheckpointStore(info.cwd);
           this.modes.set(loadWorkspaceMode(info.cwd), "startup"); // each workspace has its own mode (allow-all never carries over)
           void projectInfo(info.cwd).catch(() => {});
           await this.tasks.load(info.cwd);
@@ -924,6 +915,7 @@ export class Rpc {
       case "tasks.get":
         return this.tasks.get(p.id);
       case "tasks.create": {
+        if (retiredFileCommand(p.prompt)) throw new Error("This command is no longer available.");
         if (p.mode === "allow-all" && p.confirmAllowAll !== true) throw new Error("allow-all needs the user's confirmation: pass confirmAllowAll: true after they confirmed.");
         const pasted = p.images?.length ? decodeImages(p.images) : [];
         let t = this.tasks.create(p.prompt, p.title, p.mode); // no mode = the current global mode, snapshotted now
@@ -1188,8 +1180,6 @@ export class Rpc {
       case "plan.reply":
         this.plans.reply(p); // throws for unknown/duplicate ids; revise needs feedback
         return { ok: true };
-      case "checkpoint.list":
-        return { checkpoints: await this.checkpoints.list() };
       case "agents.workerPolicy":
         return guardedWorkerStatus(this.env);
       case "chat.filePilot.recovery": {
@@ -1197,12 +1187,6 @@ export class Rpc {
         const recovery = await this.filePilotRecovery(cwd);
         if (recovery.enabled && !current()) throw new Error("Workspace changed. Check recovery in the selected workspace.");
         return recovery;
-      }
-      case "checkpoint.restore": {
-        this.assertIdle("restore a checkpoint");
-        const restored = await this.checkpoints.restore(p.id);
-        this.activity.push("session", `Checkpoint restored (${restored.length} files)`, "ok");
-        return { restored };
       }
       case "project.info": {
         const info = await projectInfo(cwd, { refresh: p.refresh === true });

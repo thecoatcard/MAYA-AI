@@ -22,7 +22,9 @@ function readStored(): unknown {
   try { return localStorage.getItem(MOTION_KEY); } catch { return null; }
 }
 
-let pref: MotionPref = resolveMotionPref(readStored(), osReduce());
+const stored = readStored();
+let explicitChoice = isMotionPref(stored);
+let pref: MotionPref = resolveMotionPref(stored, osReduce());
 const listeners = new Set<() => void>();
 
 function apply() {
@@ -37,9 +39,21 @@ export const prefersReducedMotion = () => isReduced(pref);
 export const motionDuration = (base: number) => scaleDuration(base, pref);
 
 export function setMotionPref(p: MotionPref, persist = true) {
-  if (!isMotionPref(p) || p === pref) return;
+  if (!isMotionPref(p)) return;
+  if (persist) {
+    explicitChoice = true;
+    try { localStorage.setItem(MOTION_KEY, p); } catch { /* storage unavailable */ }
+  }
+  if (p === pref) return;
   pref = p; apply();
-  if (persist) { try { localStorage.setItem(MOTION_KEY, p); } catch { /* storage unavailable */ } }
+  if (isReduced(pref)) {
+    clearThemeFade();
+    // Finish finite UI transitions with their cleanup callbacks; remove repeating decorations.
+    for (const animation of gsap.globalTimeline.getChildren(false, true, true)) {
+      if (animation.repeat() < 0) animation.revert();
+      else if (!animation.paused()) animation.totalProgress(1);
+    }
+  }
   listeners.forEach((l) => l());
 }
 
@@ -47,7 +61,7 @@ if (hasDom) {
   // Follow the OS setting until the user makes an explicit choice in Settings.
   if (typeof matchMedia === "function") {
     const mq = matchMedia("(prefers-reduced-motion: reduce)");
-    mq.addEventListener?.("change", () => { if (!isMotionPref(readStored())) setMotionPref(resolveMotionPref(null, mq.matches), false); });
+    mq.addEventListener?.("change", () => { if (!explicitChoice) setMotionPref(resolveMotionPref(null, mq.matches), false); });
   }
   // Nothing animates while the window is hidden; resume exactly where it stopped.
   document.addEventListener("visibilitychange", () => { gsap.globalTimeline.paused(document.hidden); });
@@ -116,7 +130,8 @@ export function installPressFeedback(): () => void {
   const release = () => {
     if (!cur) return;
     const el = cur; cur = null;
-    gsap.to(el, { scale: 1, duration: 0.5, ease: "elastic.out(1, 0.5)", overwrite: "auto" });
+    if (prefersReducedMotion()) { gsap.killTweensOf(el, "scale"); gsap.set(el, { clearProps: "transform" }); return; }
+    gsap.to(el, { scale: 1, duration: 0.18, ease: "power2.out", overwrite: "auto" });
   };
   const down = (e: PointerEvent) => {
     if (e.button !== 0 || prefersReducedMotion()) return;
@@ -124,11 +139,13 @@ export function installPressFeedback(): () => void {
     if (!el || (el as HTMLButtonElement).disabled) return;
     cur = el; gsap.to(el, { scale: 0.97, duration: 0.1, overwrite: "auto" });
   };
+  const stopOnQuietMode = subscribeMotion(() => { if (prefersReducedMotion()) release(); });
   window.addEventListener("pointerdown", down, true);
   window.addEventListener("pointerup", release, true);
   window.addEventListener("pointercancel", release, true);
   window.addEventListener("blur", release);
   return () => {
+    stopOnQuietMode();
     window.removeEventListener("pointerdown", down, true); window.removeEventListener("pointerup", release, true);
     window.removeEventListener("pointercancel", release, true); window.removeEventListener("blur", release);
     if (cur) gsap.killTweensOf(cur, "scale");
@@ -166,12 +183,21 @@ export function ghostOut(host: HTMLElement, from: HTMLElement) {
 
 /** Briefly cross-fade colour tokens when the theme flips (CSS transition on all elements, removed after). */
 export function themeFade(ms = 380) {
-  if (!hasDom || getMotionPref() === "off") return;
+  if (!hasDom || prefersReducedMotion()) return;
   const root = document.documentElement;
-  const dur = prefersReducedMotion() ? Math.min(ms, 140) : ms; // Reduced keeps a short fade; Off is instant
+  const dur = ms;
   root.style.setProperty("--theme-fade", `${dur}ms`);
   root.classList.add("theme-fade");
   clearTimeout(fadeTimer);
-  fadeTimer = setTimeout(() => root.classList.remove("theme-fade"), dur + 30);
+  fadeTimer = setTimeout(clearThemeFade, dur + 30);
 }
 let fadeTimer: ReturnType<typeof setTimeout> | undefined;
+
+function clearThemeFade() {
+  clearTimeout(fadeTimer);
+  fadeTimer = undefined;
+  if (hasDom) {
+    document.documentElement.classList.remove("theme-fade");
+    document.documentElement.style.removeProperty("--theme-fade");
+  }
+}

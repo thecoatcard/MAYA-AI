@@ -98,6 +98,7 @@ export function ChatSideBar() {
             <WorkspaceMenu workspace={ws.workspace} onPick={wb.pickWorkspace} onClose={() => wb.setWorkspaceOpen(false)} />
           </Popover>
         </div>
+        <button className="ws-btn wb-sidebar-new" type="button" onClick={wb.newConversation}>New chat</button>
         <SearchBox value={q} onChange={setQ} label="Search conversations" />
         <div className="sb-count" role="status" aria-live="polite">{total === 0 ? "" : q.trim() ? `${filtered.length} of ${total} conversations` : `${total} conversation${total === 1 ? "" : "s"}`}</div>
       </div>

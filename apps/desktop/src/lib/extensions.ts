@@ -210,6 +210,20 @@ export function groupTools(tools: ToolEntry[]): { id: string; label: string; too
 export interface AgentForm { name: string; description: string; scope: "project" | "user"; ceiling: Ceiling; model: string; tools: string[]; body: string; enableNow: boolean; maxSteps?: number }
 export const EMPTY_AGENT_FORM: AgentForm = { name: "", description: "", scope: "project", ceiling: "manual", model: "inherit", tools: [], body: "", enableNow: false };
 
+/** Draft text fills blanks only; it never replaces edits or grants access. */
+export function fillAgentTextDraft(f: AgentForm, draft: Partial<Pick<AgentForm, "name" | "description" | "body">>, descriptionLimit = 300): AgentForm {
+  return {
+    ...f,
+    name: f.name.trim() ? f.name : (draft.name ?? "").trim(),
+    description: f.description.trim() ? f.description : (draft.description ?? "").trim().replace(/\s+/g, " ").slice(0, descriptionLimit),
+    body: f.body.trim() ? f.body : (draft.body ?? "").trim(),
+  };
+}
+
+export function agentSaveLabel(f: Pick<AgentForm, "scope" | "enableNow">) {
+  return f.scope === "user" ? "Save and make available" : f.enableNow ? "Save and enable" : "Save disabled";
+}
+
 const q = (s: string) => JSON.stringify(s.replace(/\s+/g, " ").trim());
 /** The file text the backend will write (mirrors core's serializeAgent so the preview is faithful). */
 export function agentFileText(f: AgentForm): string {

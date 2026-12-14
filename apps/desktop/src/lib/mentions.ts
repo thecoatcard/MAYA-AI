@@ -125,8 +125,15 @@ export function parseSlashText(text: string): { name: string; args: string } | n
 }
 
 /** Desktop built-ins that the sidecar consumes itself (no model turn, no user bubble). */
-export const DESKTOP_COMMANDS: ReadonlySet<string> = new Set(["mode", "clear", "new", "undo"]);
+export const DESKTOP_COMMANDS: ReadonlySet<string> = new Set(["mode", "clear", "new"]);
 export const isDesktopCommand = (text: string): boolean => { const p = parseSlashText(text); return !!p && DESKTOP_COMMANDS.has(p.name.toLowerCase()); };
+
+/** Retired commands must never be forwarded as normal chat, Voice or clarification text. */
+export const RETIRED_FILE_UNDO_NOTICE = "Agent file Undo is no longer available.";
+export const isRetiredDesktopCommand = (text: string): boolean => {
+  const name = parseSlashText(text)?.name.toLowerCase();
+  return name === "undo" || name === "checkpoints";
+};
 
 /** Single-line `/name` or `/name ` with nothing after it: the case that shows the argument-hint ghost text. */
 export function slashHintName(text: string): string | null {

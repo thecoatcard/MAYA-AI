@@ -31,8 +31,6 @@ export interface ToolContext {
   /** Live output streaming from long-running tools (e.g. bash). Fire-and-forget; hosts may drop chunks. */
   onOutput?: (chunk: { stream: "stdout" | "stderr"; text: string }, callId?: string) => void;
   /** Ask the user to approve a plan (exit_plan_mode). Absent when nobody can answer (headless). */
-  /** Snapshot paths before modification. May reject when a snapshot is incomplete so the Agent can report that undo is unavailable. */
-  checkpoint?: (paths: string[]) => Promise<void>;
   reviewPlan?: (plan: string) => Promise<PlanReview>;
 }
 
@@ -72,12 +70,10 @@ export interface Tool<T = any> {
   editable?: string[];
   /** Optional per-call risk override (e.g. bash: `git status` => read, `rm -rf` => destructive). Must never throw. */
   riskFor?(args: T, ctx: ToolContext): Risk | undefined;
-  /** Optional: absolute or cwd-relative paths this call will modify (for checkpoints). Must never throw. */
+  /** Optional: absolute or cwd-relative paths this call will modify (for workspace permission checks). Must never throw. */
   touches?(args: T, ctx: ToolContext): string[];
   /** Optional: JSON Schema advertised to the model instead of `z.toJSONSchema(schema)` (e.g. MCP tools; `schema` then only validates "is an object"). */
   jsonSchema?: Record<string, unknown>;
-  /** Optional: false = effects cannot be undone by a checkpoint (UI copy only; default true for local tools). */
-  undoable?: boolean;
 }
 
 export type Part =

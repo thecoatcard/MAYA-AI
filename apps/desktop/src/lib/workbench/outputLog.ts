@@ -41,7 +41,7 @@ export function reduceLog(s: LogState, ev: string, d: any, now = Date.now()): Lo
     const turn = typeof d?.turnId === "string" ? d.turnId : undefined;
     const open = (x: LogEntry) => x.source === "chat" && x.step.status === "running" && (ev === "chat.done" || x.owner === turn);
     if (!s.entries.some(open)) return s;
-    return { entries: s.entries.map((x) => (open(x) ? { ...x, step: { ...x.step, status: "done" as const, endedAt: x.step.endedAt ?? now } } : x)) };
+    return { entries: s.entries.map((x) => (open(x) ? { ...x, step: { ...x.step, status: "unreported" as const, endedAt: x.step.endedAt ?? now } } : x)) };
   }
   return s;
 }

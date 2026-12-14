@@ -59,7 +59,7 @@ const deps: Deps = {
   rag: ragApi,
   sessions: diskSessionStore,
   probes: realProbes(() => workspace.cwd),
-  makeAgent({ ask, askUser, showPreview, cwd, modes, reviewPlan, checkpoints, executeTool, onText, onDelta, onTool, onToolStart, onToolEnd, onThought, onUsage, onTodos, onOutput, thinking, onAgentStep }) {
+  makeAgent({ ask, askUser, showPreview, cwd, modes, reviewPlan, executeTool, onText, onDelta, onTool, onToolStart, onToolEnd, onThought, onUsage, onTodos, onOutput, thinking, onAgentStep }) {
     const model = geminiPoolFromEnv();
     const guardedWorker = guardedWorkersEnabled(process.env) ? nativeGuardedWorker(workspace, cwd) : undefined;
     const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd });
@@ -68,7 +68,6 @@ const deps: Deps = {
       model,
       tools: executeTool ? buildChatFilePilotRegistry() : buildRegistry({ cwd, model, permissions, scope, modes, memory: userMemory, skills, agents, mcp, onAgentStep, guardedWorker }),
       permissions,
-      checkpoints,
       executeTool,
       // "Thinking" is a real thinking budget (send option), not a system-prompt hint: the prompt stays byte-stable.
       get system() { return base(); },
@@ -84,7 +83,7 @@ const deps: Deps = {
       onTodos,
     });
   },
-  makeTaskAgent({ taskId, ask, askUser, showPreview, reviewPlan, cwd, modes, checkpoints, onTool, onToolStart, onToolEnd, onText, onDelta, onTodos, onOutput, onAgentStep }) {
+  makeTaskAgent({ taskId, ask, askUser, showPreview, reviewPlan, cwd, modes, onTool, onToolStart, onToolEnd, onText, onDelta, onTodos, onOutput, onAgentStep }) {
     const model = geminiPoolFromEnv();
     const guardedWorker = guardedWorkersEnabled(process.env) ? nativeGuardedWorker(workspace, cwd) : undefined;
     const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd });
@@ -93,7 +92,6 @@ const deps: Deps = {
       model,
       tools: buildRegistry({ cwd, model, permissions, scope: () => `task-${taskId}`, modes, memory: userMemory, skills, agents, mcp, onAgentStep, guardedWorker }),
       permissions,
-      checkpoints,
       // Rebuilt per model call (like chat) so memory and the mode note stay current while the task runs.
       get system() { return taskSystem(); },
       ctx: { cwd, ask: askUser, showPreview, reviewPlan, onOutput },

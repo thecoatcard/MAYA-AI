@@ -95,7 +95,7 @@ export function AgentsTab({ r, mcp, onChanged, onRun }: { r: RequestState<Agents
 
   return (
     <div className="ext-tab">
-      <Banner>Agents are helpers the assistant can hand work to. Each runs with only the tools listed and never with more permission than the mode you are in. Project agents stay off until you approve them.</Banner>
+      <Banner>Start a new agent with one goal. Fill a draft locally or with AI, then review its instructions and access. New project agents save disabled unless you choose to enable them.</Banner>
       <RequestStatus r={r} what="agents" />
       {r.data && (
         <>
@@ -108,7 +108,7 @@ export function AgentsTab({ r, mcp, onChanged, onRun }: { r: RequestState<Agents
           <div className={`art-layout${sel ? " has-drawer" : ""}`}>
             <div className="art-main">
               {agents.length === 0
-                ? <EmptyCard icon={SparkleIcon} title="No agents yet">Create one with New agent, or let the AI draft it from a description.</EmptyCard>
+                ? <EmptyCard icon={SparkleIcon} title="No agents yet">Choose New agent. Start with a plain-language goal and review its access before saving.</EmptyCard>
                 : list.length === 0 ? <p className="empty-note">No agent matches “{q}”.</p>
                 : (
                   <Table caption="Agents" className="ext-table">

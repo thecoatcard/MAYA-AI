@@ -6,7 +6,7 @@ import type { ProblemTarget } from "./problems.js";
 
 /** Tab ids of the built-in panel views. */
 export const BOTTOM_TABS = ["terminal", "jobs", "problems", "output"] as const;
-export const RIGHT_TABS = ["plan", "task", "preview", "checkpoints"] as const;
+export const RIGHT_TABS = ["plan", "task", "preview"] as const;
 export type BottomTab = (typeof BOTTOM_TABS)[number];
 export type RightTab = (typeof RIGHT_TABS)[number];
 

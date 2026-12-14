@@ -7,7 +7,6 @@ import { OutputPanel } from "./panels/OutputPanel.js";
 import { PlanPanel, usePlanBadge } from "./panels/PlanPanel.js";
 import { TaskPanel, useTaskBadge } from "./panels/TaskPanel.js";
 import { PreviewPanel } from "./panels/PreviewPanel.js";
-import { CheckpointsPanel, useCheckpointsBadge } from "./panels/CheckpointsPanel.js";
 import { useTerminalBadge } from "./panels/terminalBadge.js";
 import { ChatSideBar } from "./views/ChatSideBar.js";
 import { TasksSideBar } from "./views/TasksSideBar.js";
@@ -36,7 +35,6 @@ export function registerBuiltins() {
   registerPanelView({ id: "plan", title: "Plan", zone: "rightPanel", order: 0, render: () => <PlanPanel />, useBadge: usePlanBadge });
   registerPanelView({ id: "task", title: "Task", zone: "rightPanel", order: 1, render: () => <TaskPanel />, useBadge: useTaskBadge });
   registerPanelView({ id: "preview", title: "Preview", zone: "rightPanel", order: 2, render: () => <PreviewPanel /> });
-  registerPanelView({ id: "checkpoints", title: "Undo", zone: "rightPanel", order: 3, render: () => <CheckpointsPanel />, useBadge: useCheckpointsBadge });
   // Status bar: lower priority hides first when the window is narrow
   registerStatusItem({ id: "workspace", side: "left", order: 0, priority: 80, render: () => <WorkspaceItem /> });
   registerStatusItem({ id: "branch", side: "left", order: 10, priority: 40, render: () => <BranchItem /> });

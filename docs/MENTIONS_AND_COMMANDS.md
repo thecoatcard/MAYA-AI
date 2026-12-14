@@ -27,7 +27,7 @@ Items marked "not re-verified" come from prior knowledge of Claude Code, not fro
 | Name clashes | Built-ins reserved; skill beats command; personal beats project | Built-in wins; skill beats custom command; user dir beats project dir |
 | `.claude` folders | Native | **Off by default.** `.claude/commands` and `~/.claude/commands` are read only when `COATCARD_CLAUDE_SKILLS=on` (same switch as skills). Reason: a cloned repo must not silently change what the assistant sees; Coatcard's native location is `.coatcard/` |
 | Skills as commands | `/skill-name` | Same for enabled, user-invocable skills (CLI and desktop). Skill text is untrusted: `@` inside it is never expanded |
-| Built-ins | `/help /compact /clear ...` | Real Coatcard set: `/help /clear (/new) /mode /undo /checkpoints /project /memory /skills /skill /mcp /agents /agent /todos /sessions /resume /exit`. No `/compact` (compaction is automatic) |
+| Built-ins | `/help /compact /clear ...` | Real Coatcard set: `/help /clear (/new) /mode /project /memory /skills /skill /mcp /agents /agent /todos /sessions /resume /exit`. No `/compact` (compaction is automatic) |
 
 ## Safety model
 
@@ -40,6 +40,5 @@ Items marked "not re-verified" come from prior knowledge of Claude Code, not fro
 
 ## Desktop slash handling (chat.send)
 
-Handled in chat: `/mode <manual|auto-edit|plan>` (allow-all refused: needs the UI confirmation), `/clear` and `/new` (new session; refused while a turn runs),
-`/undo` (never restores by itself: returns `action:"confirm-undo"` with the checkpoint; the UI confirms, then calls `checkpoint.restore`).
+Handled in chat: `/mode <manual|auto-edit|plan>` (allow-all refused: needs the UI confirmation), `/clear` and `/new` (new session; refused while a turn runs).
 `/skill-name args` and custom `/name args` become prompts. Anything else, including unknown `/x`, goes to the model as plain text. Other built-ins are CLI-only.

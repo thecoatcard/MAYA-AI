@@ -93,7 +93,7 @@ mark.pn-hit.cur { background: var(--warn); color: var(--bg); }
 .ol-fail { color: var(--bad); }
 .ol-steps { padding: 0 var(--s-3); gap: var(--s-1); }
 
-/* Plan / task / preview / undo (right panel) */
+/* Plan / task / preview (right panel) */
 .pl-plan { display: flex; flex-direction: column; gap: var(--s-2); }
 .pl-state { margin: 0; display: flex; align-items: center; gap: 6px; color: var(--dim); font-size: var(--fs-sm); }
 .pl-plan.pending .pl-state { color: var(--warn); }
@@ -105,7 +105,6 @@ mark.pn-hit.cur { background: var(--warn); color: var(--bg); }
 .pn-task .task-detail { position: static; max-height: none; min-height: 0; border: 0; border-radius: 0; box-shadow: none; background: none; }
 .pn-task .task-detail:hover { box-shadow: none; }
 .pv-body .drawer-img { max-width: 100%; }
-.ck-list { padding: 0; }
 
 /* ---- Status bar (24px, no border of its own: wb-body draws the hairline, so every control gets the full 24px hit area, UI-015) ---- */
 .status-bar { display: flex; align-items: stretch; min-width: 0; background: var(--statusbar-bg); color: var(--statusbar-fg); font-size: var(--fs-status); white-space: nowrap; overflow: hidden; }

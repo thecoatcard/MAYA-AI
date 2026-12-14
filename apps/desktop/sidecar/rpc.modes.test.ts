@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
-import { Agent, CheckpointStore, ModeController, Permissions, ToolRegistry, type Message, type ModelProvider, type Tool } from "@coatcard/core";
+import { Agent, ModeController, Permissions, ToolRegistry, type Message, type ModelProvider, type Tool } from "@coatcard/core";
 import { makeExitPlanModeTool } from "@coatcard/tools-agent";
 import { Rpc, type AgentHandlers, type Deps } from "./rpc.js";
 import { Workspace } from "./workspace.js";
@@ -38,7 +38,7 @@ function setup(calls: { name: string; args: any }[] = [], o: { cwd?: string; too
     const permissions = new Permissions(h.ask as any, ["read"], { modes: h.modes, cwd: h.cwd });
     return new Agent({
       model: script(calls), tools: new ToolRegistry([writeTool(h.cwd), makeExitPlanModeTool({ modes: h.modes }), ...(o.tools ?? [])]), permissions, system: "", compaction: false,
-      ctx: { cwd: h.cwd, reviewPlan: h.reviewPlan }, checkpoints: h.checkpoints, onToolEnd: h.onToolEnd, onToolStart: h.onToolStart, onTool: h.onTool,
+      ctx: { cwd: h.cwd, reviewPlan: h.reviewPlan }, onToolEnd: h.onToolEnd, onToolStart: h.onToolStart, onTool: h.onTool,
     });
   };
   const deps: Deps = {
@@ -155,7 +155,7 @@ describe("plan flow", () => {
     await s.call("mode.set", { mode: "manual" });
     expect(s.of("plan.cancel")).toHaveLength(1);
   });
-  it("plan mode blocks writes without any permission.request; auto-edit writes without a prompt and tags approvedBy; checkpoint taken", async () => {
+  it("plan mode blocks writes without any permission.request; auto-edit writes without a prompt and tags approvedBy without writing snapshots", async () => {
     const s = setup([{ name: "write_file", args: { path: "hello.txt", content: "hi" } }]);
     await s.call("mode.set", { mode: "plan" });
     await s.call("chat.send", { text: "write" });
@@ -170,27 +170,27 @@ describe("plan flow", () => {
     await until(() => s2.of("chat.done").length === 1);
     expect(s2.of("permission.request")).toHaveLength(0);
     expect(readFileSync(join(s2.cwd, "hello.txt"), "utf8")).toBe("hi");
+    expect(existsSync(join(s2.cwd, ".coatcard", "checkpoints"))).toBe(false);
     expect(s2.of("step").find((x) => x.tool === "write_file" && x.status === "done")).toMatchObject({ approvedBy: "mode:auto-edit" });
-    const cps = (await s2.call("checkpoint.list")).result as any;
-    expect(cps.checkpoints).toHaveLength(1);
-    expect(cps.checkpoints[0]).toMatchObject({ label: "write", files: 1, paths: ["hello.txt"], skipped: [] }); // new file: restore deletes it
-    const r = (await s2.call("checkpoint.restore", { id: cps.checkpoints[0].id })).result as any;
-    expect(r.restored).toEqual(["hello.txt"]);
-    expect(existsSync(join(s2.cwd, "hello.txt"))).toBe(false);
   });
 });
 
-describe("checkpoint.restore guards, project.info, tasks", () => {
-  it("restore requires no running turn; unknown/invalid ids error", async () => {
-    const s = setup([{ name: "exit_plan_mode", args: { plan: "p" } }]);
-    await s.call("mode.set", { mode: "plan" });
-    await s.call("chat.send", { text: "go" });
-    await until(() => s.of("plan.request").length === 1);
-    expect((await s.call("checkpoint.restore", { id: "x" })).error).toMatch(/while a chat is running/);
-    await s.call("chat.abort");
-    await until(() => s.of("chat.done").length === 1);
-    expect((await s.call("checkpoint.restore", { id: "nope" })).error).toMatch(/Unknown checkpoint/);
-    expect((await s.call("checkpoint.restore", { id: "../x" })).error).toMatch(/invalid params/);
+describe("legacy snapshot data, project.info, tasks", () => {
+  it("rejects old restore and list RPCs and leaves existing snapshot data intact", async () => {
+    const s = setup();
+    const dir = join(s.cwd, ".coatcard", "checkpoints", "existing");
+    mkdirSync(dir, { recursive: true });
+    const original = Buffer.from([0, 255, 8, 10]);
+    writeFileSync(join(dir, "fixture"), original);
+    const workspaceFile = join(s.cwd, "keep.txt");
+    writeFileSync(workspaceFile, "current bytes");
+    expect((await s.call("tasks.create", { prompt: "/undo" })).error).toMatch(/no longer available/);
+    expect((await s.call("tasks.create", { prompt: "/checkpoints" })).error).toMatch(/no longer available/);
+    expect((await s.call("checkpoint.list")).error).toMatch(/unknown method/);
+    expect((await s.call("checkpoint.restore", { id: "existing" })).error).toMatch(/unknown method/);
+    expect((await s.call("chat.filePilot.undo", { id: "existing" })).error).toMatch(/unknown method/);
+    expect(readFileSync(join(dir, "fixture"))).toEqual(original);
+    expect(readFileSync(workspaceFile, "utf8")).toBe("current bytes");
   });
   it("project.info returns structured info + text", async () => {
     const s = setup();
@@ -228,5 +228,3 @@ describe("checkpoint.restore guards, project.info, tasks", () => {
     expect(ev.at(-1).d).toMatchObject({ approvedBy: "rule", status: "done" });
   });
 });
-
-void CheckpointStore;

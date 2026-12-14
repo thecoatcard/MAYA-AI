@@ -86,7 +86,7 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
         setStatus("unavailable");
         notify.push({ tone: "error", key: "voice-start", text: connected
           ? "Couldn’t start your microphone. Check microphone permissions and try again."
-          : "Couldn’t connect to Gemini Live. Check Settings → Connections and try again." });
+          : "Couldn’t connect to Live Voice. Check Settings → Connections and try again." });
       }
       return false;
     } finally {
@@ -148,5 +148,7 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
 
   useEffect(() => () => { attempt.current?.abort(); audio.close(); }, [audio]);
 
-  return { live, talking, voiceOn, handsFree, muted, status, toggleVoice, toggleMute, stopSession, pushToTalk: open, liveRef };
+  // Expose the already-enforced gate to the renderer, including temporary unmute for push-to-talk.
+  const micActive = live && micOpen({ talking, userMuted: muted, handsFree, pttHeld });
+  return { live, talking, voiceOn, handsFree, muted, micActive, status, toggleVoice, toggleMute, stopSession, pushToTalk: open, liveRef };
 }

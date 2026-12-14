@@ -6,7 +6,6 @@ import { TOOL_DENIED_MESSAGE, ToolExecutor, type ToolExecution } from "./tool-ex
 import { repairHistory } from "./repair.js";
 import { redactSecrets } from "./redact.js";
 import { compactHistory, type CompactionOptions } from "./compaction.js";
-import type { CheckpointStore } from "./checkpoints.js";
 import { isSmallTalk, looksComplex, truncateOutput } from "./prompt.js";
 import { forModel, type ImagePart } from "./images.js";
 
@@ -30,8 +29,6 @@ export interface AgentOptions {
   onToolStart?: (name: string, args: unknown, callId: string) => void;
   /** A tool call finished (ok, failed, or denied). `ms` includes any wait for permission. */
   onToolEnd?: (name: string, args: unknown, info: { ok: boolean; ms: number; error?: string; denied?: boolean; revised?: boolean; feedback?: string; approvedBy?: ApprovedBy }, callId?: string) => void;
-  /** Non-fatal operational warnings, such as unavailable undo snapshots. */
-  onWarning?: (message: string) => void;
   /** Thought summary of the current model reply: cumulative text so far; final=true once with the complete text. */
   onThought?: (text: string, final: boolean) => void;
   /** Called once per model reply (after its text/thought callbacks) with token usage ({} if unreported), the model call's duration and its time-to-first-token. */
@@ -52,8 +49,6 @@ export interface AgentOptions {
   autoThinking?: boolean;
   /** Send no tool schemas for bare greetings in a tool-free conversation (default true). */
   fastPath?: boolean;
-  /** Snapshot files before a file-modifying tool runs (one checkpoint per send()); sub-agents inherit it through ctx.checkpoint. */
-  checkpoints?: CheckpointStore;
   /** Trusted host replacement for all tool execution on a surface; never inherited by child agents. */
   executeTool?: (call: { id: string; name: string; args: unknown }, ctx: ToolContext, onRun: () => void) => Promise<ToolExecution>;
 }
@@ -109,11 +104,6 @@ export class Agent {
     const ctrl = (this.ctrl = new AbortController());
     const signal = this.o.ctx.signal ? AbortSignal.any([this.o.ctx.signal, ctrl.signal]) : ctrl.signal;
     const ctx: ToolContext = { ...this.o.ctx, signal };
-    const cps = this.o.checkpoints;
-    if (cps) {
-      const turn = cps.begin(text);
-      ctx.checkpoint = (paths) => turn.snapshot(paths);
-    }
     const check = () => {
       if (signal.aborted) throw new Error("Aborted");
     };
@@ -340,7 +330,6 @@ export class Agent {
       blocked: (name) => PLAN_ONLY_TOOLS.includes(name) && permissions.modes?.get() !== "plan"
         ? `${name} is only available in plan mode.` : undefined,
       onStatus: (args, status) => this.o.onTool?.(c.name, args, status, c.id),
-      onWarning: (message) => this.o.onWarning?.(message),
     });
     if (outcome.status === "revised") {
       const n = ++this.revisions;
@@ -353,10 +342,8 @@ export class Agent {
     if (outcome.status !== "success") return { type: "result", id: c.id, name: c.name, output: outcome.message, isError: true };
     const edited = outcome.editedFields
       ? `\n[Approved with the user's edits; final ${outcome.editedFields.join(", ")}.]` : "";
-    const checkpointNote = outcome.checkpointFailed
-      ? " [Warning: checkpoint capture failed; no undo is available for this change.]" : "";
     try {
-      return { type: "result", id: c.id, name: c.name, output: this.clip(c, outcome.output) + edited + checkpointNote };
+      return { type: "result", id: c.id, name: c.name, output: this.clip(c, outcome.output) + edited };
     } catch (e) {
       return fail(redactSecrets(e instanceof Error ? e.message : String(e)), "error");
     }

@@ -1,6 +1,6 @@
 import type { Todo } from "./types.js";
 
-export const isDone = (s: string) => /complete|done/i.test(s);
+export const isDone = (s: string) => /^(?:complete|completed|done)$/i.test(s.trim());
 export const isActive = (s: string) => /progress|run/i.test(s);
 
 /** A `todos` event always REPLACES the list (never merges); malformed payloads and rows are dropped. */

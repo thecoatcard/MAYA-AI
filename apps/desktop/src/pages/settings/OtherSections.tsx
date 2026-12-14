@@ -72,7 +72,7 @@ export function FilesSection() {
         <ul className="set-facts">
           <li><b>Pictures</b> you attach are stored under <code className="md-code">.coatcard/attachments</code>, up to 50 MB per conversation or task. They are deleted together with that conversation or task.</li>
           <li><b>Deleted artifacts</b> are moved to <code className="md-code">.coatcard/trash</code> instead of being erased; the newest 200 are kept.</li>
-          <li><b>Conversations, tasks and checkpoints</b> are saved there too, so they stay with the project.</li>
+          <li><b>Conversations and tasks</b> are saved there too, so they stay with the project.</li>
         </ul>
         <div className="set-actions"><button type="button" className="btn small" disabled={!api?.openPath || !cwd} title={api?.openPath ? undefined : "Only in the desktop app"} onClick={() => void openMeta()}><PlusIcon size={14} /> Open .coatcard folder</button></div>
       </Group>

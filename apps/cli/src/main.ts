@@ -5,7 +5,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import {
   describeError, logDetail, Agent, Permissions, ToolRegistry, buildSystemPrompt, loadProjectInstructions, newSessionId, saveSession, loadSession, listSessions, latestSessionId,
-  SkillManager, guardConfigDirs, canAlwaysAllow, applyPatch, redactSecrets, CheckpointStore, ModeController, RuleStore, cachedProjectContext, formatProjectContext, loadWorkspaceMode, modeNote, MemoryStore, cliMemoryDir, projectInfo, saveWorkspaceMode, MODE_DESCRIPTIONS, type PermissionMode, type PlanReview, type Answer, type DecisionDetail, type Question, type ToolPreview,
+  SkillManager, guardConfigDirs, canAlwaysAllow, applyPatch, redactSecrets, ModeController, RuleStore, cachedProjectContext, formatProjectContext, loadWorkspaceMode, modeNote, MemoryStore, cliMemoryDir, projectInfo, saveWorkspaceMode, MODE_DESCRIPTIONS, type PermissionMode, type PlanReview, type Answer, type DecisionDetail, type Question, type ToolPreview,
 } from "@coatcard/core";
 import { geminiPoolFromEnv, prewarm } from "@coatcard/models";
 import { fsTools } from "@coatcard/tools-fs";
@@ -172,7 +172,6 @@ registry.add(makeCreateAgentTool({ agents, modes, tools: () => registry.list().m
 mcp.bind(registry); // mcp__<server>__<tool> (external by default unless the user marked a tool read-only)
 { const skipped = mcp.list().filter((x) => x.status === "needs-approval").map((x) => x.name); if (skipped.length) console.error(dim(`  MCP: project server(s) not started until you review them (/mcp trust <server>): ${skipped.join(", ")}`)); void mcp.warmup(); } // approved servers without a tool cache start once in the background
 registry.add(makeSpawnAgentTool({ model, registry, permissions, cwd, agents, skills, onStep: (e) => console.log(dim(`    [${e.agent}] . ${e.tool} ${brief(e.args)}${e.status === "run" ? "" : ` (${e.status})`}`)) }));
-const checkpoints = new CheckpointStore(cwd);
 // @ mentions: expanded by the shared core module (same code the desktop sidecar uses); one dim line per attachment.
 /** Image files named with @pic.png (checked by magic bytes, <=5 MB, <=4) ride along with the next agent.send; the CLI has no clipboard paste. */
 let pendingImages: ImagePart[] = [];
@@ -235,7 +234,6 @@ const agent = new Agent({
   permissions,
   // Rebuilt per model call: stable prefix first, project context + mode note in the dynamic tail.
   get system() { return buildSystemPrompt({ cwd, guidance: [DECISION_GUIDANCE, MEMORY_GUIDANCE], dynamic: [loadProjectInstructions(cwd), cachedProjectContext(cwd), modeNote(modes.get()), memory.promptBlock(), skills.catalogue(cwd), agents.catalogue(cwd), webGuidance()] }); },
-  checkpoints,
   ctx: { cwd, ask: (q) => askUser(q), showPreview: (p) => { void printPreview(cwd, p); }, reviewPlan },
   onDelta: (d) => {
     if (d.type === "reset") {
@@ -303,8 +301,6 @@ const HELP = [
   "  /todos      show the current task list",
   "  /clear      start a fresh session",
   "  /mode [m]   permission mode: manual | auto-edit | allow-all | plan (no argument cycles; Shift+Tab cycles too)",
-  "  /undo       restore the files changed by the latest turn (asks first)",
-  "  /checkpoints list the saved checkpoints",
   "  /project    show the project context the model sees (/project refresh to recompute)",
   "  /memory     list saved memories; /memory add <text>; /memory forget <id|text>",
   "  /skills     list skills; /skills show|enable|disable <name>; /skills rescan (project skills start disabled)",
@@ -339,21 +335,6 @@ async function slash(line: string): Promise<boolean> {
       }
       modes.set(m, "user");
       console.log(dim(`  mode: ${m}${m === "allow-all" ? " (this session only)" : ""}. ${MODE_DESCRIPTIONS[m]}`));
-      return true;
-    }
-    case "/checkpoints": {
-      const l = await checkpoints.list();
-      console.log(l.length ? l.slice(0, 15).map((c) => `  ${c.id}  ${dim(`${c.files} files`)}  ${c.label}`).join("\n") : dim("  no checkpoints"));
-      return true;
-    }
-    case "/undo": {
-      const c = (await checkpoints.list())[0];
-      if (!c) { console.log(dim("  nothing to undo")); return true; }
-      console.log(`  Restore ${c.files} file(s) to how they were before: "${c.label}"\n${c.paths.slice(0, 15).map((p) => `    ${p}`).join("\n")}`);
-      const a = await reader.read("  restore? (y/N): ");
-      if (a?.trim().toLowerCase() !== "y") { console.log(dim("  cancelled")); return true; }
-      try { console.log(dim(`  restored: ${(await checkpoints.restore(c.id)).join(", ")}`)); }
-      catch (e) { console.log(friendlyError(e)); }
       return true;
     }
     case "/project": {

@@ -1,4 +1,4 @@
-import { applyPatch, touchedPaths, type ApprovedBy, type FeedbackScope, type Permissions } from "./permissions.js";
+import { applyPatch, type ApprovedBy, type FeedbackScope, type Permissions } from "./permissions.js";
 import { redactSecrets } from "./redact.js";
 import type { ToolRegistry } from "./registry.js";
 import type { ToolContext } from "./types.js";
@@ -6,7 +6,7 @@ import type { ToolContext } from "./types.js";
 export const TOOL_DENIED_MESSAGE = "User denied this action.";
 
 export type ToolExecution =
-  | { status: "success"; output: string; approvedBy?: ApprovedBy; editedFields?: string[]; checkpointFailed?: boolean }
+  | { status: "success"; output: string; approvedBy?: ApprovedBy; editedFields?: string[] }
   | { status: "denied" | "error"; message: string; approvedBy?: ApprovedBy }
   | { status: "revised"; scope: FeedbackScope; feedback: string };
 
@@ -16,7 +16,6 @@ interface ToolExecutionOptions {
   /** Surface-level availability checks run after schema validation. */
   blocked?: (name: string) => string | undefined;
   onStatus?: (args: unknown, status: "run" | "denied" | "error") => void;
-  onWarning?: (message: string) => void;
 }
 
 /** Runs registered tools independently of the model turn, transcript, and presentation. */
@@ -62,18 +61,8 @@ export class ToolExecutor {
     }
     const { approvedBy } = outcome;
     try {
-      const touched = ctx.checkpoint ? touchedPaths(tool, args, ctx) : [];
-      let checkpointFailed = false;
-      if (touched.length) {
-        try { await ctx.checkpoint!(touched); }
-        catch {
-          checkpointFailed = true;
-          try { options.onWarning?.("Checkpoint capture failed; no undo is available for this change."); }
-          catch { /* Diagnostics must not prevent the approved tool from running. */ }
-        }
-      }
       onStatus?.(args, "run");
-      return { status: "success", output: await tool.run(args, ctx), approvedBy, editedFields, checkpointFailed };
+      return { status: "success", output: await tool.run(args, ctx), approvedBy, editedFields };
     } catch (e) {
       return fail(redactSecrets(e instanceof Error ? e.message : String(e)), "error", approvedBy);
     }

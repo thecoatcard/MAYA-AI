@@ -57,7 +57,6 @@ export const composioTools: Tool[] = [
     risk: "read",
     riskFor: ({ tool }) => trustedAction(tool) ? "read" : "external",
     alwaysReview: ({ tool }) => !trustedAction(tool),
-    undoable: false,
     schema: z.object({ tool: z.string().regex(/^[A-Z][A-Z0-9_]{1,119}$/), arguments: z.record(z.string(), z.unknown()) }),
     approvalNote: ({ tool }) => `Composio action: ${tool}. Review its arguments before allowing access to the connected account.`,
     async run({ tool, arguments: args }) {

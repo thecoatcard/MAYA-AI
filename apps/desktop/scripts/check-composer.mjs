@@ -63,6 +63,17 @@ const aria = () => run(`(()=>{const t=document.querySelector('.composer textarea
 async function shot(name) { const r = await send("Page.captureScreenshot", { format: "png" }); writeFileSync(join(shots, `${name}.png`), Buffer.from(r.result.data, "base64")); }
 const setTheme = (t) => run(`document.documentElement.dataset.theme=${JSON.stringify(t)}`);
 const focus = () => run(`document.querySelector('.composer textarea').focus()`);
+const primary = () => run(`(() => {
+  const row = document.querySelector('.composer-primary');
+  const by = (q) => row.querySelector(q).getBoundingClientRect().toJSON();
+  return { row: row.getBoundingClientRect().toJSON(), attach: by('[aria-label="Attach a file or image"]'),
+    prompt: by('textarea'), voice: by('.wave'), submit: by('.send') };
+})()`);
+const fitsPrimary = ({ row, attach, prompt, voice, submit }) => attach.right <= prompt.left
+  && prompt.right <= voice.left && voice.right <= submit.left && submit.right <= row.right + 1
+  && prompt.width >= 80 && Math.abs(attach.bottom - submit.bottom) < 2;
+const activeLabel = () => run(`document.activeElement.getAttribute('aria-label')`);
+
 
 try {
   await connect();
@@ -145,15 +156,20 @@ try {
   await clear();
   await type("hello /re"); check((await menu()) === null, "/ not at the start does not open the popup"); await clear();
 
-  // built-in commands: no model message, notice instead; /undo confirms
+  // built-in commands: no model message, notice instead; retired commands stay local
   await type("/mode plan"); await key("Enter"); await sleep(400);
   check(await run(`![...document.querySelectorAll('.msg.user')].some(e=>/\\/mode/.test(e.textContent))`), "/mode plan is not shown as a user message");
   check(await run(`[...document.querySelectorAll('.notice')].some(e=>/Mode: plan/.test(e.textContent))`), "/mode plan shows a system notice");
+  for (const command of ["/undo", "/checkpoints"]) {
+    await type(command);
+    check(!(await menu())?.rows.some(row => row.trim().startsWith(command)), command + " is not suggested");
+    await key("Enter"); await sleep(400);
+    check(await run(`!document.querySelector('[role=alertdialog]') && ![...document.querySelectorAll('.msg.user')].some(e=>e.textContent.trim()===${JSON.stringify(command)}) && [...document.querySelectorAll('.notice')].some(e=>e.textContent.includes('Agent file Undo is no longer available'))`), command + " stays local without restore dialog");
+  }
+
   await type("/undo");
-  m = await menu(); check(m?.kind === "slash", "/undo shows the popup");
-  await key("Enter"); await sleep(400);
-  check(await run(`!!document.querySelector('[role=alertdialog]')`), "/undo opens the confirm dialog");
-  await run(`[...document.querySelectorAll('[role=alertdialog] button')].find(b=>/Cancel/.test(b.textContent)).click()`); await sleep(200);
+  await run(`document.querySelector('[aria-label="Run as task"]').click()`); await sleep(200);
+  check(await val() === "" && await run(`!document.querySelector('[role=alertdialog]') && [...document.querySelectorAll('.notice')].filter(e=>e.textContent.includes('Agent file Undo is no longer available')).length===3`), "Run as task retires /undo locally");
 
   // 3. send with mentions: chips while composing and after sending
   await focus();
@@ -209,7 +225,22 @@ try {
   check(await run(`document.querySelector('.composer-wrap .img-chip .img-x').getAttribute('aria-label').startsWith('Remove ')`), "remove buttons are labelled");
   // send: user bubble thumbnails (lazy, from the stored copy), preview dialog, Save to folder -> @mention
   await focus(); await send("Input.insertText", { text: "what do these show?" }); await sleep(150);
-  await key("Enter"); await sleep(2500);
+  check(fitsPrimary(await primary()), "primary row lays out Attach, prompt, Voice and Send");
+  await run(`document.querySelector('.composer-primary [aria-label="Attach a file or image"]').focus()`);
+  await key("Tab");
+  check(await activeLabel() === "Write a message", "Tab from Attach focuses the prompt");
+  await key("Tab");
+  check(await activeLabel() === "Start voice", "Tab from the prompt focuses Voice");
+  await key("Tab");
+  check(await activeLabel() === "Send message", "Tab from Voice focuses Send");
+  const sendSlot = (await primary()).submit;
+  await run(`window.__submitBefore = document.activeElement`);
+  await key("Enter");
+  check(await activeLabel() === "Stop generating" && await run(`document.activeElement === window.__submitBefore`),
+    "focused Send becomes Stop in the same button without moving keyboard focus");
+  const stopSlot = (await primary()).submit;
+  check(sendSlot.left === stopSlot.left && sendSlot.width === stopSlot.width, "Send and Stop use the same horizontal slot");
+  await sleep(2500);
   check(await run(`document.querySelectorAll('.composer-wrap .img-chip').length === 0`), "the tray is cleared after sending");
   check(await run(`document.querySelectorAll('.msg.user .sent-img').length === 4`), "the user bubble shows 4 thumbnails");
   check(await run(`[...document.querySelectorAll('.msg.user .sent-img img')].every((i) => i.naturalWidth > 0)`), "thumbnails load");
@@ -275,6 +306,11 @@ try {
   await key("Escape"); await clear();
   check(await run(`document.documentElement.scrollWidth <= window.innerWidth + 1`), "no horizontal page overflow at 760px");
 
+  await send("Emulation.setDeviceMetricsOverride", { width: 360, height: 800, deviceScaleFactor: 1, mobile: false }); await sleep(450);
+  check(fitsPrimary(await primary()), "a narrow viewport keeps primary controls visible around an editable prompt");
+  check(await run(`document.querySelector('.composer').scrollWidth <= document.querySelector('.composer').clientWidth + 1`),
+    "composer (including wrapping utility controls) does not overflow at 360px");
+
   // light theme: same scenes after a reload with the theme stored (the app reads coatcard.theme at start)
   for (const [w, tag] of [[1200, "1200"], [760, "760"]]) {
     await send("Emulation.setDeviceMetricsOverride", { width: w, height: 800, deviceScaleFactor: 1, mobile: false });
@@ -288,6 +324,34 @@ try {
     check((await run(`getComputedStyle(document.body).backgroundColor`)) !== "rgb(11, 12, 20)" , `${tag} light theme is applied`);
     await key("Escape"); await clear();
   }
+  // Mock voice: no microphone or hosted audio. Exercise the actual Composer and app motion preference.
+  const voice = () => run(`(() => {
+    const c = document.querySelector('.composer-wrap'), status = c.querySelector('[data-voice-state]'), button = c.querySelector('.wave');
+    return { state: status.dataset.voiceState, label: status.textContent, role: status.getAttribute('role'),
+      pressed: button.getAttribute('aria-pressed'), linked: button.getAttribute('aria-describedby') === status.id,
+      meter: button.querySelectorAll('[data-vfx=bar]').length };
+  })()`);
+  const setMotion = (value) => run(`import('/src/lib/motion.ts').then(m => m.setMotionPref(${JSON.stringify(value)}, false))`);
+  const voiceButton = () => run(`document.querySelector('.composer .wave').click()`);
+  await setMotion("full"); await sleep(100);
+  const off = await voice();
+  check(off.state === "off" && off.role === "status" && off.linked && off.pressed === "false" && off.meter === 0,
+    "voice off is announced and the toggle is linked to its static status");
+  await voiceButton(); await sleep(420);
+  const listening = await voice();
+  check(listening.state === "listening" && listening.pressed === "true" && listening.meter === 7,
+    "connected open mic gate shows Listening with the Full motion meter (mock)");
+  await setMotion("reduced"); await sleep(100);
+  check((await voice()).state === "listening" && (await voice()).meter === 0, "Reduced motion keeps text but removes the meter");
+  await setMotion("off"); await sleep(100);
+  check((await voice()).state === "listening" && (await voice()).meter === 0, "Motion Off keeps text but removes the meter");
+  await setMotion("full"); await sleep(100);
+  check((await voice()).meter === 7, "returning to Full motion restores the active meter");
+  await run(`document.querySelector('.composer .mute').click()`); await sleep(100);
+  check((await voice()).state === "muted" && (await voice()).meter === 0, "muting removes microphone activity without stopping voice");
+  await voiceButton(); await sleep(150);
+  check((await voice()).state === "off" && (await voice()).meter === 0, "stopping voice returns to the static Off state");
+
   await run(`localStorage.removeItem('coatcard.theme')`);
 
   check(consoleErrors.length === 0, `no console errors${consoleErrors.length ? ": " + consoleErrors.slice(0, 3).join(" ; ") : ""}`);
