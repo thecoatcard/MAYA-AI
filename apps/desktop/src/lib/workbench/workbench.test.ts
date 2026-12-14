@@ -9,7 +9,42 @@ import { FRESH_MEMORY, autoOpenSize, onPanelVisibility, shouldAutoOpen } from ".
 import { DEFAULT_PREFS, parsePrefs } from "./prefs.js";
 import { createFeed } from "./feed.js";
 import { createNotifier } from "./notify.js";
-import { chatTargetSelector } from "./bus.js";
+import { artifactScope, chatTargetSelector, clearPreview, previewStore, resetArtifactWorkspace, updateArtifactPath } from "./bus.js";
+import { intents } from "../sidebar/intents.js";
+
+it("follows a renamed preview, clears a deleted one and preserves a newer selection", () => {
+  intents.selectArtifact("outputs/a.md");
+  previewStore.set("outputs/a.md");
+  updateArtifactPath("outputs/a.md", "outputs/b.md");
+  expect(previewStore.get()?.path).toBe("outputs/b.md");
+  expect(intents.get()).toMatchObject({ selArtifact: "outputs/b.md", artifact: null });
+  updateArtifactPath("outputs/a.md", null);
+  expect(previewStore.get()?.path).toBe("outputs/b.md");
+  updateArtifactPath("outputs/b.md", null);
+  expect(previewStore.get()).toBeNull();
+  expect(intents.get().selArtifact).toBeNull();
+});
+
+it("clears both the file preview and the sidebar selection on close or workspace change", () => {
+  intents.selectArtifact("outputs/a.md");
+  previewStore.set("outputs/other.md");
+  clearPreview();
+  expect(previewStore.get()).toBeNull();
+  expect(intents.get()).toMatchObject({ selArtifact: null, artifact: null });
+});
+
+it("ignores a completed operation from a prior workspace, even for the same relative path", () => {
+  const scope = artifactScope();
+  intents.selectArtifact("outputs/a.md");
+  previewStore.set("outputs/a.md");
+  resetArtifactWorkspace();
+  intents.selectArtifact("outputs/a.md");
+  previewStore.set("outputs/a.md");
+  updateArtifactPath("outputs/a.md", null, scope);
+  expect(previewStore.get()?.path).toBe("outputs/a.md");
+  expect(intents.get().selArtifact).toBe("outputs/a.md");
+  clearPreview();
+});
 
 const bashStep = (id: string, detail: string, status = "running", extra: object = {}) => ({ turnId: "t1", id, kind: "tool", tool: "bash", title: "bash", detail, status, startedAt: 1000, ...extra });
 

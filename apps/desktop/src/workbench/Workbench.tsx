@@ -10,6 +10,7 @@ import { StatusBar } from "../components/StatusBar.js";
 import { ChatView } from "../components/ChatView.js";
 import { KeepMounted } from "./KeepMounted.js";
 import { useApp } from "./appContext.js";
+import { resetArtifactWorkspace } from "../lib/workbench/bus.js";
 import { WorkbenchProvider, useWorkbench } from "./useWorkbench.js";
 import { ActivityBar } from "./ActivityBar.js";
 import { Zone } from "./Zone.js";
@@ -51,6 +52,7 @@ const PAGE_RESET: Record<Exclude<Page, "chat">, () => void> = { tasks: tasksLazy
 /** The editor area: the page of the active activity. */
 function EditorContent() {
   const { chat, mode, jobs, checkpoints, voice, ws, taskStore, taskInbox } = useApp();
+  useLayoutEffect(() => { resetArtifactWorkspace(); }, [ws.workspace?.cwd]);
   const wb = useWorkbench();
   return (
     <>

@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { layoutStore } from "../layout/store.js";
+import { intents } from "../sidebar/intents.js";
 import { FRESH_MEMORY, autoOpenSize, onPanelVisibility, shouldAutoOpen, type AutoOpenMemory } from "./autoOpen.js";
 import { prefsStore } from "./prefs.js";
 import type { ProblemTarget } from "./problems.js";
@@ -92,6 +93,22 @@ export const previewStore = {
   set(path: string | null) { preview = path ? { path, nonce: ++pn } : null; pl.forEach((l) => l()); },
 };
 export const usePreviewTarget = () => useSyncExternalStore(previewStore.subscribe, previewStore.get, previewStore.get);
+let artifactWorkspaceVersion = 0;
+export const artifactScope = () => artifactWorkspaceVersion;
+/** A completed file operation must not replace a different preview opened while it was pending. */
+export function updateArtifactPath(from: string, to: string | null, scope = artifactScope()) {
+  if (scope !== artifactScope()) return;
+  if (intents.get().selArtifact === from) intents.setSelArtifact(to);
+  if (previewStore.get()?.path === from) previewStore.set(to);
+}
+export function clearPreview() {
+  intents.setSelArtifact(null);
+  previewStore.set(null);
+}
+export function resetArtifactWorkspace() {
+  artifactWorkspaceVersion++;
+  clearPreview();
+}
 /** User clicked a file chip / "Open in panel": show it in the right panel's Preview tab (the panel stays closed in narrow windows). */
 export function openPreview(path: string) {
   previewStore.set(path);
