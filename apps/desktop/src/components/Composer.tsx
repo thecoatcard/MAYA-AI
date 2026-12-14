@@ -50,6 +50,9 @@ export function Composer(p: Props) {
   const showMeter = motion === "full" && (voiceView.state === "listening" || voiceView.state === "speaking");
   const voiceStateId = useId();
   const tp = useTransport();
+  useEffect(() => {
+    if (p.voiceLive && !tp.mock) tp.call("voice.thinking", { enabled: thinking });
+  }, [tp, p.voiceLive, thinking]);
   const sg = useSuggest(ta, p.value, p.onChange);
   const hist = useRef<HistState>(HIST_START);
   const [dropping, setDropping] = useState(false);

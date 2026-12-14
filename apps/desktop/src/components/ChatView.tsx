@@ -82,7 +82,6 @@ export function ChatView({ chat, mode, jobs, workspaceName, onManage, onNewConve
           <Composer value={draft} onChange={setDraft} workspaceName={workspaceName} onManage={onManage}
             busy={chat.busy} waitingForAnswer={!!chat.pendingQuestion || !!plan} answering={!!chat.pendingQuestion?.req.allowFreeText} voiceOn={voiceOn} voiceLive={voiceLive} voiceMicActive={voiceMicActive} voiceStatus={voiceStatus} onToggleVoice={onToggleVoice} muted={muted} onToggleMute={onToggleMute}
             history={history} toolbar={toolbar} onCycleMode={mode.unsupported ? undefined : () => void mode.setMode(nextMode(mode.mode))}
-            imagesBlocked={voiceLive ? "Pictures are not sent in voice mode. Turn voice off to attach one." : null}
             onSend={(text, thinking, images) => chat.send(text, { thinking, voice: voiceLive, images })} onRunTask={onRunTask} onAbort={chat.abort} onNotice={chat.notice} />
         </div>
       </section>

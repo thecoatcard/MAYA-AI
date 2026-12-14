@@ -43,13 +43,14 @@ export async function canUseCoatcardLive({ identity, baseUrl, signal, fetch }: O
 
 export async function startCoatcardLive(o: LiveGatewayOptions): Promise<VoiceSessionLike> {
   if (!o.identity.accessToken || !o.identity.installationId) throw sessionError(401);
+  const chat = o.events.onChatRequest;
   const origin = normalizeBaseUrl(o.baseUrl);
   const startSignal = AbortSignal.any([o.signal, AbortSignal.timeout(MAX_WAIT)]);
   startSignal.throwIfAborted();
   const res = await gatewayFetch(origin, SESSION_PATH, {
     method: "POST",
     headers: { Authorization: "Bearer " + o.identity.accessToken, "Content-Type": "application/json", "Idempotency-Key": randomUUID() },
-    body: JSON.stringify({ operation: "coatcard_live", model: "live_voice", tools: [] }),
+    body: JSON.stringify({ operation: "coatcard_live", model: "live_voice", tools: chat ? ["maya_chat"] : [] }),
     signal: startSignal,
   }, o.fetch);
   if (res.status !== 201) throw sessionError(res.status);
@@ -85,11 +86,39 @@ export async function startCoatcardLive(o: LiveGatewayOptions): Promise<VoiceSes
   } catch (error) { cancelTicket(); throw error; }
   socket.binaryType = "arraybuffer";
   return new Promise<VoiceSessionLike>((resolve, reject) => {
+    const calls = new Map<string, AbortController>();
+    const seen = new Set<string>();
+    function cancel(id: string) {
+      const controller = calls.get(id);
+      calls.delete(id);
+      controller?.abort();
+    }
+    async function handleChat(id: string, args: unknown) {
+      if (!chat || typeof id !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(id) || seen.has(id)) return;
+      seen.add(id);
+      const controller = new AbortController();
+      calls.set(id, controller);
+      let response: { result: string } | { error: string };
+      try {
+        const request = (args as { request?: unknown } | null)?.request;
+        if (typeof request !== "string" || !request.trim() || request.length > 8000 || Object.keys(args as object).length !== 1)
+          throw new Error("Invalid chat request");
+        response = { result: await chat(request.trim(), controller.signal) };
+      } catch {
+        response = { error: "Desktop chat could not complete this request. Do not retry automatically." };
+      }
+      if (closed || !calls.delete(id)) return;
+      const frame = { type: "tool_result", call_id: id, name: "maya_chat", response };
+      const data = JSON.stringify(frame);
+      send(Buffer.byteLength(data) <= maxMessage ? data :
+        JSON.stringify({ ...frame, response: { error: "Result too large. See desktop chat." } }));
+    }
     let hasAudio = false;
     let helloSent = false, ready = false, closed = false;
     function finish(message: string, error = new Error(message)) {
       if (closed) return;
       closed = true;
+      for (const id of calls.keys()) cancel(id);
       startSignal.removeEventListener("abort", abortStart);
       o.signal.removeEventListener("abort", abortActive);
       try { socket.close(); } catch { /* already closed */ }
@@ -159,7 +188,10 @@ export async function startCoatcardLive(o: LiveGatewayOptions): Promise<VoiceSes
       if (frame?.type === "interrupted") o.events.onInterrupted();
       if (frame?.type === "transcript" && frame.final !== false && frame.text && (frame.role === "input" || frame.role === "output") && typeof frame.text === "string")
         o.events.onText(frame.text, frame.role === "input" ? "user" : "model");
-      // The Coatcard Live entitlement intentionally carries no tool calls or reconnect data.
+      if (frame?.type === "tool_call" && frame.name === "maya_chat") void handleChat(frame.call_id, frame.args);
+      if (frame?.type === "tool_cancel" && Array.isArray(frame.call_ids)) {
+        for (const id of frame.call_ids) cancel(id);
+      }
     });
   });
 }

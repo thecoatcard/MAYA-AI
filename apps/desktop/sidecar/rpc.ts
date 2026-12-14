@@ -54,6 +54,7 @@ export type AskFn = (tool: ToolLike, args: unknown, preview?: unknown, info?: As
 export interface VoiceEventsLike {
   onAudio(pcm: Uint8Array): void;
   onText(text: string, role: "user" | "model"): void;
+  onChatRequest?(request: string, signal: AbortSignal): Promise<string>;
   onTurnComplete?(): void;
   onInterrupted(): void;
   onToolStatus?(name: string, status: "run" | "denied" | "error" | "done"): void;
@@ -241,6 +242,7 @@ const schemas = {
   "activity.list": empty,
   "settings.get": empty,
   "voice.start": z.object({}).passthrough(),
+  "voice.thinking": z.object({ enabled: z.boolean() }),
   "voice.audioEnd": z.object({}),
   "voice.audio": z.object({ pcmBase64: z.string().max(LIMITS.audioB64).regex(B64) }),
   "voice.text": z.object({ text: z.string().min(1).max(LIMITS.voiceText) }),
@@ -307,6 +309,7 @@ export class Rpc {
   private voiceSaveTimer?: ReturnType<typeof setTimeout>;
   private chatsInFlight = 0;
   private thinkingOn = false;
+  private voiceThinking = false;
   readonly modes: ModeController;
   readonly plans: PlanBroker;
   /** Live permission controller of every running task (its OWN mode; the global one never reaches it). */
@@ -757,6 +760,67 @@ export class Rpc {
     if (v) this.emit("voice.closed", { reason });
   }
 
+  // Speech and typed turns use one agent, queue, tool registry and approval UI.
+  // A model-supplied request is never interpreted as a slash command or an @file expansion.
+  private queueChat(text: string, thinking: boolean, imageParts: ImagePart[], voice?: { gen: number; signal: AbortSignal }) {
+    const cwd = this.workspace.cwd;
+    const abort = () => {
+      if (turn && this.turn === turn) this.abortChat();
+    };
+    this.refreshAgentIfStale();
+    const agent = this.getAgent();
+    void this.flushVoiceTranscript();
+    // The session is created lazily with the first message; later turns keep appending to it.
+    if (!this.sid) { this.sid = this.newId(); this.sTitle = ""; this.sRenamed = false; this.emitSession(); }
+    const sid = this.sid;
+    this.thinkingOn = thinking;
+    this.chatsInFlight++;
+    let turn: TurnTracker | undefined;
+    // Background + serialized: UI stays responsive while a permission card is open, and the agent is never re-entered.
+    const run = this.chatQueue
+      .then(async () => {
+        if (voice?.signal.aborted || (voice && voice.gen !== this.voiceGen)) throw new Error("Voice cancelled");
+        this.turnEmitted = false;
+        this.deltaBuf = "";
+        turn = this.turn = new TurnTracker(randomUUID().slice(0, 12), this.emit);
+        if (voice) {
+          this.emit("voice.work", {});
+          voice.signal.addEventListener("abort", abort, { once: true });
+        }
+        try {
+          const out = await agent.send(text, { thinking, ...(imageParts.length ? { images: imageParts } : {}) });
+          this.flushText();
+          if (!this.turnEmitted && out) this.emit("text", { text: out, turnId: turn?.id });
+          return out;
+        } finally {
+          voice?.signal.removeEventListener("abort", abort);
+          this.flushText(); // partial text of an aborted/failed reply still closes its bubble
+        }
+      })
+      .catch((error) => {
+        if (!voice?.signal.aborted) this.fail(error);
+        throw error;
+      })
+      .finally(async () => {
+        if (this.pending.size) this.denyPending("text");
+        if (turn) this.chatFilePilot?.cancelRun(turn.id);
+        await this.autosave(agent, sid, cwd);
+        this.chatsInFlight--;
+        this.turn = undefined;
+        turn?.end();
+        this.emit("chat.done", {}); // exactly once per chat.send: after the last reply, an error, or chat.abort
+      });
+    // Keep the queue usable after a failed turn. Live still receives the rejection.
+    this.chatQueue = run.catch(() => {});
+    return run;
+  }
+
+  private abortChat() {
+    if (this.turn) this.chatFilePilot?.cancelRun(this.turn.id);
+    try { this.agent?.abort?.(); } catch { /* already closed */ }
+    this.denyPending("text");
+  }
+
   private async dispatch(method: string, raw: unknown): Promise<unknown> {
     const schema = Object.hasOwn(schemas, method) ? (schemas as Record<string, z.ZodType>)[method] : undefined;
     if (!schema) throw new Error(`unknown method: ${method.slice(0, 64)}`);
@@ -790,45 +854,11 @@ export class Rpc {
         }
         this.emit("chat.user", { text: prep.display, mentions: prep.mentions, ...(imageParts.length ? { images: imageRefs({ role: "user", parts: imageParts }) } : {}) });
         for (const w of prep.warnings) this.emit("notice", { level: "warn", message: redactSecrets(w).slice(0, 300) });
-        this.refreshAgentIfStale();
-        const agent = this.getAgent();
-        void this.flushVoiceTranscript();
-        // The session is created lazily with the first message; later turns keep appending to it.
-        if (!this.sid) { this.sid = this.newId(); this.sTitle = ""; this.sRenamed = false; this.emitSession(); }
-        const sid = this.sid;
-        this.thinkingOn = p.thinking === true;
-        this.chatsInFlight++;
-        let turn: TurnTracker | undefined;
-        // Background + serialized: UI stays responsive while a permission card is open, and the agent is never re-entered.
-        this.chatQueue = this.chatQueue
-          .then(async () => {
-            this.turnEmitted = false;
-            this.deltaBuf = "";
-            turn = this.turn = new TurnTracker(randomUUID().slice(0, 12), this.emit);
-            try {
-              const out = await agent.send((prep.send ?? p.text) || "See the attached image.", { thinking: p.thinking === true, ...(imageParts.length ? { images: imageParts } : {}) });
-              this.flushText();
-              if (!this.turnEmitted && out) this.emit("text", { text: out, turnId: turn?.id });
-            } finally {
-              this.flushText(); // partial text of an aborted/failed reply still closes its bubble
-            }
-          })
-          .catch((e) => { this.fail(e); })
-          .finally(async () => {
-            if (this.pending.size) this.denyPending("text");
-            if (turn) this.chatFilePilot?.cancelRun(turn.id);
-            await this.autosave(agent, sid, cwd);
-            this.chatsInFlight--;
-            this.turn = undefined;
-            turn?.end();
-            this.emit("chat.done", {}); // exactly once per chat.send: after the last reply, an error, or chat.abort
-          });
+        void this.queueChat((prep.send ?? p.text) || "See the attached image.", p.thinking === true, imageParts);
         return { ok: true };
       });
       case "chat.abort":
-        if (this.turn) this.chatFilePilot?.cancelRun(this.turn.id);
-        try { this.agent?.abort?.(); } catch { /* ignore */ }
-        this.denyPending("text");
+        this.abortChat();
         return { ok: true };
       case "workspace.get":
         return this.workspace.info();
@@ -1121,6 +1151,12 @@ export class Rpc {
                 this.recordVoiceTranscript(role, text);
                 this.emit("voice.transcript", { text, role });
               },
+              onChatRequest: async (request, signal) => {
+                if (gen !== this.voiceGen || signal.aborted || !current()) throw new Error("Voice cancelled");
+                if (this.chatsInFlight) return "Chat is already working. Wait for it to finish.";
+                const result = await this.queueChat(request, this.voiceThinking, [], { gen, signal });
+                return redactSecrets(result || "No result was returned.").slice(0, 8000);
+              },
               onTurnComplete: () => { if (gen === this.voiceGen) this.emit("voice.turnComplete", {}); },
               onInterrupted: () => { if (gen === this.voiceGen) this.emit("voice.interrupted", {}); },
               onToolStatus: (name, status) => {
@@ -1159,6 +1195,9 @@ export class Rpc {
         }
         return { ok: true };
       }
+      case "voice.thinking":
+        this.voiceThinking = p.enabled;
+        return { ok: true };
       case "voice.audioEnd":
         this.voice?.endAudio?.();
         return { ok: !!this.voice };

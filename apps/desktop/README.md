@@ -205,7 +205,9 @@ Desktop UI: the **Extensions** sidebar page has three tabs, Skills (`skills.*`),
 | `activity.list` | `{}` | ring buffer (200), oldest first: `[{ts,kind:"tool"\|"task"\|"voice"\|"error"\|"session",title,status}]`; tool args are summarised and redacted (file contents never included). Event `activity {item}` for each new item. |
 
 ### Voice
-`voice.start`, `voice.audio {pcmBase64}`, `voice.text {text}`, `voice.stop`, with events `voice.audio`, `voice.transcript`, `voice.interrupted`, `voice.reconnect`, `voice.closed`. `client.gone` denies everything pending.
+The desktop requests `maya_chat` at Live setup. Maya routes spoken tool requests through the current chat agent, with its workspace, integrations, plan or editing mode, and permission cards. Approve or deny on screen. Ordinary speech cannot grant permissions. If a connected app is unavailable, check Settings. Typed attachments, @ mentions and slash commands still use the desktop chat path while the mic is active.
+
+Use `voice.start`, `voice.audio {pcmBase64}`, `voice.audioEnd`, `voice.text {text}`, `voice.thinking {enabled}` and `voice.stop`. Events include `voice.audio`, `voice.transcript`, `voice.interrupted`, `voice.work`, `voice.turnComplete` and `voice.closed`. A Live turn boundary may precede the spoken tool result. Desktop work finishes with `chat.done`. Disconnecting cancels pending approvals.
 
 The text agent, task agents and the voice session share one tool-registry builder (`sidecar/registry.ts`): fs, office, gmail, github, notion, decide, ask_user, rag (search_codebase etc.), spawn_agent. The system prompt includes `loadProjectInstructions(cwd)` and `DECISION_GUIDANCE`.
 

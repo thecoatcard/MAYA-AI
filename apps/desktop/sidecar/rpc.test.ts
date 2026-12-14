@@ -20,6 +20,37 @@ describe("Rpc", () => {
     await new Promise((r) => setTimeout(r, 0));
     expect(s.events).toContainEqual({ event: "text", data: { text: "echo hi", turnId: expect.any(String) } });
   });
+  it("runs Live requests on the same chat agent with thinking and normal approval controls", async () => {
+    const events: any[] = [];
+    let voice!: Parameters<Deps["startVoice"]>[0];
+    const makeAgent = vi.fn((h: Parameters<Deps["makeAgent"]>[0]) => ({
+      async send(text: string, opts?: { thinking?: boolean }) {
+        if (text === "hello") return "hi";
+        expect(opts?.thinking).toBe(true);
+        const answer = await h.ask({ name: "composio_execute", risk: "external" }, { action: "read mail" });
+        return answer === "allow" ? "Approved" : "Denied";
+      },
+    }));
+    const rpc = new Rpc({
+      makeAgent,
+      startVoice: async h => { voice = h; return { sendAudio() {}, sendText() {}, close() {} }; },
+    }, (event, data) => events.push({ event, data }));
+    await rpc.handle({ method: "chat.send", params: { text: "hello" } });
+    await vi.waitFor(() => expect(events.some(e => e.event === "chat.done")).toBe(true));
+    await rpc.handle({ method: "voice.start" });
+    await rpc.handle({ method: "voice.thinking", params: { enabled: true } });
+    const controller = new AbortController();
+    const work = voice.events.onChatRequest!("Check mail", controller.signal);
+    await vi.waitFor(() => expect(events.some(e => e.event === "permission.request")).toBe(true));
+    const card = events.find(e => e.event === "permission.request");
+    expect(makeAgent).toHaveBeenCalledOnce();
+    expect(events.some(e => e.event === "voice.work")).toBe(true);
+    await rpc.handle({ method: "permission.reply", params: { id: card.data.id, decision: "deny" } });
+    expect(await work).toBe("Denied");
+    await rpc.handle({ method: "voice.stop" });
+    await expect(voice.events.onChatRequest!("late", controller.signal)).rejects.toThrow("cancelled");
+  });
+
   it("voice lifecycle and audio base64", async () => {
     const s = setup();
     await s.rpc.handle({ id: 1, method: "voice.start" });

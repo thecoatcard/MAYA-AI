@@ -87,6 +87,55 @@ describe("Coatcard native Live client", () => {
     expect(s.ws.close).toHaveBeenCalledOnce();
   });
 
+  it("opts into desktop chat and returns only one result for each authorized call", async () => {
+    const s = setup();
+    const chat = vi.fn(async (_request: string, _signal: AbortSignal) => "No connected inbox.");
+    const opening = startCoatcardLive({ ...s.args, events: { ...s.events, onChatRequest: chat } });
+    await vi.waitFor(() => expect(s.socket).toHaveBeenCalledOnce());
+    expect(JSON.parse(String(s.fetch.mock.calls[0][1]?.body)).tools).toEqual(["maya_chat"]);
+    const call = { type: "tool_call", call_id: "id-1", name: "maya_chat", args: { request: "Check my mail" } };
+    s.ws.frame(JSON.stringify(call));
+    expect(chat).not.toHaveBeenCalled();
+    s.ws.dispatchEvent(new Event("open"));
+    s.ws.frame(JSON.stringify({ type: "ready", session_id: ticket.session_id }));
+    const session = await opening;
+    s.ws.frame(JSON.stringify({ ...call, name: "composio_execute" }));
+    s.ws.frame(JSON.stringify(call));
+    s.ws.frame(JSON.stringify(call));
+    await vi.waitFor(() => expect(s.ws.send).toHaveBeenCalledTimes(2));
+    expect(chat).toHaveBeenCalledExactlyOnceWith("Check my mail", expect.any(AbortSignal));
+    expect(JSON.parse(s.ws.send.mock.calls[1][0])).toEqual({
+      type: "tool_result", call_id: "id-1", name: "maya_chat", response: { result: "No connected inbox." },
+    });
+    s.ws.frame(JSON.stringify({ ...call, call_id: "bad", args: { request: "mail", approve: true } }));
+    expect(chat).toHaveBeenCalledOnce();
+    expect(JSON.parse(s.ws.send.mock.calls[2][0]).response.error).toBeTruthy();
+    session.close();
+  });
+
+  it("cancels desktop work on provider cancellation and disconnect and suppresses late results", async () => {
+    const s = setup();
+    const signals: AbortSignal[] = [];
+    const onChatRequest = (_: string, signal: AbortSignal) => new Promise<string>(resolve => {
+      signals.push(signal);
+      signal.addEventListener("abort", () => resolve("late"));
+    });
+    const opening = startCoatcardLive({ ...s.args, events: { ...s.events, onChatRequest } });
+    await vi.waitFor(() => expect(s.socket).toHaveBeenCalledOnce());
+    s.ws.dispatchEvent(new Event("open"));
+    s.ws.frame(JSON.stringify({ type: "ready", session_id: ticket.session_id }));
+    const session = await opening;
+    for (const call_id of ["one", "two"]) s.ws.frame(JSON.stringify({
+      type: "tool_call", call_id, name: "maya_chat", args: { request: "help" },
+    }));
+    s.ws.frame(JSON.stringify({ type: "tool_cancel", call_ids: ["one"] }));
+    expect(signals.map(s => s.aborted)).toEqual([true, false]);
+    session.close();
+    await Promise.resolve();
+    expect(signals.map(s => s.aborted)).toEqual([true, true]);
+    expect(s.ws.send).toHaveBeenCalledOnce();
+  });
+
   it("fails closed on origin changes, HTTP denial, redirects and untrusted ticket paths", async () => {
     const s = setup();
     await expect(startCoatcardLive({ ...s.args, baseUrl: "https://example.invalid" })).rejects.toThrow("approved");
