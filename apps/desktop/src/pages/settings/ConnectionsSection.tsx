@@ -451,7 +451,7 @@ export function ConnectionsSection() {
         {d.sec?.corrupt && <Banner tone="error" title="The saved keys file could not be read.">Nothing was loaded. Clear a service below to start fresh.</Banner>}
       </Group>
       <InstagramSection />
-      <ComposioSection />
+      <ComposioSection nativeConnections={d.conns.data} mailProvider={d.sec?.services.mail?.provider} />
       <RequestStatus r={d.conns} what="connections" />
       {d.conns.data && (
         <div className="set-conns">
