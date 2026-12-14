@@ -7,7 +7,7 @@ import type { IndexResult } from "./indexer.js";
 import { loadSession, markSeen, saveSession, wasSeen, type SessionState } from "./session.js";
 
 export interface RagToolsOptions {
-  /** Provides the embedder (null = keyword-only). Default: embedderFromEnv() (COATCARD_EMBED_PROVIDER auto|local|gemini|none). Called lazily, once. */
+  /** Provides the embedder (null = keyword-only). Default: embedderFromEnv() (COATCARD_EMBED_PROVIDER aimagic|none). Reads the current account for each operation. */
   embedderFactory?: () => Embedder | null;
   /** Max time a tool call waits for indexing before answering with what exists (default 12s). */
   budgetMs?: number;
@@ -53,8 +53,7 @@ export function ragTools(opts: RagToolsOptions = {}): Tool[] {
   const budget = opts.budgetMs ?? 12_000;
   const staleMs = opts.staleMs ?? 30_000;
   const isOn = opts.enabled ?? ragOn;
-  let embedder: Embedder | null | undefined;
-  const getEmbedder = () => (embedder === undefined ? (embedder = (opts.embedderFactory ?? (() => embedderFromEnv()))()) : embedder);
+  const getEmbedder = opts.embedderFactory ?? (() => embedderFromEnv());
 
   const sessionId = (ctx: ToolContext): string | undefined => {
     const c = (ctx as any).sessionId;
@@ -88,7 +87,7 @@ export function ragTools(opts: RagToolsOptions = {}): Tool[] {
     if (r.cancelled) return "indexing was cancelled; results may be partial";
     const parts: string[] = [];
     if (first || r.filesChanged || r.filesRemoved) parts.push(`indexed ${r.filesTotal} files, ${k(r.chunks)} chunks${first ? "" : ` (${r.filesChanged} updated, ${r.filesRemoved} removed)`} in ${(r.ms / 1000).toFixed(1)}s`);
-    if (r.embedError) parts.push(`embeddings incomplete (${r.pending} chunks pending)`);
+    if (r.embedError) parts.push(`embeddings incomplete (${r.pending} chunks pending)${r.embedNotice ? ": " + r.embedNotice : ""}`);
     else if (r.pending) parts.push(`${r.pending} chunks still awaiting embeddings`);
     return parts.length ? parts.join("; ") : undefined;
   }
@@ -172,7 +171,7 @@ export function ragTools(opts: RagToolsOptions = {}): Tool[] {
         `last updated: ${s.updatedAt ? new Date(s.updatedAt).toISOString() : "never"}`,
         `session scope: ${sess ? `${sess.id}, search ${sess.enabled ? "on" : "off"}, ${seenFiles} files already retrieved` : "none (stateless); the index is shared by all sessions of this workspace"}`,
         ws.last?.indexError ? "last problem: indexing failed" : ws.last?.refused ? `last problem: ${ws.last.refused}` : "",
-        ws.last?.embedError ? "last embedding problem: embeddings incomplete" : "",
+        ws.last?.embedError ? `last embedding problem: ${ws.last.embedNotice ?? "embeddings incomplete"}` : "",
       ].filter(Boolean).join("\n");
     },
   };
@@ -199,7 +198,7 @@ export function ragTools(opts: RagToolsOptions = {}): Tool[] {
     name: "reindex",
     description:
       "Refresh the codebase search index. Normally automatic (changed files are detected on search); call only after large external changes or if results look stale. " +
-      "full=true rebuilds from scratch (and lifts the too-many-files safety limit). Writes only under .coatcard/rag.",
+      "full=true explicitly rebuilds and is required when the embedding space changes. An incompatible index is preserved until replacement succeeds. Writes only under .coatcard/rag.",
     risk: "write",
     schema: z.object({ full: z.boolean().optional() }),
     async run(a, { cwd, signal }) {

@@ -257,7 +257,7 @@ const schemas = {
   "agents.workerPolicy": empty,
   "project.info": z.object({ refresh: z.boolean().optional() }),
   "rag.status": empty,
-  "rag.reindex": empty,
+  "rag.reindex": z.object({ full: z.boolean().optional() }),
   "permission.preview": z.object({ id: z.string().min(1).max(100), patch: patchSchema }),
   "permission.reply": z.object({
     id: z.string().min(1).max(100),
@@ -1198,7 +1198,7 @@ export class Rpc {
       case "rag.status":
         return this.rag.status(cwd);
       case "rag.reindex":
-        return this.rag.reindex(cwd);
+        return this.rag.reindex(cwd, p.full === true);
       case "permission.preview": {
         const r = this.pending.get(p.id);
         if (!r) throw new Error("unknown permission id");

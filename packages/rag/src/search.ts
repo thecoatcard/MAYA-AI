@@ -1,5 +1,5 @@
 import { ftsQuery } from "./chunk.js";
-import { prepareEmbedder, spaceId, validVector, type Embedder } from "./embed.js";
+import { EmbedUnavailableError, LEGACY_INDEX_NOTICE, prepareEmbedder, spaceId, validVector, type Embedder } from "./embed.js";
 import { globToRegex } from "./ignore.js";
 import type { RagStore } from "./store.js";
 
@@ -29,14 +29,14 @@ export async function hybridSearch(store: RagStore, embedder: Embedder | null, o
     try {
       const backend = await prepareEmbedder(embedder, st.model ?? undefined);
       o.signal?.throwIfAborted();
-      if (st.model !== spaceId(backend)) throw new Error("embedding model differs from the index");
+      if (st.model !== spaceId(backend)) throw new EmbedUnavailableError(LEGACY_INDEX_NOTICE);
       const [vector] = await backend.embed([o.query], "query", o.signal);
-      if (!validVector(vector, st.dim ?? 0)) throw new Error("query embedding has invalid values or a different dimension from the index");
+      if (!validVector(vector, st.dim ?? 0)) throw new EmbedUnavailableError(LEGACY_INDEX_NOTICE);
       q = vector;
       querySpace = `${st.model}|${st.dim}`;
-    } catch {
+    } catch (error) {
       o.signal?.throwIfAborted();
-      note = "semantic search unavailable; keyword-only";
+      note = error instanceof EmbedUnavailableError ? error.message + " (keyword-only)" : "semantic search unavailable; keyword-only";
     }
   } else if (!embedder) note = "semantic search disabled; keyword-only";
   else note = "no embeddings yet; keyword-only";

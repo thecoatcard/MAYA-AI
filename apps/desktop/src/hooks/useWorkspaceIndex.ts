@@ -70,12 +70,12 @@ export function watchWorkspaceIndex(tp: Transport, cwd: string, update: (view: I
     }
   };
 
-  const reindex = async () => {
+  const reindex = async (full = false) => {
     if (!active || !canReindex(view)) return;
     publish({ reindexing: true, reindexError: undefined });
     const revision = eventRevision;
     try {
-      const result = await tp.request<IndexStatus>("rag.reindex", {});
+      const result = await tp.request<IndexStatus>("rag.reindex", full ? { full: true } : {});
       if (!active) return;
       if (result?.cwd !== cwd) publish({ status: undefined, statusError: mismatch });
       else if (revision === eventRevision) accept(result);
@@ -108,6 +108,6 @@ export function useWorkspaceIndex(cwd: string) {
   return {
     ...view,
     refresh: () => void controls.current?.refresh(),
-    reindex: () => void controls.current?.reindex(),
+    reindex: (full = false) => void controls.current?.reindex(full),
   };
 }

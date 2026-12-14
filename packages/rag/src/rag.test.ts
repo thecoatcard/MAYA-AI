@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chunkText, closeWorkspaces, ftsQuery, geminiEmbedder, getWorkspace, hybridSearch, loadSession, ragTools, RagStore, runIndex, startIndex, autoIndex, walk, normalize, type Embedder } from "./index.js";
+import { chunkText, closeWorkspaces, ftsQuery, getWorkspace, hybridSearch, loadSession, ragTools, RagStore, runIndex, startIndex, autoIndex, walk, normalize, type Embedder } from "./index.js";
 
 const SYN: Record<string, string> = { login: "auth", signin: "auth", authenticate: "auth", credentials: "auth", password: "auth", logon: "auth", remove: "del", delete: "del", erase: "del" };
 function vecOf(text: string, dim = 64): Float32Array {
@@ -71,7 +71,7 @@ describe("index and search regressions", () => {
     expect((await idx(fake())).r.filesChanged).toBe(1);
     const original = ws.store.stats();
     const alternate = { ...fake(), model: "other" };
-    expect((await idx(alternate, { maxFiles: 0 })).r.refused).toBeTruthy();
+    expect((await idx(fake(), { maxFiles: 0 })).r.refused).toBeTruthy();
     expect((await idx(alternate, { full: true, signal: AbortSignal.abort() })).r.cancelled).toBe(true);
     expect(alternate.calls).toBe(0);
     expect(ws.store.stats()).toEqual(original);
@@ -129,7 +129,7 @@ describe("index and search regressions", () => {
     try {
       await entered.promise;
       w("a.ts", "unrelated");
-      await idx({ ...fake(), model: "other" });
+      await idx({ ...fake(), model: "other" }, { full: true });
       release.resolve();
       expect(await query).toMatchObject({ mode: "keyword", hits: [], note: expect.stringContaining("space changed") });
     } finally { release.resolve(); await query; }
@@ -181,7 +181,7 @@ describe("index and search regressions", () => {
     expect(queryFailure).not.toContain("external-instruction");
     expect(queryFailure.match(/<\/untrusted_codebase>/g)).toHaveLength(1);
     expect(await reindex!.run({ full: true }, ctx)).toContain("embeddings incomplete");
-    expect(await status!.run({}, ctx)).toContain("last embedding problem: embeddings incomplete");
+    expect(await status!.run({}, ctx)).toContain("the existing index was preserved");
     expect(await status!.run({}, ctx)).not.toContain(marker);
   });
 
@@ -463,36 +463,6 @@ describe("degradation and cancellation", () => {
     const seen: any[] = [];
     await idx(fake(), { onProgress: (p: any) => seen.push(p) });
     expect(seen.at(-1)).toMatchObject({ phase: "done", filesDone: 30, filesTotal: 30 });
-  });
-});
-
-describe("gemini embedder failover", () => {
-  it("rotates keys on 429/5xx, cools them down, and redacts keys in errors", async () => {
-    const used: string[] = [];
-    let t = 0;
-    const e = geminiEmbedder({
-      keys: ["AIzaKEY_ONE_aaaaaaaaaaaaaaaaaaaa", "AIzaKEY_TWO_bbbbbbbbbbbbbbbbbbbb", "AIzaKEY_THREE_cccccccccccccccccc"],
-      now: () => t, sleep: async (ms) => { t += ms; },
-      call: async (key, r) => {
-        used.push(key.slice(0, 11));
-        if (key.includes("ONE")) throw Object.assign(new Error("RESOURCE_EXHAUSTED"), { status: 429 });
-        if (key.includes("TWO")) throw Object.assign(new Error("boom 503 " + key), { status: 503 });
-        return r.texts.map(() => Array(r.dim).fill(1));
-      },
-    });
-    const out = await e.embed(["x"], "doc");
-    expect(out[0]!.length).toBe(768);
-    expect(used).toEqual(["AIzaKEY_ONE", "AIzaKEY_TWO", "AIzaKEY_THR"]);
-    used.length = 0;
-    await e.embed(["y"], "query");
-    expect(used).toEqual(["AIzaKEY_THR"]); // first two are cooling
-  });
-  it("throws EmbedUnavailableError when every key is cooling beyond maxWait, with no key leakage", async () => {
-    const key = "AIzaKEY_ONE_aaaaaaaaaaaaaaaaaaaa";
-    const e = geminiEmbedder({ keys: [key], now: () => 0, sleep: async () => {}, maxWaitMs: 1000, call: async () => { throw Object.assign(new Error("429 " + key), { status: 429 }); } });
-    const err = await e.embed(["x"], "doc").catch((x) => x);
-    expect(err.name).toBe("EmbedUnavailableError");
-    expect(err.message).not.toContain(key);
   });
 });
 

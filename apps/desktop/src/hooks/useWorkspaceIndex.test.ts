@@ -107,3 +107,17 @@ describe("workspace index RPC integration", () => {
     older.index.dispose();
   });
 });
+
+it("requests a full rebuild only through the explicit action and surfaces failure", async () => {
+  const s = setup();
+  const notice = "The existing index is incompatible. Rebuild it to enable semantic search.";
+  await s.result(0, "idle", { mode: "lexical", message: notice });
+  expect(s.view.status?.message).toBe(notice);
+  const pending = s.index.reindex(true);
+  expect(s.requests[1]).toMatchObject({ method: "rag.reindex", params: { full: true } });
+  s.event("idle", { mode: "lexical", message: "AI Magic Backend is unavailable." });
+  await s.result(1, "indexing");
+  await pending;
+  expect(s.view.status).toMatchObject({ mode: "lexical", message: "AI Magic Backend is unavailable." });
+  s.index.dispose();
+});

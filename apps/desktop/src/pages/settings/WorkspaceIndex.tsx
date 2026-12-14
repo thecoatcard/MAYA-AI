@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { canReindex, useWorkspaceIndex } from "../../hooks/useWorkspaceIndex.js";
 import { Group } from "./ui.js";
 
@@ -21,6 +22,7 @@ export function WorkspaceIndex({ cwd, changing }: { cwd?: string; changing: bool
 
 function IndexDetails({ cwd }: { cwd: string }) {
   const view = useWorkspaceIndex(cwd);
+  const [confirmRebuild, setConfirmRebuild] = useState(false);
   const { status, loading, statusUnsupported, reindexing, reindexUnsupported } = view;
   const label = loading ? "Checking index status…" : statusUnsupported ? "Index status is unavailable on this backend"
     : !status ? "Could not read index status"
@@ -57,9 +59,20 @@ function IndexDetails({ cwd }: { cwd: string }) {
       )}
       {status && status.state !== "disabled" && !reindexUnsupported && (
         <div className="set-actions">
-          <button type="button" className="btn small" disabled={!canReindex(view)} onClick={view.reindex}>
+          <button type="button" className="btn small" disabled={!canReindex(view)} onClick={() => view.reindex()}>
             {reindexing ? "Requesting reindex…" : "Reindex workspace"}
           </button>
+          {!confirmRebuild && <button type="button" className="btn small" disabled={!canReindex(view)} onClick={() => setConfirmRebuild(true)}>
+            Rebuild semantic index
+          </button>}
+          {confirmRebuild && <div role="group" aria-label="Confirm semantic index rebuild">
+            <p>Eligible workspace text will be sent to AI Magic Backend for embeddings. If the rebuild fails, the existing index is kept.</p>
+            <button type="button" className="btn small" disabled={!canReindex(view)} onClick={() => {
+              setConfirmRebuild(false);
+              view.reindex(true);
+            }}>Confirm rebuild</button>
+            <button type="button" className="btn small" onClick={() => setConfirmRebuild(false)}>Cancel</button>
+          </div>}
         </div>
       )}
     </>

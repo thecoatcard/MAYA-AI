@@ -1,12 +1,12 @@
-import { createHash } from "node:crypto";
-import { readdir, readFile, lstat } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { readdir, readFile, lstat, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { realpathSync } from "node:fs";
 import { redactSecrets } from "@coatcard/core";
 import { chunkText } from "./chunk.js";
-import { EmbedUnavailableError, prepareEmbedder, spaceId, validVector, type Embedder } from "./embed.js";
+import { EmbedUnavailableError, LEGACY_INDEX_NOTICE, prepareEmbedder, spaceId, validVector, type Embedder } from "./embed.js";
 import { IGNORED_DIRS, IgnoreStack, MAX_DATA_BYTES, MAX_FILE_BYTES, builtinIgnoredFile, isDataLanguage, languageOf } from "./ignore.js";
-import type { RagStore, NewChunk } from "./store.js";
+import { RagStore, type NewChunk } from "./store.js";
 
 export interface Progress { phase: "scan" | "embed" | "done"; filesDone: number; filesTotal: number; chunks: number; embedded: number }
 
@@ -33,6 +33,8 @@ export interface IndexResult {
   pending: number;
   /** Set when embedding stopped early (search degrades to keyword-only for the pending chunks). */
   embedError?: string;
+  /** App-authored, user-facing diagnostic. */
+  embedNotice?: string;
   /** Set by startIndex when the scan or index storage operation fails. */
   indexError?: string;
   cancelled: boolean;
@@ -112,10 +114,61 @@ export async function runIndex(cwd: string, store: RagStore, embedder: Embedder 
   const key = process.platform === "win32" ? path.toLowerCase() : path;
   const previous = indexRuns.get(key);
   const run = (previous ? previous.catch(() => undefined) : Promise.resolve())
-    .then(() => indexWorkspace(cwd, store, embedder, o))
+    .then(() => indexWithMigration(cwd, store, embedder, o))
     .finally(() => { if (indexRuns.get(key) === run) indexRuns.delete(key); });
   indexRuns.set(key, run);
   return run;
+}
+
+async function indexWithMigration(cwd: string, store: RagStore, embedder: Embedder | null, o: IndexOptions): Promise<IndexResult> {
+  scopePaths(o.roots); // Reject invalid scopes even when a legacy store is deliberately left alone.
+  const previous = store.getMeta("space");
+  const initial = store.stats();
+  if (o.signal?.aborted) return { filesTotal: initial.files, filesChanged: 0, filesRemoved: 0, chunks: initial.chunks, embedded: 0, pending: initial.chunks - initial.embedded, cancelled: true, ms: 0 };
+  if (!previous && !initial.embedded && (!o.full || o.roots?.length || !initial.files || !embedder)) return indexWorkspace(cwd, store, embedder, o);
+  const t0 = Date.now();
+  const unchanged = (message: string, notice = message): IndexResult => ({
+    filesTotal: initial.files, filesChanged: 0, filesRemoved: 0, chunks: initial.chunks, embedded: 0,
+    pending: initial.chunks, embedError: message, embedNotice: notice || undefined, cancelled: !!o.signal?.aborted, ms: Date.now() - t0,
+  });
+  if (!embedder) return unchanged("Semantic indexing is disabled. Stored vectors were preserved; keyword-only search is active.");
+  let backend: Embedder;
+  try {
+    backend = await prepareEmbedder(embedder, initial.model ?? undefined);
+    if ((!previous || initial.model !== spaceId(backend)) && (!o.full || o.roots?.length)) return unchanged(LEGACY_INDEX_NOTICE);
+    if (!backend.dim) {
+      const [probe] = await backend.embed(["embedding dimension check"], "query", o.signal);
+      if (!validVector(probe, backend.dim)) throw new EmbedUnavailableError("AI Magic Backend embedding dimension could not be verified.");
+    }
+    o.signal?.throwIfAborted();
+  } catch (error) {
+    return unchanged(redactSecrets(error instanceof Error ? error.message : String(error)), error instanceof EmbedUnavailableError ? error.message : "");
+  }
+  const target = spaceId(backend) + "|" + backend.dim;
+  if (!o.full && previous === target) return indexWorkspace(cwd, store, backend, o);
+  if (!o.full || o.roots?.length) return unchanged(previous !== target ? LEGACY_INDEX_NOTICE : "Full reindex requires the whole workspace. The existing index was preserved.");
+
+  // Build away from the live database. The legacy store stays usable for lexical search until every new vector is ready.
+  const version = store.version();
+  const staged = new RagStore(cwd, "index-migration-" + randomUUID() + ".sqlite");
+  try {
+    const next = await indexWorkspace(cwd, staged, backend, o);
+    if (next.cancelled || next.refused || next.embedError || next.indexError || next.pending || staged.getMeta("space") !== target) {
+      return unchanged(next.embedError ?? next.indexError ?? next.refused ?? "Replacement index was not fully built.", next.embedNotice ?? "Replacement was not fully built; the existing index was preserved.");
+    }
+    o.signal?.throwIfAborted();
+    staged.close();
+    store.replaceFrom(staged.path, version, previous);
+    return next;
+  } catch (error) {
+    return unchanged(redactSecrets(error instanceof Error ? error.message : String(error)), error instanceof EmbedUnavailableError ? error.message : "");
+  } finally {
+    staged.close();
+    // Only remove known, uniquely named files created by this attempt, not prior indexes or directories.
+    for (const file of [staged.path, staged.path + "-wal", staged.path + "-shm", staged.path + "-journal"]) {
+      try { const item = await lstat(file); if (item.isFile() && item.nlink === 1) await unlink(file); } catch { /* unused staging file */ }
+    }
+  }
 }
 
 async function indexWorkspace(cwd: string, store: RagStore, embedder: Embedder | null, o: IndexOptions): Promise<IndexResult> {
@@ -185,6 +238,7 @@ async function indexWorkspace(cwd: string, store: RagStore, embedder: Embedder |
 
   // ---- embedding phase: chunks with no vector yet ----
   let embedError: string | undefined;
+  let embedNotice: string | undefined;
   let active: Embedder | undefined;
   if (embedder && !signal?.aborted && store.stats().chunks) {
     try {
@@ -196,7 +250,10 @@ async function indexWorkspace(cwd: string, store: RagStore, embedder: Embedder |
       }
       active = backend;
     } catch (e) {
-      if (!signal?.aborted) embedError = redactSecrets(e instanceof Error ? e.message : String(e));
+      if (!signal?.aborted) {
+        embedError = redactSecrets(e instanceof Error ? e.message : String(e));
+        if (e instanceof EmbedUnavailableError) embedNotice = e.message;
+      }
     }
   }
   let embedded = 0;
@@ -226,6 +283,7 @@ async function indexWorkspace(cwd: string, store: RagStore, embedder: Embedder |
           if (signal?.aborted) return;
           stop = true;
           embedError = redactSecrets(e instanceof Error ? e.message : String(e));
+          if (e instanceof EmbedUnavailableError) embedNotice = e.message;
           return;
         } finally {
           rows.forEach((r) => claimed.delete(r.id));
@@ -246,7 +304,7 @@ async function indexWorkspace(cwd: string, store: RagStore, embedder: Embedder |
   prog("done", done, cands.length, embedded);
   return {
     filesTotal: st.files, filesChanged: changed, filesRemoved: removed, chunks: st.chunks, embedded,
-    pending: st.chunks - st.embedded, embedError, cancelled: !!signal?.aborted, ms: Date.now() - t0,
+    pending: st.chunks - st.embedded, embedError, embedNotice, cancelled: !!signal?.aborted, ms: Date.now() - t0,
   };
 }
 
