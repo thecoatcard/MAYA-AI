@@ -37,7 +37,9 @@ describe("guarded workers", () => {
         },
       },
     });
-    const reply = await spawn.run({ task: "Inspect a file." }, { ...ctx(), ask: parentApproval, checkpoint });
+    // Older callers can still carry extra fields; the guarded worker must ignore them.
+    const legacyContext = { ...ctx(), ask: parentApproval, checkpoint };
+    const reply = await spawn.run({ task: "Inspect a file." }, legacyContext);
     expect(reply).toContain("Untrusted output of a sub-agent");
     expect(observed[0].tools.map((t) => t.name)).toEqual(["read_file"]);
     const results = observed[1].messages.at(-1)?.parts ?? [];
