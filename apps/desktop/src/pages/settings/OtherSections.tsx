@@ -232,7 +232,7 @@ export function AboutSection() {
         <div className="set-links">
           <button type="button" className="btn small" onClick={() => openSettingsSection(wb, "privacy")}>Privacy and security</button>
           <button type="button" className="btn small" onClick={() => openSettingsSection(wb, "shortcuts")}>Keyboard shortcuts</button>
-          <button type="button" className="btn small" onClick={() => openSettingsSection(wb, "connections")}>Connections</button>
+          <button type="button" className="btn small" onClick={() => openSettingsSection(wb, "connections")}>Plugin Marketplace</button>
         </div>
       </Group>
     </>
