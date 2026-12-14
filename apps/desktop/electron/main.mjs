@@ -107,7 +107,7 @@ function spawnSidecar() {
     const wasCurrent = child === c;
     if (wasCurrent) child = null;
     if (quitting || (isDurablePilotLaunch && !wasCurrent)) return;
-    if (isDurablePilotLaunch) emitLine(JSON.stringify({ event: "sidecar.disconnected", data: {} }));
+    if (wasCurrent) emitLine(JSON.stringify({ event: "sidecar.disconnected", data: {} }));
     emitError(`sidecar exited (${sig ?? code})`);
     if (restarts++ < 3) setTimeout(() => !quitting && spawnSidecar(), 500);
     else emitError("sidecar restart limit reached; restart the app");

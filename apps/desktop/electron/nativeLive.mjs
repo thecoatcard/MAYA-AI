@@ -105,6 +105,7 @@ export function nativeLiveController({ auth, vault, confirm, deliver, platform, 
   }
   async function nativeStatus(s, device) {
     const res = await request(s.origin, "/v1/ai/status", device.accessToken);
+    if (res.status === 401 && same(s)) return "expired";
     const body = res.ok ? await res.json() : null;
     return body?.product === "coatcard" && body.capabilities?.live === true && same(s);
   }
@@ -153,7 +154,9 @@ export function nativeLiveController({ auth, vault, confirm, deliver, platform, 
         if (!vault.available()) return { ok: false, error: SECURE };
         let device = vault.load();
         if (device?.account !== session.account) return { ok: false, error: NEEDS_SETUP };
-        if (device.expiresAt <= now() + 30_000) {
+        // Cover a ten-minute call plus setup time with the 15-minute token.
+        const status = device.expiresAt <= now() + 11 * 60_000 ? "expired" : await nativeStatus(session, device);
+        if (status === "expired") {
           if (!(await available(session))) return { ok: false, error: UNAVAILABLE };
           // Remove the old rotation token before sending. An uncertain reply must not retry a consumed token.
           vault.clear();
@@ -164,8 +167,8 @@ export function nativeLiveController({ auth, vault, confirm, deliver, platform, 
           device = nativeSession(await res.json(), session.account, device.installationId);
           if (!same(session)) return { ok: false, error: SIGN_IN };
           vault.save(device);
-        }
-        if (!(await nativeStatus(session, device))) return { ok: false, error: UNAVAILABLE };
+          if (await nativeStatus(session, device) !== true) return { ok: false, error: UNAVAILABLE };
+        } else if (!status) return { ok: false, error: UNAVAILABLE };
         await deliver({ installationId: device.installationId, accessToken: device.accessToken });
         if (!same(session)) {
           await deliver(null);

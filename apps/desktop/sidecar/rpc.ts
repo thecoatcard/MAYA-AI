@@ -54,12 +54,13 @@ export type AskFn = (tool: ToolLike, args: unknown, preview?: unknown, info?: As
 export interface VoiceEventsLike {
   onAudio(pcm: Uint8Array): void;
   onText(text: string, role: "user" | "model"): void;
+  onTurnComplete?(): void;
   onInterrupted(): void;
   onToolStatus?(name: string, status: "run" | "denied" | "error" | "done"): void;
   onReconnect?(i: { from: string; to: string; reason: string }): void;
   onClose(reason: string): void;
 }
-export interface VoiceSessionLike { sendAudio(p: Uint8Array): void; sendText(t: string): void; close(): void }
+export interface VoiceSessionLike { endAudio?(): void; sendAudio(p: Uint8Array): void; sendText(t: string): void; close(): void }
 export type DeltaLike = { type: "text"; text: string } | { type: "thought"; text: string } | { type: "reset" };
 export interface TextAgentLike {
   send(text: string, opts?: { thinking?: boolean; images?: ImagePart[] }): Promise<string>;
@@ -240,6 +241,7 @@ const schemas = {
   "activity.list": empty,
   "settings.get": empty,
   "voice.start": z.object({}).passthrough(),
+  "voice.audioEnd": z.object({}),
   "voice.audio": z.object({ pcmBase64: z.string().max(LIMITS.audioB64).regex(B64) }),
   "voice.text": z.object({ text: z.string().min(1).max(LIMITS.voiceText) }),
   "voice.stop": z.object({}).passthrough(),
@@ -1119,6 +1121,7 @@ export class Rpc {
                 this.recordVoiceTranscript(role, text);
                 this.emit("voice.transcript", { text, role });
               },
+              onTurnComplete: () => { if (gen === this.voiceGen) this.emit("voice.turnComplete", {}); },
               onInterrupted: () => { if (gen === this.voiceGen) this.emit("voice.interrupted", {}); },
               onToolStatus: (name, status) => {
                 if (gen !== this.voiceGen) return;
@@ -1133,6 +1136,7 @@ export class Rpc {
               },
               onClose: (reason) => {
                 if (gen !== this.voiceGen) return; // stale session
+                this.voiceGen++; // invalidate callbacks and a start resolving after close
                 this.voice = undefined;
                 void this.flushVoiceTranscript();
                 this.denyPending("voice");
@@ -1155,6 +1159,9 @@ export class Rpc {
         }
         return { ok: true };
       }
+      case "voice.audioEnd":
+        this.voice?.endAudio?.();
+        return { ok: !!this.voice };
       case "voice.audio":
         this.voice?.sendAudio(new Uint8Array(Buffer.from(p.pcmBase64, "base64")));
         return { ok: !!this.voice };

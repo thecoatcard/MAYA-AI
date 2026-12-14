@@ -21,7 +21,7 @@ function eligibleAgent(x: AgentInfo | undefined): x is AgentInfo {
   return eligible(x) && x.ceiling === "plan" && Array.isArray(x.tools) && x.tools.length > 0
     && x.tools.every((tool) => LOCAL_REVIEW_TOOLS.has(tool)) && !x.mcp?.length && !x.skills?.length;
 }
-function eligibleSkill(x: SkillInfo | undefined): x is SkillInfo {
+function eligibleSkill(x: SkillInfo | undefined): x is SkillInfo & Pick<HelperMatch, "scope"> {
   return eligible(x) && x.source === x.scope && x.userInvocable === true
     && !x.flags?.length && !x.unsupported?.length;
 }

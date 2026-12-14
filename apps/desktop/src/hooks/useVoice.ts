@@ -39,9 +39,15 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
   sim.current.talking = talking; sim.current.muted = muted;
 
   // One place decides whether mic audio flows.
-  useEffect(() => { audio.setOpen(micOpen({ talking, userMuted: muted, handsFree, pttHeld })); }, [audio, talking, muted, handsFree, pttHeld]);
+  useEffect(() => {
+    const open = live && micOpen({ talking, userMuted: muted, handsFree, pttHeld });
+    const wasOpen = !audio.muted;
+    audio.setOpen(open);
+    if (wasOpen && !open && live && !tp.mock) tp.call("voice.audioEnd", {});
+  }, [audio, tp, live, talking, muted, handsFree, pttHeld]);
 
   useEffect(() => tp.onEvent((ev, d) => {
+    if (!tp.mock && !liveRef.current && (!attempt.current || attempt.current.signal.aborted)) return;
     if (ev === "voice.audio") {
       setStatus("speaking");
       if (!tp.mock) void audio.enqueue(d.pcmBase64).catch(() => {
@@ -49,20 +55,21 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
       });
     }
     else if (ev === "voice.transcript") { if (tp.mock && d.role !== "user") sim.current.speakUntil = performance.now() + 2400; onT.current(d.role === "user" ? "user" : "model", String(d.text ?? "")); }
+    else if (ev === "voice.turnComplete") setStatus("listening");
     else if (ev === "voice.interrupted") { audio.flush(); setStatus("listening"); }
     else if (ev === "voice.reconnect") setStatus(`reconnecting ${d.from} -> ${d.to}`);
-    else if (ev === "voice.closed") {
+    else if (ev === "voice.closed" || ev === "sidecar.disconnected") {
       attempt.current?.abort();
       talkRequested.current = false; pttRequested.current = false;
       liveRef.current = false; handsFreeRef.current = false;
-      setLive(false); setTalking(false); setHandsFree(false); setMuted(false); setPttHeld(false); audio.stopMic(); audio.flush(); setStatus("disconnected");
+      setLive(false); setTalking(false); setHandsFree(false); setMuted(false); setPttHeld(false); audio.close(); setStatus("disconnected");
     }
   }), [tp, audio]);
 
   const stopSession = useCallback(() => {
     attempt.current?.abort();
     talkRequested.current = false; pttRequested.current = false;
-    tp.call("voice.stop"); audio.stopMic(); audio.flush();
+    tp.call("voice.stop"); audio.close();
     if (!tp.mock) void getAuthApi()?.liveCancel?.().catch(() => {});
     liveRef.current = false; handsFreeRef.current = false;
     setLive(false); setTalking(false); setHandsFree(false); setMuted(false); setPttHeld(false); setStatus("idle");

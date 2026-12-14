@@ -22,6 +22,8 @@ export interface Answer {
 }
 
 export interface ToolContext {
+  /** Report each produced path to hosts that index artifacts. */
+  reportArtifact?: (path: string) => void;
   cwd: string;
   signal?: AbortSignal;
   /** Ask the human a question and wait for the answer. Absent when nobody can answer (headless). Must resolve {cancelled:true} when abandoned. */

@@ -11,8 +11,8 @@ const email = "fixture@example.test";
 const token = "legacy-test-token-fixture";
 const access = "native-access-token-fixture";
 const refresh = "native-refresh-token-fixture";
-const registration = { product: "coatcard", installation_id: "device-fixture", access_token: access, refresh_token: refresh, access_expires_in: 600 };
-const saved = { account: email, installationId: registration.installation_id, accessToken: access, refreshToken: refresh, expiresAt: now + 600_000 };
+const registration = { product: "coatcard", installation_id: "device-fixture", access_token: access, refresh_token: refresh, access_expires_in: 900 };
+const saved = { account: email, installationId: registration.installation_id, accessToken: access, refreshToken: refresh, expiresAt: now + 900_000 };
 const response = (body: object, status = 200) => Response.json(body, { status });
 
 function setup(existing: typeof saved | null = null) {
@@ -116,8 +116,18 @@ describe("explicit Coatcard Live enrollment", () => {
     expect(s.vault.save).not.toHaveBeenCalled();
   });
 
+  it("recovers once when the gateway rejects a locally fresh access token", async () => {
+    const s = setup(saved);
+    s.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({}, 401))
+      .mockResolvedValueOnce(response({ available: true })).mockResolvedValueOnce(response(registration))
+      .mockResolvedValueOnce(response({ product: "coatcard", capabilities: { live: true } }));
+    expect(await s.live.prepare()).toEqual({ ok: true });
+    expect(s.vault.save).toHaveBeenCalledOnce();
+    expect(s.deliver).toHaveBeenCalledOnce();
+  });
+
   it("rotates an expiring native token once and persists the new installation pair before handoff", async () => {
-    const s = setup({ ...saved, expiresAt: now });
+    const s = setup({ ...saved, expiresAt: now + 5 * 60_000 });
     s.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({ available: true }))
       .mockResolvedValueOnce(response({ ...registration, access_token: "rotated-native-access-token", refresh_token: "rotated-native-refresh-token" }))
       .mockResolvedValueOnce(response({ product: "coatcard", capabilities: { live: true } }));
