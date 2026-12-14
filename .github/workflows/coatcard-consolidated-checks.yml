@@ -1,0 +1,65 @@
+name: Coatcard consolidated review checks (no release)
+on:
+  push:
+    branches: [review/coatcard-consolidated-checks]
+permissions:
+  contents: read
+jobs:
+  windows-package-smoke:
+    if: github.ref == 'refs/heads/review/coatcard-consolidated-checks'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Verify offline smoke isolation and same-volume staging
+        run: pnpm exec vitest run apps/desktop/scripts/offline-smoke-env.test.ts apps/desktop/scripts/windows-stage-root.test.ts
+      - name: Build and smoke-test local installer and uninstaller
+        run: pnpm --filter @coatcard/desktop package:win
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coatcard-consolidated-smoke-only
+          path: apps/desktop/release/*.exe
+          if-no-files-found: error
+          retention-days: 7
+  combined-checks:
+    if: github.ref == 'refs/heads/review/coatcard-consolidated-checks'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm exec vitest run apps/desktop/src apps/desktop/sidecar packages/core/src packages/models/src packages/voice/src packages/tools-agent/src packages/tools-fs/src --exclude packages/core/src/skills.test.ts
+      - run: pnpm exec tsc --noEmit
+      - run: pnpm exec tsc --noEmit -p apps/desktop/tsconfig.json
+      - run: pnpm --dir apps/desktop exec vite build
+      - name: Mocked browser feature checks
+        run: |
+          export CHROME_PATH="$(command -v google-chrome)"
+          test -n "$CHROME_PATH"
+          node apps/desktop/scripts/check-everyday-starters.mjs
+          node apps/desktop/scripts/check-task-helper.mjs "$CHROME_PATH"
+          node apps/desktop/scripts/check-agent-creation.mjs "$CHROME_PATH"
+          (cd apps/desktop && exec pnpm exec vite --host 127.0.0.1 --port 1477 --strictPort) > "$RUNNER_TEMP/coatcard-vite.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          curl --fail --retry 30 --retry-connrefused --retry-delay 1 --silent "http://127.0.0.1:1477/" > /dev/null
+          node apps/desktop/scripts/check-composer.mjs "http://127.0.0.1:1477" "$RUNNER_TEMP/coatcard-shots" "$CHROME_PATH"
