@@ -32,6 +32,10 @@ export interface ToolContext {
   onOutput?: (chunk: { stream: "stdout" | "stderr"; text: string }, callId?: string) => void;
   /** Ask the user to approve a plan (exit_plan_mode). Absent when nobody can answer (headless). */
   reviewPlan?: (plan: string) => Promise<PlanReview>;
+  /** Mark the session as tainted with a reason (e.g. web_fetch results). */
+  markUntrusted?: (reason: string) => void;
+  /** Whether the current workspace is trusted. */
+  trustedWorkspace?: boolean;
 }
 
 export interface PlanReview {
@@ -74,6 +78,12 @@ export interface Tool<T = any> {
   touches?(args: T, ctx: ToolContext): string[];
   /** Optional: JSON Schema advertised to the model instead of `z.toJSONSchema(schema)` (e.g. MCP tools; `schema` then only validates "is an object"). */
   jsonSchema?: Record<string, unknown>;
+  /** Optional: whether this tool's results are untrusted. If true, calling this tool taints the session. */
+  untrusted?: boolean;
+  /** Optional: whether this tool can auto-approve even in auto-edit mode. */
+  autoApproveInAutoEdit?: boolean;
+  /** Optional: whether this tool's effects can be undone. */
+  undoable?: boolean;
 }
 
 export type Part =
