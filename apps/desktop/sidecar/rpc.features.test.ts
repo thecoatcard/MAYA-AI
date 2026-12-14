@@ -593,7 +593,7 @@ it("registers versioned Office edits from nested folders as desktop artifacts", 
     return tool.run(tool.schema.parse(args), { cwd });
   };
   await call("create_docx", { path: "revisions/report.docx", blocks: [{ type: "paragraph", text: "Original" }] });
-  await call("edit_docx", { path: "revisions/report.docx", operations: [{ op: "append_paragraph", text: "Edited" }] });
+  await call("edit_docx", { path: "revisions/report.docx", out: "revisions/report.v2.docx", operations: [{ op: "append_paragraph", text: "Edited" }] });
   expect(await listArtifacts(cwd)).toEqual(expect.arrayContaining([
     expect.objectContaining({ path: "revisions/report.v2.docx", kind: "document" }),
   ]));

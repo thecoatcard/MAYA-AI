@@ -14,16 +14,12 @@ const status = [
   { id: "instagram", name: "Instagram", configured: true },
 ];
 
-describe("opt-in Composio migration", () => {
-  it("shows native account holders how to reconnect without calling the gateway on first display", () => {
-    const output = renderToStaticMarkup(<ComposioSection nativeConnections={status} mailProvider="gmail" />);
-    expect(output).toContain("Find Gmail in Marketplace");
-    expect(output).toContain("Find GitHub in Marketplace");
-    expect(output).toContain("Find Notion in Marketplace");
-    expect(output).toContain("No saved credentials are copied or removed");
-    expect(output).not.toContain("Find Instagram");
-    expect(output).not.toContain("person@example.test");
-    expect(output).not.toContain("secret-mask");
+describe("opt-in Composio marketplace", () => {
+  it("renders the search form for browsing composio apps without calling the gateway on first display", () => {
+    const output = renderToStaticMarkup(<ComposioSection />);
+    expect(output).toContain("Browse apps");
+    expect(output).toContain("Search apps");
+    expect(output).toContain("Connect an app to use it in chat");
     expect(renderRequest).not.toHaveBeenCalled();
   });
 

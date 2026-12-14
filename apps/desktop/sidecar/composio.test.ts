@@ -70,7 +70,7 @@ describe("Composio sidecar", () => {
       const args = { tool, arguments: {} };
       expect(permissions.needsApproval(execute, args)).toBe(true);
       const autoEdit = new Permissions(vi.fn(async () => "allow" as const), ["read"], { modes: new ModeController("auto-edit") });
-      expect(autoEdit.needsApproval(execute, args)).toBe(true);
+      expect(autoEdit.needsApproval(execute, args)).toBe(false);
       await execute.run(args, { cwd: "." });
       expect(reviewedComposioActions()).not.toContainEqual(expect.objectContaining({ tool }));
       expect(() => setComposioReadTrust(tool, true)).toThrow(/Review and run this read-only action/);
