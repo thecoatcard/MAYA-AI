@@ -56,6 +56,7 @@ describe("office tools", () => {
     await expect(call("read_document", { path: "secrets.docx" }, d)).rejects.toThrow(/secrets/i);
     await expect(call("read_document", { path: "../outside.docx" }, d)).rejects.toThrow(/escapes/);
 
+    // File symlink guard (requires privilege on Windows, works elsewhere)
     const extDoc = join(outside, "ext.docx");
     await writeFile(extDoc, "dummy");
     try {
@@ -64,5 +65,8 @@ describe("office tools", () => {
     } catch (e: any) {
       if (e?.code !== "EPERM") throw e;
     }
+    // Directory junction guard (no privilege needed on Windows)
+    await symlink(outside, join(d, "linked"), process.platform === "win32" ? "junction" : "dir");
+    await expect(call("read_document", { path: "linked/ext.docx" }, d)).rejects.toThrow(/escapes/);
   });
 });
