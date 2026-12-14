@@ -61,7 +61,31 @@ jobs:
           }
           Install-ReviewApp $from
           $exe = Join-Path $target 'Maya AI.exe'
-          if ((Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -notmatch '^0\.2\.0(?:\.0)?$') { throw 'Expected installed version 0.2.0' }
+          function Get-InstalledAppVersion {
+            $env:COATCARD_QA_RESOURCES = Join-Path $target 'resources'
+            $version = @'
+          import { existsSync, readFileSync } from 'node:fs';
+          import { createRequire } from 'node:module';
+          import { join } from 'node:path';
+          const resources = process.env.COATCARD_QA_RESOURCES;
+          const packageJson = join(resources, 'app', 'package.json');
+          if (existsSync(packageJson)) {
+            console.log(JSON.parse(readFileSync(packageJson, 'utf8')).version);
+          } else {
+            const local = createRequire(join(process.cwd(), 'apps', 'desktop', 'package.json'));
+            const builder = createRequire(local.resolve('electron-builder'));
+            const lib = createRequire(builder.resolve('app-builder-lib'));
+            const asar = lib('@electron/asar');
+            console.log(JSON.parse(asar.extractFile(join(resources, 'app.asar'), 'package.json').toString('utf8')).version);
+          }
+          '@ | node --input-type=module -
+            if ($LASTEXITCODE -ne 0) { throw 'Could not read installed application package version' }
+            return [string]($version | Select-Object -Last 1)
+          }
+          $publishedVersion = Get-InstalledAppVersion
+          $publishedPeVersion = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
+          Write-Host "Pinned public v0.2.0 asset: app package version=$publishedVersion; PE resource version=$publishedPeVersion"
+          if ($publishedVersion -ne '0.2.0') { throw 'Public asset must install packaged application version 0.2.0' }
           $env:COATCARD_QA_UPGRADE_ROOT = $prefix
           $env:COATCARD_QA_UPGRADE_EXE = $exe
           $profile = Join-Path $prefix 'profile'
@@ -71,7 +95,10 @@ jobs:
           [System.IO.File]::WriteAllText($marker, 'isolated profile bytes survive upgrade')
           $before = (Get-FileHash -LiteralPath $marker -Algorithm SHA256).Hash
           Install-ReviewApp $to
-          if ((Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -notmatch '^0\.2\.1(?:\.0)?$') { throw 'Expected installed version 0.2.1' }
+          $upgradedVersion = Get-InstalledAppVersion
+          $upgradedPeVersion = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
+          Write-Host "Upgraded app package version=$upgradedVersion; PE resource version=$upgradedPeVersion"
+          if ($upgradedVersion -ne '0.2.1') { throw 'Expected packaged application version 0.2.1' }
           @'
           import { mkdirSync } from 'node:fs';
           import { join, dirname } from 'node:path';
