@@ -3,7 +3,7 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import {
-  CheckpointStore, MemoryStore, describeError, logDetail, shortDetail, type UserError, ModeController, SkillManager, PERMISSION_MODES, desktopMemoryDir, PERSISTABLE_MODES, applyPatch, formatProjectContext, loadWorkspaceMode, newSessionId, patchSchema, projectInfo, saveWorkspaceMode,
+  CheckpointStore, MemoryStore, describeError, supportRequestId, logDetail, shortDetail, type UserError, ModeController, SkillManager, PERMISSION_MODES, desktopMemoryDir, PERSISTABLE_MODES, applyPatch, formatProjectContext, loadWorkspaceMode, newSessionId, patchSchema, projectInfo, saveWorkspaceMode,
   type ApprovedBy, type AskInfo, type Decision, type DecisionDetail, type Message, type PermissionMode, type PlanReview,
   IMAGE_ID, IMAGE_LIMITS, base64Chars, decodeImages, deleteAttachments, findAttachment, imageExt, imagePart, imageRefs, readAttachment, safeImageName, saveAttachment, type DecodedImage, type ImagePart,
 } from "@coatcard/core";
@@ -271,7 +271,8 @@ export function userError(e: unknown): UserError {
   const pre = e instanceof Error && !(e as any).summary ? Object.assign(new Error(redactSecrets(e.message)), { name: e.name, status: (e as any).status, code: (e as any).code }) : typeof e === "string" ? redactSecrets(e) : e;
   const u = describeError(pre);
   const r = (s: string, n: number) => redactSecrets(s).slice(0, n);
-  return { ...u, message: r(u.message, 300), ...(u.hint ? { hint: r(u.hint, 240) } : {}), ...(u.detail ? { detail: r(u.detail, 220) } : {}) };
+  const requestId = u.kind === "cancelled" ? undefined : supportRequestId((e as { requestId?: unknown } | null)?.requestId);
+  return { ...u, ...(requestId ? { requestId } : {}), message: r(u.message, 300), ...(u.hint ? { hint: r(u.hint, 240) } : {}), ...(u.detail ? { detail: r(u.detail, 220) } : {}) };
 }
 const rpcMsg = (e: unknown) => { const u = describeError(e); return u.kind === "unknown" ? shortDetail(e, 300) : [u.message, u.hint].filter(Boolean).join(" "); };
 

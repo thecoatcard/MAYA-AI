@@ -27,18 +27,22 @@ export async function composioRequest(path: string, body?: Record<string, unknow
   const token = process.env.AIMAGIC_TOKEN?.trim();
   if (!token) throw new Error("Sign in to AiMagic to use connected apps.");
   let response: Response;
+  let result: any;
+  const signal = AbortSignal.timeout(path === "execute" ? 60_000 : 20_000);
   try {
     response = await fetch(`${baseUrl()}/v1/composio/${path}`, {
       method: body ? "POST" : "GET",
       headers: { Authorization: `Bearer ${token}`, Accept: "application/json", ...(body ? { "Content-Type": "application/json" } : {}) },
       ...(body ? { body: JSON.stringify(body) } : {}),
-      signal: AbortSignal.timeout(path === "execute" ? 60_000 : 20_000),
+      signal,
     });
+    signal.throwIfAborted();
+    result = await response.json();
+    signal.throwIfAborted();
   } catch {
-    if (path === "execute") throw new Error("This action may have completed. Check the connected app before trying again.");
+    if (body !== undefined) throw new Error("This action may have completed. Check the connected app before trying again.");
     throw new Error("Could not reach connected apps. Try again.");
   }
-  const result = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(typeof result?.error === "string" ? result.error : `Connected app request failed (${response.status})`);
   return result;
 }
