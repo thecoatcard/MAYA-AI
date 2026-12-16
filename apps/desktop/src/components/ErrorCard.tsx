@@ -29,10 +29,11 @@ export function ErrorCard({ error, onRetry, anchor }: { error: UiError; onRetry?
         actions={canRetry ? <Button variant="secondary" size="sm" iconLeading={<RefreshIcon size={14} />} disabled={!!wait} onClick={onRetry}>{wait ? `Try again in ${wait}` : "Try again"}</Button> : undefined}>
         <p>{error.message}</p>
         {error.hint && <p className="err-hint">{error.hint}</p>}
-        {error.detail && (
+        {(error.detail || error.requestId) && (
           <details className="err-details">
             <summary><ChevronDown size={14} />Details</summary>
-            <code>{error.detail}</code>
+            {error.detail && <code>{error.detail}</code>}
+            {error.requestId && <p>Support request ID: <code>{error.requestId}</code></p>}
           </details>
         )}
       </Banner>

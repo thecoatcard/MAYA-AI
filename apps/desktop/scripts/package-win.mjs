@@ -30,6 +30,7 @@ function runPnpm(args) {
 }
 
 try {
+  runPnpm(["exec", "tsc", "--noEmit", "-p", "apps/desktop/tsconfig.json"]);
   runPnpm(["--filter", "@coatcard/desktop", "build"]);
   runPnpm(["--filter", "@coatcard/desktop", "--prod", "deploy", stage]);
   for (const name of [".env", ".env.local", "secrets.json"]) {
@@ -73,7 +74,9 @@ try {
   if (removed.error || removed.status !== 0) throw new Error(`Uninstaller smoke check failed (${removed.error?.message ?? removed.status}).`);
   mkdirSync(releaseDir, { recursive: true });
   const target = path.join(releaseDir, installers[0]);
-  cpSync(source, target);
+  for (const artifact of [installers[0], installers[0] + ".blockmap", "latest.yml"]) {
+    cpSync(path.join(stage, "release", artifact), path.join(releaseDir, artifact));
+  }
   const hash = createHash("sha256").update(readFileSync(target)).digest("hex");
   console.log(`Windows installer: ${target} (${Math.round(statSync(target).size / 1048576)} MiB)`);
   console.log(`SHA256: ${hash}`);

@@ -151,6 +151,7 @@ export class Permissions {
     if (mode === "allow-all") return { action: "auto", by: "mode:allow-all" };
     const risk = this.riskOf(tool, args, ctx);
     if (mode === "plan") return risk === "read" ? { action: "auto" } : { action: "block", message: PLAN_BLOCKED_MESSAGE };
+    if (mode === "auto-edit" && tool.autoApproveInAutoEdit) return { action: "auto", by: "mode:auto-edit" };
     // A command classified as read-only runs freely in auto-edit. Manual ignores a lowered risk.
     if (risk === "read" && tool.risk !== "read") return { action: "auto", by: "mode:auto-edit" };
     if (this.autoRisks.includes(risk)) return { action: "auto" };

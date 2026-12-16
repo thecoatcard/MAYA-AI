@@ -1,18 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useEvent, useRequest, useTransport } from "../../hooks/useTransport.js";
 import { RequestStatus } from "../../components/PageShell.js";
-import { ConfirmDialog } from "../../components/ConfirmDialog.js";
-import { AlertIcon, CheckCircleIcon, ChevronDown, MailIcon, PlugIcon, RefreshIcon, SpinnerIcon, TrashIcon } from "../../components/Icons.js";
-import { ENV_NAMES, CONN_ID, badgeOf, getSecretsApi, type ConnStatus, type SecretService, type SecretsApi, type SecretsStatus } from "../../lib/secrets.js";
+import { AlertIcon, CheckCircleIcon, ChevronDown, PlugIcon, RefreshIcon } from "../../components/Icons.js";
+import { ENV_NAMES, badgeOf, getSecretsApi, type ConnStatus, type SecretService, type SecretsApi, type SecretsStatus } from "../../lib/secrets.js";
 import { formatResetTime, getAuthApi, type AiMagicQuota, type AuthSession } from "../../lib/auth.js";
-import { MAIL_DEFAULTS, validateDecisionModel, validateMail, validateModels, validateToken, type MailForm, type MailProvider } from "../../lib/settings/secretsForm.js";
+import { validateDecisionModel, validateModels } from "../../lib/settings/secretsForm.js";
 import { fmtClock } from "../../lib/message.js";
 import { hasUnsavedChanges } from "./formState.js";
 import type { SettingsInfo } from "../../lib/types.js";
-import { Banner, Input, Select } from "../../ui/index.js";
-import { InstagramSection } from "./InstagramSection.js";
+import { Banner, Input } from "../../ui/index.js";
 import { Group, Row } from "./ui.js";
 import { ComposioSection } from "./ComposioSection.js";
+import { VOICE_PREFERENCE_UNAVAILABLE, type VoiceTransport } from "../../../shared/liveAvailability.js";
+import { getDeviceVoiceTransport, setDeviceVoiceTransport } from "../../lib/voicePreference.js";
 
 /* ---------------- data ---------------- */
 
@@ -110,28 +110,17 @@ const Feedback = ({ s, dirty }: { s: { err: string | null; ok: string | null }; 
 );
 
 /** A secret input: write-only. Typed text is held in memory only until it is saved. */
-function SecretInput({ id, label, value, onChange, saved, placeholder, hint }: { id: string; label: string; value: string; onChange: (v: string) => void; saved?: string; placeholder?: string; hint?: ReactNode }) {
-  return (
-    <Row label={label} htmlFor={id} hint={hint}>
-      <div className="set-secret">
-        <Input id={id} className="field" type="password" autoComplete="off" spellCheck={false} value={value} placeholder={saved ? "Saved. Type to replace" : placeholder} onChange={(e) => onChange(e.target.value)} />
-        {saved && <span className="set-saved-tag"><CheckCircleIcon size={13} /> Saved</span>}
-      </div>
-    </Row>
-  );
-}
-
-/* ---------------- AiMagic Account & Quota ---------------- */
-
 function AiMagicCard({ d }: { d: Data }) {
   const conn = d.conns.data?.find((c) => c.id === "aimagic");
   const stored = d.sec?.services.aimagic;
   const auth = useMemo(() => getAuthApi(), []);
+  const managedSession = typeof window !== "undefined" && (window as Window & { coatcard?: { managedSession?: boolean } }).coatcard?.managedSession === true;
   const t = useTester("aimagic");
   const saver = useSaver(d.api, d.refresh);
 
   const [session, setSession] = useState<AuthSession | null>(null);
   const [quota, setQuota] = useState<AiMagicQuota | null>(null);
+  const authGeneration = useRef(0);
   const [email, setEmail] = useState("");
   const [otp, setOtp] = useState("");
   const [otpSent, setOtpSent] = useState(false);
@@ -141,25 +130,75 @@ function AiMagicCard({ d }: { d: Data }) {
   const [models, setModels] = useState(""), [live, setLive] = useState(""), [decision, setDecision] = useState("");
   const modelBaseline = useRef({ models: "", live: "", decision: "" });
   const loaded = useRef(false);
+  const [voiceTransport, setVoiceTransport] = useState<VoiceTransport | null>(() => {
+    try { return getDeviceVoiceTransport(); }
+    catch { return null; }
+  });
+  const voiceSetupRevision = useRef(0);
+  const selectVoiceTransport = (mode: VoiceTransport) => {
+    try {
+      setDeviceVoiceTransport(mode);
+      voiceSetupRevision.current++;
+      setVoiceSetup(null);
+      setVoiceTransport(mode);
+      setAuthMsg(null);
+    } catch { setAuthMsg({ tone: "error", text: VOICE_PREFERENCE_UNAVAILABLE }); }
+  };
+  const [voiceSetup, setVoiceSetup] = useState<{ available: boolean; enrolled: boolean; enrollment?: "not_enrolled" | "enrolled" | "revoked" | "unavailable" } | null>(null);
+  const refreshVoiceSetup = useCallback(async () => {
+    if (!auth?.liveStatus || voiceTransport !== "native") return;
+    const request = ++voiceSetupRevision.current;
+    const authRequest = authGeneration.current;
+    try {
+      const status = await auth.liveStatus();
+      if (request === voiceSetupRevision.current && authRequest === authGeneration.current) setVoiceSetup(status);
+    } catch {
+      if (request === voiceSetupRevision.current && authRequest === authGeneration.current) setVoiceSetup({ available: false, enrolled: false });
+    }
+  }, [auth, voiceTransport]);
+
+  useEffect(() => {
+    if (session?.authenticated && voiceTransport === "native") void refreshVoiceSetup();
+    else setVoiceSetup(null);
+    return () => { voiceSetupRevision.current++; };
+  }, [session?.authenticated, session?.email, voiceTransport, refreshVoiceSetup]);
+
+  const enableLive = async () => {
+    if (!auth?.liveEnroll || authBusy || !voiceSetup?.available || voiceSetup.enrolled) return;
+    setAuthBusy(true); setAuthMsg(null);
+    try {
+      const result = await auth.liveEnroll();
+      if (result.cancelled) return;
+      setAuthMsg(result.ok ? { tone: "ok", text: "This device is enrolled for AiMagic Live." }
+        : { tone: "error", text: result.error || "Could not enable AiMagic Live. Try again." });
+      await refreshVoiceSetup();
+    } catch {
+      setAuthMsg({ tone: "error", text: "Could not enable AiMagic Live. Try again." });
+    } finally { setAuthBusy(false); }
+  };
 
   const refreshAuth = useCallback(async () => {
     if (!auth) return;
+    const request = ++authGeneration.current;
     try {
       const s = await auth.status();
+      if (request !== authGeneration.current) return;
       setSession(s);
       setQuota(s.quota);
-      if (s.email && !email) setEmail(s.email);
+      if (s.email) setEmail(current => current || s.email || "");
     } catch { /* ignore */ }
-  }, [auth, email]);
+  }, [auth]);
 
   useEffect(() => {
     void refreshAuth();
     if (!auth) return;
-    return auth.onSessionChanged((s) => {
+    const unsubscribe = auth.onSessionChanged((s) => {
+      authGeneration.current++;
       setSession(s);
       setQuota(s.quota);
       d.refresh();
     });
+    return () => { authGeneration.current++; unsubscribe(); };
   }, [auth, refreshAuth, d.refresh]);
 
   useEffect(() => {
@@ -187,7 +226,9 @@ function AiMagicCard({ d }: { d: Data }) {
     if (!auth || authBusy) return;
     setAuthBusy(true); setAuthMsg(null);
     try {
+      const request = authGeneration.current;
       const r = await auth.verifyOtp({ email: email.trim(), otp: otp.trim() });
+      if (request !== authGeneration.current) return;
       if (!r.ok) { setAuthMsg({ tone: "error", text: r.error || "Invalid code." }); return; }
       setOtp(""); setOtpSent(false);
       if (r.session) { setSession(r.session); setQuota(r.session.quota); }
@@ -200,7 +241,13 @@ function AiMagicCard({ d }: { d: Data }) {
     if (!auth || authBusy) return;
     setAuthBusy(true); setAuthMsg(null);
     try {
+      const request = authGeneration.current;
       const r = await auth.logout();
+      if (request !== authGeneration.current) return;
+      if (!r.ok) {
+        setAuthMsg({ tone: "error", text: r.error || "Could not sign out. Try again." });
+        return;
+      }
       if (r.session) { setSession(r.session); setQuota(null); }
       setAuthMsg({ tone: "ok", text: r.warning || "Signed out." });
       d.refresh();
@@ -211,7 +258,9 @@ function AiMagicCard({ d }: { d: Data }) {
     if (!auth || authBusy) return;
     setAuthBusy(true); setAuthMsg(null);
     try {
+      const request = authGeneration.current;
       const r = await auth.quota();
+      if (request !== authGeneration.current) return;
       if (r.ok && r.quota) setQuota(r.quota);
       else if (r.error) setAuthMsg({ tone: "error", text: r.error });
     } finally { setAuthBusy(false); }
@@ -257,6 +306,21 @@ function AiMagicCard({ d }: { d: Data }) {
               </button>
             )}
           </div>
+          {auth?.liveStatus && <fieldset>
+            <legend>Voice transport for new sessions</legend>
+            <label><input type="radio" name="voice-transport" checked={voiceTransport === "direct"} onChange={() => selectVoiceTransport("direct")} /> Direct Gemini (existing configured key)</label>
+            <label><input type="radio" name="voice-transport" checked={voiceTransport === "native"} onChange={() => selectVoiceTransport("native")} /> AiMagic Live (requires device enrollment)</label>
+            <p className="small muted">AiMagic Live never falls back to Direct Gemini. Restart voice after changing this choice.</p>
+            {voiceTransport === null && <p role="alert">{VOICE_PREFERENCE_UNAVAILABLE}</p>}
+          </fieldset>}
+          {voiceTransport === "native" && voiceSetup?.available && !voiceSetup.enrolled && (
+            <button type="button" className="btn small" disabled={authBusy} onClick={() => void enableLive()}>Enable Live Voice</button>
+          )}
+          {voiceTransport === "native" && voiceSetup && <span className="small muted">{voiceSetup.enrollment === "revoked"
+            ? "Live Voice enrollment was revoked. Text Chat remains available."
+            : voiceSetup.available
+              ? voiceSetup.enrolled ? "Live Voice is enrolled on this device." : "Live Voice requires one-time device enrollment."
+              : "Live Voice enrollment could not be verified. Text Chat remains available."}</span>}
           {quota && (
             <div style={{ display: "grid", gap: 5 }}>
               <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, opacity: 0.85 }}>
@@ -276,7 +340,7 @@ function AiMagicCard({ d }: { d: Data }) {
         </div>
       ) : auth ? (
         <form className="set-form" onSubmit={(e) => void (otpSent ? verifyOtp(e) : sendOtp(e))} style={{ paddingTop: 8 }}>
-          <p className="set-hint">Sign in with your AiMagic email to route all AI models, voice, and embeddings through AiMagic Backend (no Gemini API keys needed).</p>
+          <p className="set-hint">Sign in with your AiMagic email. No API keys are needed. To link Gmail, GitHub, Notion, or other supported apps, use Connected Apps.</p>
           <Row label="Email" htmlFor="am-email">
             <Input id="am-email" className="field" type="email" value={email} disabled={authBusy} onChange={(e) => setEmail(e.target.value)} placeholder="you@company.com" />
           </Row>
@@ -293,10 +357,10 @@ function AiMagicCard({ d }: { d: Data }) {
           </div>
         </form>
       ) : (
-        <EnvNote service="aimagic" />
+        <Banner tone="info">Open the desktop app and sign in to AiMagic to use Chat and connect apps.</Banner>
       )}
 
-      {d.canEdit && (
+      {d.canEdit && !managedSession && (
         <details className="set-conn-disclosure" style={{ marginTop: 10 }}>
           <summary>
             <span>Advanced model overrides</span>
@@ -319,150 +383,11 @@ function AiMagicCard({ d }: { d: Data }) {
 
 /* ---------------- Mail ---------------- */
 
-const PROVIDERS: { id: MailProvider; label: string }[] = [{ id: "gmail", label: "Gmail" }, { id: "outlook", label: "Outlook / Microsoft 365" }, { id: "custom", label: "Other (custom server)" }];
-
-function MailCard({ d }: { d: Data }) {
-  const conn = d.conns.data?.find((c) => c.id === CONN_ID.mail);
-  const stored = d.sec?.services.mail;
-  const t = useTester("mail");
-  const saver = useSaver(d.api, d.refresh);
-  const [f, setF] = useState<MailForm>({ provider: "gmail", user: "", appPassword: "", imapHost: "", imapPort: "993", smtpHost: "", smtpPort: "465" });
-  const mailBaseline = useRef({ provider: "gmail" as MailProvider, user: "", imapHost: "", imapPort: "993", smtpHost: "", smtpPort: "465" });
-  const [clearing, setClearing] = useState(false);
-  const loaded = useRef(false);
-  useEffect(() => {
-    if (!stored || loaded.current) return;
-    loaded.current = true;
-    if (stored.configured) {
-      const initial = { provider: stored.provider, user: stored.user, imapHost: stored.imapHost ?? "", imapPort: String(stored.imapPort ?? 993), smtpHost: stored.smtpHost ?? "", smtpPort: String(stored.smtpPort ?? 465) };
-      mailBaseline.current = initial;
-      setF((p) => ({ ...p, ...initial }));
-    }
-  }, [stored]);
-  const set = (p: Partial<MailForm>) => { saver.setErr(null); saver.setOk(null); setF((x) => ({ ...x, ...p })); };
-  const def = f.provider === "custom" ? null : MAIL_DEFAULTS[f.provider === "outlook" ? "outlook" : "gmail"];
-  const save = async (e: FormEvent) => {
-    e.preventDefault();
-    const v = validateMail(f, !!stored?.configured);
-    if (!v.ok) { saver.setErr(v.error); return; }
-    if (await saver.run((a) => a.set({ service: "mail", fields: v.fields as unknown as Record<string, unknown> }), "Saved.")) {
-      mailBaseline.current = { provider: f.provider, user: f.user, imapHost: f.imapHost, imapPort: f.imapPort, smtpHost: f.smtpHost, smtpPort: f.smtpPort };
-      set({ appPassword: "" });
-    }
-  };
-  const clear = async () => { await saver.run((a) => a.clear({ service: "mail" }), "Mail settings cleared."); setClearing(false); loaded.current = false; set({ appPassword: "", user: "" }); };
-  const mailDirty = !!f.appPassword || hasUnsavedChanges({ provider: f.provider, user: f.user, imapHost: f.imapHost, imapPort: f.imapPort, smtpHost: f.smtpHost, smtpPort: f.smtpPort }, mailBaseline.current);
-  return (
-    <Card id="gmail" icon={<MailIcon size={18} />} title="Mail" conn={conn}
-      actions={<button type="button" className="btn small" disabled={t.busy !== null || !conn?.configured} onClick={() => void t.run()}>{t.busy === "all" ? "Testing..." : "Test connection"}</button>}>
-      <p className="set-hint">Lets the assistant search and, after you approve it, send email. It signs in with an <b>app password</b>, not your normal password. Testing only logs in and out; nothing is read or sent.</p>
-      {conn?.source === "env" && <EnvNote service="mail" />}
-      <LastTest r={t.res.all} />
-      {d.canEdit && (
-        <form className="set-form" onSubmit={(e) => void save(e)} aria-label="Mail settings">
-          <Row label="Mailbox provider" htmlFor="mail-provider">
-            <Select id="mail-provider" className="field" value={f.provider} onChange={(e) => set({ provider: e.target.value as MailProvider })}>{PROVIDERS.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}</Select>
-          </Row>
-          <Row label="Email address" htmlFor="mail-user"><Input id="mail-user" className="field" type="email" autoComplete="off" spellCheck={false} value={f.user} onChange={(e) => set({ user: e.target.value })} placeholder="name@example.com" /></Row>
-          <SecretInput id="mail-pw" label="App password" value={f.appPassword} onChange={(v) => set({ appPassword: v })} saved={stored?.configured ? stored.masked : undefined} placeholder="Paste the app password"
-            hint={f.provider === "gmail" ? "Google Account > Security > turn on 2-Step Verification > App passwords > create one for Mail. Spaces are fine." : f.provider === "outlook" ? "Microsoft account > Security > Advanced security options > App passwords (needs two-step verification). Work accounts may need an admin to allow it." : "Use the app-specific password your provider issues. A normal password usually does not work with IMAP."} />
-          {f.provider !== "gmail" && (
-            <div className="set-grid">
-              <Row label="IMAP host" htmlFor="mail-ih"><Input id="mail-ih" className="field" disabled={f.provider === "outlook"} value={f.provider === "outlook" ? def!.imapHost : f.imapHost} onChange={(e) => set({ imapHost: e.target.value })} placeholder="imap.example.com" /></Row>
-              <Row label="IMAP port" htmlFor="mail-ip"><Input id="mail-ip" className="field narrow" inputMode="numeric" disabled={f.provider === "outlook"} value={f.provider === "outlook" ? String(def!.imapPort) : f.imapPort} onChange={(e) => set({ imapPort: e.target.value })} /></Row>
-              <Row label="SMTP host" htmlFor="mail-sh"><Input id="mail-sh" className="field" disabled={f.provider === "outlook"} value={f.provider === "outlook" ? def!.smtpHost : f.smtpHost} onChange={(e) => set({ smtpHost: e.target.value })} placeholder="smtp.example.com" /></Row>
-              <Row label="SMTP port" htmlFor="mail-sp" hint={f.provider === "outlook" ? "587 uses STARTTLS." : "465 uses implicit TLS, 587 STARTTLS."}><Input id="mail-sp" className="field narrow" inputMode="numeric" disabled={f.provider === "outlook"} value={f.provider === "outlook" ? String(def!.smtpPort) : f.smtpPort} onChange={(e) => set({ smtpPort: e.target.value })} /></Row>
-            </div>
-          )}
-          <div className="set-actions">
-            <button type="submit" className="btn primary small" disabled={saver.busy}>{saver.busy ? "Saving..." : "Save"}</button>
-            {stored?.configured && <button type="button" className="btn small danger-ghost" disabled={saver.busy} onClick={() => setClearing(true)}>Clear</button>}
-          </div>
-          <Feedback s={saver} dirty={mailDirty} />
-        </form>
-      )}
-      {clearing && (
-        <ConfirmDialog title="Clear the mail settings?" confirmLabel="Clear" busy={saver.busy} onConfirm={() => void clear()} onCancel={() => setClearing(false)}>
-          <p>The saved address, app password and server settings are removed from this app. If a Gmail login exists in your <code className="md-code">.env</code> file it is used again.</p>
-        </ConfirmDialog>
-      )}
-    </Card>
-  );
-}
-
-/* ---------------- GitHub / Notion ---------------- */
-
-function TokenCard({ d, service, title, icon, help }: { d: Data; service: "github" | "notion"; title: string; icon: ReactNode; help: ReactNode }) {
-  const conn = d.conns.data?.find((c) => c.id === service);
-  const stored = d.sec?.services[service];
-  const t = useTester(service);
-  const saver = useSaver(d.api, d.refresh);
-  const [tok, setTok] = useState("");
-  const [clearing, setClearing] = useState(false);
-  const save = async (e: FormEvent) => {
-    e.preventDefault();
-    const v = validateToken(tok, `${title} token`);
-    if (!v.ok) { saver.setErr(v.error); return; }
-    if (await saver.run((a) => a.set({ service, fields: v.fields }), "Saved.")) setTok("");
-  };
-  return (
-    <Card id={service} icon={icon} title={title} conn={conn}
-      actions={<button type="button" className="btn small" disabled={t.busy !== null || !conn?.configured} onClick={() => void t.run()}>{t.busy === "all" ? "Testing..." : "Test"}</button>}>
-      <p className="set-hint">{help}</p>
-      {conn?.source === "env" && <EnvNote service={service} />}
-      <LastTest r={t.res.all} />
-      {d.canEdit && (
-        <form className="set-form" onSubmit={(e) => void save(e)} aria-label={`${title} token`}>
-          <SecretInput id={`${service}-tok`} label="Access token" value={tok} onChange={(v) => { saver.setErr(null); saver.setOk(null); setTok(v); }} saved={stored?.configured ? stored.masked : undefined} placeholder="Paste the token" />
-          <div className="set-actions">
-            <button type="submit" className="btn primary small" disabled={saver.busy || !tok.trim()}>{saver.busy ? "Saving..." : "Save"}</button>
-            {stored?.configured && <button type="button" className="btn small danger-ghost" disabled={saver.busy} onClick={() => setClearing(true)}>Clear</button>}
-          </div>
-          <Feedback s={saver} dirty={!!tok.trim()} />
-        </form>
-      )}
-      {clearing && (
-        <ConfirmDialog title={`Clear the ${title} token?`} confirmLabel="Clear" busy={saver.busy} onConfirm={() => void saver.run((a) => a.clear({ service }), "Cleared.").then(() => setClearing(false))} onCancel={() => setClearing(false)}>
-          <p>The token saved in this app is removed. A value in your <code className="md-code">.env</code> file, if any, is used again.</p>
-        </ConfirmDialog>
-      )}
-    </Card>
-  );
-}
-
-/* ---------------- section ---------------- */
-
 export function ConnectionsSection() {
   const d = useConnectionsData();
-  const reason = d.sec && !d.sec.available ? d.sec.reason : undefined;
-  return (
-    <>
-      <Group>
-        <div className="set-toolbar">
-          <p className="set-hint grow">Services the assistant can use. Values you save here are encrypted by the operating system and kept by the app; they are never shown again, only masked.</p>
-          <button type="button" className="btn small" onClick={d.refresh}><RefreshIcon size={14} /> Refresh</button>
-        </div>
-        {!d.api && (
-          <Banner tone="info" title="Read-only here.">This window cannot store keys (it is not the desktop app). Add them to the <code className="md-code">.env</code> file next to the app, then restart. The status below comes from that file.</Banner>
-        )}
-        {d.api && d.sec && !d.sec.available && (
-          <Banner tone="info" title="Secure storage is not available.">{reason ?? "Keys cannot be saved on this computer."} Use the <code className="md-code">.env</code> file instead.</Banner>
-        )}
-        {d.sec?.corrupt && <Banner tone="error" title="The saved keys file could not be read.">Nothing was loaded. Clear a service below to start fresh.</Banner>}
-      </Group>
-      <InstagramSection />
-      <ComposioSection />
-      <RequestStatus r={d.conns} what="connections" />
-      {d.conns.data && (
-        <div className="set-conns">
-          <AiMagicCard d={d} />
-          <MailCard d={d} />
-          <TokenCard d={d} service="github" title="GitHub" icon={<PlugIcon size={18} />} help={<>Lets the assistant read repositories and, after you approve it, open issues and pull requests. Create a <b>fine-grained personal access token</b> under GitHub &gt; Settings &gt; Developer settings, limited to the repositories it needs.</>} />
-          <TokenCard d={d} service="notion" title="Notion" icon={<PlugIcon size={18} />} help={<>Lets the assistant search and edit pages. Create an <b>internal integration</b> in Notion (Settings &gt; Connections &gt; Develop or manage integrations), copy its token, then share the pages it may use with that integration.</>} />
-        </div>
-      )}
-      {d.conns.data && d.conns.data.length === 0 && <p className="empty-note">No connections reported by the backend.</p>}
-      {d.conns.loading && !d.conns.data && <span className="muted small"><SpinnerIcon size={14} className="spin" /> Loading...</span>}
-    </>
-  );
+  return <>
+    <ComposioSection />
+    <RequestStatus r={d.conns} what="AiMagic account" />
+    {d.conns.data && <AiMagicCard d={d} />}
+  </>;
 }

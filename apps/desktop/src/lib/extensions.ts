@@ -173,7 +173,7 @@ export interface AgentGenerated { draft: AgentDraft; requestedNotGranted: string
 export const AGENT_CEILINGS: { id: Ceiling; label: string; hint: string }[] = [
   { id: "plan", label: "Plan", hint: "Read-only: the agent can look but not change anything." },
   { id: "manual", label: "Manual", hint: "Every change still asks you first." },
-  { id: "auto-edit", label: "Auto-edit", hint: "File edits are approved automatically; commands and external actions still ask." },
+  { id: "auto-edit", label: "Auto-edit", hint: "File edits and Composio actions are approved automatically. Other actions may ask." },
 ];
 export const ceilingLabel = (c: string) => AGENT_CEILINGS.find((x) => x.id === c)?.label ?? c;
 export const ceilingTone = (c: string): Tone => (c === "auto-edit" ? "warn" : c === "plan" ? "ok" : "accent");

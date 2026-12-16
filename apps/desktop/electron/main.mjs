@@ -3,6 +3,7 @@ import { app, BrowserWindow, Menu, ipcMain, session, protocol, net, dialog, shel
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { createInterface } from "node:readline";
+import { startUpdates } from "./updates.mjs";
 import { resolveAppFile } from "./appPath.mjs";
 import { classifyOpen, classifyExternalUrl, MAX_PATH } from "./openPolicy.mjs";
 import { loadState, saveState, exceedsWorkArea, MIN_WIDTH, MIN_HEIGHT } from "./windowState.mjs";
@@ -11,6 +12,7 @@ import { registerTerminalIpc } from "./terminal.mjs";
 import { registerInstagramIpc } from "./instagram.mjs";
 import { registerSecretsIpc } from "./secretsIpc.mjs";
 import { registerAuthIpc } from "./authIpc.mjs";
+import { nativeLiveController, nativeLiveVault } from "./nativeLive.mjs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -114,7 +116,9 @@ function trustedSender(e) {
 ipcMain.handle("rpc_send", (e, line) => {
   if (!trustedSender(e)) throw new Error("forbidden");
   if (typeof line !== "string" || line.length > MAX_LINE) throw new Error("bad line");
-  if (/"id"\s*:\s*"m:/.test(line)) throw new Error("reserved id"); // main-process ids are not spoofable
+  let message; try { message = JSON.parse(line); } catch { throw new Error("bad line"); }
+  if (!message || typeof message !== "object" || Array.isArray(message)) throw new Error("bad line");
+  if (typeof message.id === "string" && message.id.startsWith("m:") || message.method === "voice.identity") throw new Error("reserved main message");
   if (!child || !child.stdin.writable) throw new Error("sidecar not running");
   child.stdin.write(line.replace(/[\r\n]+/g, " ") + "\n");
 });
@@ -126,7 +130,48 @@ const terminals = registerTerminalIpc({ ipcMain, guard, getDirectory: async () =
   try { return (await sidecarCall("workspace.get", {}, 3000)).cwd; }
   catch { return app.getPath("home"); }
 } });
-const applyStoredSecrets = () => sidecarCall("secrets.apply", { env: applyPayload(store()) }, 8000);
+const nativeLive = nativeLiveController({
+  auth: () => store().env(),
+  vault: {
+    available: () => voiceVault().available(),
+    ensureWritable: () => voiceVault().ensureWritable(),
+    load: () => voiceVault().load(),
+    save: (value) => voiceVault().save(value),
+    clear: () => voiceVault().clear(),
+  },
+  async confirm(message) {
+    const choice = await dialog.showMessageBox(win, { type: "warning", title: "Enable AiMagic Live",
+      message, detail: "Text Chat on this device will stay signed in. Continue only if you want to enable voice here.",
+      buttons: ["Cancel", "Enable Live Voice"], defaultId: 0, cancelId: 0, noLink: true });
+    return choice.response === 1;
+  },
+  deliver: (identity) => sidecarCall("voice.identity", { identity }, 3500),
+  platform: process.platform === "win32" ? "windows" : process.platform === "darwin" ? "macos" : "linux",
+  version: app.getVersion(),
+});
+const voiceVault = () => nativeLiveVault({ file: path.join(app.getPath("userData"), "native-live.vault"), safeStorage });
+let lastLegacyBearer, lastLegacyOrigin;
+const applyStoredSecrets = async () => {
+  const env = applyPayload(store());
+  if (lastLegacyBearer !== env.AIMAGIC_TOKEN || lastLegacyOrigin !== env.AIMAGIC_BASE_URL) {
+    lastLegacyBearer = env.AIMAGIC_TOKEN;
+    lastLegacyOrigin = env.AIMAGIC_BASE_URL;
+    await nativeLive.invalidate().catch(() => {});
+  }
+  return sidecarCall("secrets.apply", { env }, 8000);
+};
+ipcMain.handle("auth_live_status", (e) => { guard(e); return nativeLive.status(); });
+ipcMain.handle("auth_live_enroll", (e) => { guard(e); return nativeLive.enroll(); });
+ipcMain.handle("auth_live_cancel", async (e) => { guard(e); await nativeLive.invalidate().catch(() => {}); });
+ipcMain.handle("auth_live_prepare", async (e) => {
+  guard(e);
+  const prepared = await nativeLive.prepare();
+  if (!trustedSender(e)) {
+    await nativeLive.invalidate().catch(() => {});
+    return { ok: false, error: "Voice start was cancelled." };
+  }
+  return prepared;
+});
 registerSecretsIpc({ ipcMain, guard, store: { status: () => store().status(), set: (s, f) => store().set(s, f), clear: (s) => store().clear(s) }, apply: applyStoredSecrets });
 registerAuthIpc({
   ipcMain,
@@ -173,9 +218,9 @@ ipcMain.handle("open_external", async (e, url) => {
 function csp() {
   if (devUrl) {
     const ws = appOrigin.replace(/^http/, "ws");
-    return `default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ${ws}; img-src 'self' data:; media-src 'self' blob:; worklet-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
+    return `default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ${ws}; img-src 'self' data: https://logos.composio.dev; media-src 'self' blob:; worklet-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
   }
-  return "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; media-src 'self' blob:; worklet-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+  return "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data: https://logos.composio.dev; media-src 'self' blob:; worklet-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 }
 
 function hardenSession(ses) {
@@ -401,6 +446,7 @@ app.whenReady().then(() => {
   spawnSidecar();
   createWindow();
   if (smoke) runSmoke();
+  else startUpdates(app);
 });
 
 app.on("window-all-closed", () => app.quit());

@@ -12,9 +12,16 @@ export interface UserError {
   retryable: boolean;
   /** Short redacted technical summary (<= ~200 chars) for a collapsed "Details" section. */
   detail?: string;
+  /** Optional opaque support correlation ID; never part of the logged error text. */
+  requestId?: string;
 }
 
 const MAX_DETAIL = 200;
+
+export function supportRequestId(value: unknown): string | undefined {
+  return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value)
+    && redactSecrets(value) === value ? value : undefined;
+}
 
 /** One-line, redacted, capped: no stack frames, no newlines, no key material. */
 export function shortDetail(e: unknown, max = MAX_DETAIL): string {

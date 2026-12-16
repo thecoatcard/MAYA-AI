@@ -21,8 +21,12 @@ export interface AuthApi {
   status(): Promise<AuthSession>;
   requestOtp(req: { email: string; baseUrl?: string }): Promise<{ ok: boolean; email?: string; message?: string; error?: string; code?: string }>;
   verifyOtp(req: { email: string; otp: string; referralCode?: string; baseUrl?: string }): Promise<{ ok: boolean; session?: AuthSession; message?: string; error?: string; code?: string }>;
-  logout(): Promise<{ ok: boolean; session?: AuthSession; warning?: string }>;
+  logout(): Promise<{ ok: boolean; session?: AuthSession; warning?: string; error?: string }>;
   quota(): Promise<{ ok: boolean; quota?: AiMagicQuota; error?: string; code?: string }>;
+  liveStatus?(): Promise<{ available: boolean; enrolled: boolean; enrollment?: "not_enrolled" | "enrolled" | "revoked" | "unavailable"; error?: string }>;
+  liveEnroll?(): Promise<{ ok: boolean; error?: string; cancelled?: boolean }>;
+  livePrepare?(): Promise<{ ok: boolean; error?: string }>;
+  liveCancel?(): Promise<void>;
   onSessionChanged(cb: (session: AuthSession) => void): () => void;
 }
 

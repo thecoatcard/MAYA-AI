@@ -55,6 +55,10 @@ contextBridge.exposeInMainWorld("coatcard", {
     verifyOtp: (req) => ipcRenderer.invoke("auth_verify_otp", req),
     logout: () => ipcRenderer.invoke("auth_logout"),
     quota: () => ipcRenderer.invoke("auth_quota"),
+    liveStatus: () => ipcRenderer.invoke("auth_live_status"),
+    liveEnroll: () => ipcRenderer.invoke("auth_live_enroll"),
+    livePrepare: () => ipcRenderer.invoke("auth_live_prepare"),
+    liveCancel: () => ipcRenderer.invoke("auth_live_cancel"),
     onSessionChanged: (cb) => {
       const h = (_e, s) => cb(s);
       ipcRenderer.on("auth-session-changed", h);

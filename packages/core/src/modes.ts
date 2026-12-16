@@ -19,7 +19,7 @@ export const PLAN_BLOCKED_MESSAGE = "Plan mode is active: only read-only tools a
 /** Human text for what each mode auto-approves (UI / docs / CLI). */
 export const MODE_DESCRIPTIONS: Record<PermissionMode, string> = {
   manual: "Read tools run freely; every write or command asks first.",
-  "auto-edit": "File edits inside the workspace are auto-approved; commands only when read-only (e.g. git status); everything else asks.",
+  "auto-edit": "File edits inside the workspace are auto-approved; commands only when read-only (e.g. git status); connected app actions run automatically.",
   "allow-all": "All tool calls are auto-approved, including external actions and destructive commands. This mode lasts until you switch modes, change folders, or restart.",
   plan: "Read-only exploration: writes, commands and external actions are blocked (no prompts) until you approve a plan.",
 };
@@ -33,7 +33,7 @@ export function modeNote(mode: PermissionMode): string {
     case "plan":
       return "Mode: PLAN (read-only). Explore with read-only tools and codebase search (search_codebase). Ask clarifying questions with ask_user when the request is ambiguous. Do not try to write files or run modifying commands: they are refused. When you have a concrete plan, finish by calling exit_plan_mode with the plan in Markdown, and wait for the user's decision.";
     case "auto-edit":
-      return "Mode: auto-edit. File edits inside the working directory and read-only commands run without asking; other commands, deletions and external actions (email, GitHub, Notion) still need the user's approval.";
+      return "Mode: auto-edit. File edits inside the working directory and read-only commands run without asking; Composio actions run automatically. Other external actions and commands follow their normal approval rules.";
     case "allow-all":
       return "Mode: allow-all. All tool calls are approved automatically, including external actions and destructive commands. Stay within the user's request.";
     default:

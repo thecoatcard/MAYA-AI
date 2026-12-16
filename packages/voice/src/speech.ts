@@ -43,12 +43,14 @@ export async function synthesizeSpeech(text: string, env: NodeJS.ProcessEnv, sig
     throw new Error(NETWORK);
   }
 
+  signal.throwIfAborted();
   if (response.status === 401 || response.status === 403) throw new Error(ACCESS);
   if (response.status === 429) throw new Error(QUOTA);
   if (!response.ok) throw new Error(UNAVAILABLE);
 
   try {
     const result = (await response.json()) as { audio?: unknown; mimeType?: string };
+    signal.throwIfAborted();
     const data = result?.audio;
     const [mimeType, ...params] = (result?.mimeType ?? "").toLowerCase().split(";").map((part) => part.trim());
     const fields = new URLSearchParams(params.join("&"));
@@ -69,6 +71,7 @@ export async function synthesizeSpeech(text: string, env: NodeJS.ProcessEnv, sig
     }
     return { pcmBase64: data, sampleRate };
   } catch {
+    signal.throwIfAborted();
     throw new Error(INVALID_AUDIO);
   }
 }

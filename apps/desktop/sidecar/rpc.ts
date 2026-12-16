@@ -3,7 +3,7 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import {
-  CheckpointStore, MemoryStore, describeError, logDetail, shortDetail, type UserError, ModeController, SkillManager, PERMISSION_MODES, desktopMemoryDir, PERSISTABLE_MODES, applyPatch, formatProjectContext, loadWorkspaceMode, newSessionId, patchSchema, projectInfo, saveWorkspaceMode,
+  CheckpointStore, MemoryStore, describeError, supportRequestId, logDetail, shortDetail, type UserError, ModeController, SkillManager, PERMISSION_MODES, desktopMemoryDir, PERSISTABLE_MODES, applyPatch, formatProjectContext, loadWorkspaceMode, newSessionId, patchSchema, projectInfo, saveWorkspaceMode,
   type ApprovedBy, type AskInfo, type Decision, type DecisionDetail, type Message, type PermissionMode, type PlanReview,
   IMAGE_ID, IMAGE_LIMITS, base64Chars, decodeImages, deleteAttachments, findAttachment, imageExt, imagePart, imageRefs, readAttachment, safeImageName, saveAttachment, type DecodedImage, type ImagePart,
 } from "@coatcard/core";
@@ -44,15 +44,19 @@ export interface ToolLike {
   preview?(args: any, ctx: { cwd: string }): Promise<unknown>;
 }
 export type AskFn = (tool: ToolLike, args: unknown, preview?: unknown, info?: AskInfo) => Promise<Decision | DecisionDetail>;
+import type { VoiceTransport } from "../shared/liveAvailability.js";
+
 export interface VoiceEventsLike {
   onAudio(pcm: Uint8Array): void;
   onText(text: string, role: "user" | "model"): void;
+  onChatRequest?(request: string, signal: AbortSignal): Promise<string>;
+  onTurnComplete?(): void;
   onInterrupted(): void;
   onToolStatus?(name: string, status: "run" | "denied" | "error" | "done"): void;
   onReconnect?(i: { from: string; to: string; reason: string }): void;
   onClose(reason: string): void;
 }
-export interface VoiceSessionLike { sendAudio(p: Uint8Array): void; sendText(t: string): void; close(): void }
+export interface VoiceSessionLike { endAudio?(): void; sendAudio(p: Uint8Array): void; sendText(t: string): void; close(): void }
 export type DeltaLike = { type: "text"; text: string } | { type: "thought"; text: string } | { type: "reset" };
 export interface TextAgentLike {
   send(text: string, opts?: { thinking?: boolean; images?: ImagePart[] }): Promise<string>;
@@ -121,7 +125,7 @@ export interface TaskAgentHandlers {
 export interface Deps {
   /** Build the text agent; `ask` routes permission prompts to the UI. */
   makeAgent(h: AgentHandlers): TextAgentLike;
-  startVoice(h: { ask: AskFn; askUser: AskUser; events: VoiceEventsLike; cwd: string; modes: ModeController }): Promise<VoiceSessionLike>;
+  startVoice(h: { ask: AskFn; askUser: AskUser; events: VoiceEventsLike; cwd: string; modes: ModeController; signal: AbortSignal; transport: VoiceTransport }): Promise<VoiceSessionLike>;
   /** Separate agent (own history) for background tasks. Defaults to makeAgent with no-op text handlers. */
   makeTaskAgent?(h: TaskAgentHandlers): TaskAgentLike;
   workspace?: Workspace;
@@ -232,7 +236,8 @@ const schemas = {
   "secrets.clear": z.object({}).passthrough(),
   "activity.list": empty,
   "settings.get": empty,
-  "voice.start": z.object({}).passthrough(),
+  "voice.start": z.object({ transport: z.enum(["direct", "native"]).default("direct") }).passthrough(),
+  "voice.audioEnd": empty,
   "voice.audio": z.object({ pcmBase64: z.string().max(LIMITS.audioB64).regex(B64) }),
   "voice.text": z.object({ text: z.string().min(1).max(LIMITS.voiceText) }),
   "voice.stop": z.object({}).passthrough(),
@@ -271,7 +276,8 @@ export function userError(e: unknown): UserError {
   const pre = e instanceof Error && !(e as any).summary ? Object.assign(new Error(redactSecrets(e.message)), { name: e.name, status: (e as any).status, code: (e as any).code }) : typeof e === "string" ? redactSecrets(e) : e;
   const u = describeError(pre);
   const r = (s: string, n: number) => redactSecrets(s).slice(0, n);
-  return { ...u, message: r(u.message, 300), ...(u.hint ? { hint: r(u.hint, 240) } : {}), ...(u.detail ? { detail: r(u.detail, 220) } : {}) };
+  const requestId = u.kind === "cancelled" ? undefined : supportRequestId((e as { requestId?: unknown } | null)?.requestId);
+  return { ...u, ...(requestId ? { requestId } : {}), message: r(u.message, 300), ...(u.hint ? { hint: r(u.hint, 240) } : {}), ...(u.detail ? { detail: r(u.detail, 220) } : {}) };
 }
 const rpcMsg = (e: unknown) => { const u = describeError(e); return u.kind === "unknown" ? shortDetail(e, 300) : [u.message, u.hint].filter(Boolean).join(" "); };
 
@@ -286,7 +292,8 @@ export class Rpc {
   private agent?: TextAgentLike;
   private voice?: VoiceSessionLike;
   private voiceGen = 0;
-  private voiceStarting = false;
+  private voiceStarting?: { controller: AbortController; transport: VoiceTransport };
+  private activeVoiceTransport?: VoiceTransport;
   private speechRequests = new Map<string, AbortController>();
   private instagramDraft?: AbortController;
   private chatQueue: Promise<unknown> = Promise.resolve();
@@ -590,10 +597,20 @@ export class Rpc {
     await this.flushVoiceTranscript();
   }
 
+  stopNativeVoice() {
+    if (this.activeVoiceTransport === "native" || this.voiceStarting?.transport === "native") {
+      this.stopVoice("AiMagic Live authorization changed");
+      void this.flushVoiceTranscript();
+    }
+  }
+
   private stopVoice(reason: string) {
     const v = this.voice;
     this.voice = undefined;
+    this.activeVoiceTransport = undefined;
     this.voiceGen++;
+    this.voiceStarting?.controller.abort();
+    this.voiceStarting = undefined;
     v?.close();
     this.denyPending("voice");
     if (v) this.emit("voice.closed", { reason });
@@ -909,12 +926,21 @@ export class Rpc {
         this.cancelSpeech(p.requestId.toLowerCase());
         return { ok: true };
       case "voice.start": {
-        if (this.voice || this.voiceStarting) return { ok: true, already: true };
-        this.voiceStarting = true;
+        if (this.voice) return this.activeVoiceTransport === p.transport
+          ? { ok: true, already: true } : { ok: false, otherTransportActive: true };
+        if (this.voiceStarting) {
+          // Preserve the published Direct RPC acknowledgement for duplicate Direct calls only.
+          return p.transport === "direct" && this.voiceStarting.transport === "direct"
+            ? { ok: true, already: true } : { ok: false, connecting: true };
+        }
+        const start = new AbortController();
+        this.voiceStarting = { controller: start, transport: p.transport };
         const gen = ++this.voiceGen;
         const vsteps = (this.voiceSteps = new VoiceSteps(this.emit));
         try {
           const session = await this.deps.startVoice({
+            signal: start.signal,
+            transport: p.transport,
             ask: this.askFor("voice"),
             askUser: this.questions.asker("voice", { turnId: () => "voice" }),
             cwd,
@@ -926,6 +952,7 @@ export class Rpc {
                 this.recordVoiceTranscript(role, text);
                 this.emit("voice.transcript", { text, role });
               },
+              onTurnComplete: () => { if (gen === this.voiceGen) this.emit("voice.turnComplete", {}); },
               onInterrupted: () => { if (gen === this.voiceGen) this.emit("voice.interrupted", {}); },
               onToolStatus: (name, status) => {
                 if (gen !== this.voiceGen) return;
@@ -941,6 +968,7 @@ export class Rpc {
               onClose: (reason) => {
                 if (gen !== this.voiceGen) return; // stale session
                 this.voice = undefined;
+                this.activeVoiceTransport = undefined;
                 void this.flushVoiceTranscript();
                 this.denyPending("voice");
                 const r = shortDetail(reason, 300);
@@ -952,15 +980,20 @@ export class Rpc {
           });
           if (gen !== this.voiceGen) { session.close(); return { ok: false, stopped: true }; } // stopped while starting
           this.voice = session;
+          this.activeVoiceTransport = p.transport;
           this.activity.push("voice", "Voice started", "ok");
         } catch (e) {
+          if (start.signal.aborted) return { ok: false, stopped: true };
           this.activity.push("error", `Voice failed to start: ${userError(e).message}`, "error");
           throw e;
         } finally {
-          this.voiceStarting = false;
+          if (this.voiceStarting?.controller === start) this.voiceStarting = undefined;
         }
         return { ok: true };
       }
+      case "voice.audioEnd":
+        this.voice?.endAudio?.();
+        return { ok: !!this.voice };
       case "voice.audio":
         this.voice?.sendAudio(new Uint8Array(Buffer.from(p.pcmBase64, "base64")));
         return { ok: !!this.voice };
@@ -972,7 +1005,10 @@ export class Rpc {
       case "voice.stop": {
         const v = this.voice;
         this.voice = undefined;
+        this.activeVoiceTransport = undefined;
         this.voiceGen++; // invalidates a start in flight and any late events
+        this.voiceStarting?.controller.abort();
+        this.voiceStarting = undefined;
         v?.close();
         this.denyPending("voice");
         if (v) this.activity.push("voice", "Voice stopped", "ok");
@@ -1124,8 +1160,11 @@ export class Rpc {
     this.instagramDraft?.abort();
     for (const id of this.speechRequests.keys()) this.cancelSpeech(id);
     this.voiceGen++;
+    this.voiceStarting?.controller.abort();
+    this.voiceStarting = undefined;
     this.voice?.close();
     this.voice = undefined;
+    this.activeVoiceTransport = undefined;
     this.tasks.abortAll();
     void this.tasks.flush();
     this.offJobs?.(); this.offJobs = undefined;
