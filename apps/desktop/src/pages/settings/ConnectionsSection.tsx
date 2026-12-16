@@ -11,7 +11,8 @@ import type { SettingsInfo } from "../../lib/types.js";
 import { Banner, Input } from "../../ui/index.js";
 import { Group, Row } from "./ui.js";
 import { ComposioSection } from "./ComposioSection.js";
-import { readVoiceTransport, VOICE_PREFERENCE_UNAVAILABLE, VOICE_TRANSPORT_KEY, type VoiceTransport } from "../../../shared/liveAvailability.js";
+import { VOICE_PREFERENCE_UNAVAILABLE, type VoiceTransport } from "../../../shared/liveAvailability.js";
+import { getDeviceVoiceTransport, setDeviceVoiceTransport } from "../../lib/voicePreference.js";
 
 /* ---------------- data ---------------- */
 
@@ -130,13 +131,13 @@ function AiMagicCard({ d }: { d: Data }) {
   const modelBaseline = useRef({ models: "", live: "", decision: "" });
   const loaded = useRef(false);
   const [voiceTransport, setVoiceTransport] = useState<VoiceTransport | null>(() => {
-    try { return typeof window === "undefined" ? "direct" : readVoiceTransport(window.localStorage); }
+    try { return getDeviceVoiceTransport(); }
     catch { return null; }
   });
   const voiceSetupRevision = useRef(0);
   const selectVoiceTransport = (mode: VoiceTransport) => {
     try {
-      window.localStorage.setItem(VOICE_TRANSPORT_KEY, mode);
+      setDeviceVoiceTransport(mode);
       voiceSetupRevision.current++;
       setVoiceSetup(null);
       setVoiceTransport(mode);

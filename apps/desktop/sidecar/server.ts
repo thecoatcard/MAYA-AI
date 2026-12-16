@@ -146,7 +146,7 @@ rl.on("line", async (line) => {
     const identity = m.params?.identity;
     if (identity === null) {
       nextVoiceIdentity = undefined;
-      await rpc.handle({ method: "voice.stop" });
+      rpc.stopNativeVoice();
     } else if (typeof identity?.installationId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(identity.installationId) &&
         typeof identity?.accessToken === "string" && /^[A-Za-z0-9._~-]{16,8192}$/.test(identity.accessToken)) {
       registerSecret(identity.accessToken);

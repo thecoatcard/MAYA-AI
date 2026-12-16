@@ -5,7 +5,8 @@ import { micOpen } from "../audio/gate.js";
 import { emitLevel, simulatedLevel } from "../audio/levels.js";
 import { layoutStore } from "../lib/layout/store.js";
 import { notify } from "../lib/workbench/notify.js";
-import { LIVE_UNAVAILABLE, readVoiceTransport, VOICE_PREFERENCE_UNAVAILABLE, liveStartNotice, type VoiceTransport } from "../../shared/liveAvailability.js";
+import { LIVE_UNAVAILABLE, VOICE_PREFERENCE_UNAVAILABLE, liveStartNotice, type VoiceTransport } from "../../shared/liveAvailability.js";
+import { getDeviceVoiceTransport } from "../lib/voicePreference.js";
 import { getAuthApi } from "../lib/auth.js";
 
 const isTextInput = (t: EventTarget | null) => {
@@ -85,7 +86,7 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
     let setupNotice: string | undefined;
     try {
       selectedTransport.current = null;
-      const mode = tp.mock ? "direct" : readVoiceTransport(window.localStorage);
+      const mode = tp.mock ? "direct" : getDeviceVoiceTransport();
       selectedTransport.current = mode;
       const auth = mode === "native" ? getAuthApi() : null;
       if (mode === "native") {

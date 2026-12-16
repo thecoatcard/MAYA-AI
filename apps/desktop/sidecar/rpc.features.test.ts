@@ -24,7 +24,7 @@ const dirs: string[] = [];
 const tmp = async (p = "cc-desk-") => { const d = await mkdtemp(join(tmpdir(), p)); dirs.push(d); return d; };
 afterEach(async () => { for (const d of dirs.splice(0)) await rm(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); });
 
-interface Opts { env?: NodeJS.ProcessEnv; probes?: Deps["probes"]; disk?: boolean; stateFile?: boolean; agent?: (h: AgentHandlers, history: Message[]) => TextAgentLike["send"]; taskAgent?: Deps["makeTaskAgent"]; voiceMode?: (mode: "direct" | "native") => void }
+interface Opts { env?: NodeJS.ProcessEnv; probes?: Deps["probes"]; disk?: boolean; stateFile?: boolean; agent?: (h: AgentHandlers, history: Message[]) => TextAgentLike["send"]; taskAgent?: Deps["makeTaskAgent"]; voiceMode?: (mode: "direct" | "native") => void | Promise<void> }
 async function setup(o: Opts = {}) {
   const cwd = await tmp();
   const stateDir = await tmp("cc-state-");
@@ -56,7 +56,7 @@ async function setup(o: Opts = {}) {
     },
     makeTaskAgent: o.taskAgent,
     startVoice: async ({ events, transport }) => {
-      o.voiceMode?.(transport);
+      await o.voiceMode?.(transport);
       voiceEvents = events;
       return { sendAudio: vi.fn(), sendText: vi.fn(), close: vi.fn() };
     },
@@ -75,11 +75,33 @@ describe("validation", () => {
     const invalid = await s.call("voice.start", { transport: "unexpected" });
     expect(invalid.error).toMatch(/invalid params/i);
     await s.ok("voice.start");
+    expect(await s.ok("voice.start", { transport: "native" })).toEqual({ ok: false, otherTransportActive: true });
+    s.rpc.stopNativeVoice(); // native revocation must not stop the independent legacy session
+    expect(await s.ok("voice.start")).toEqual({ ok: true, already: true });
     await s.ok("voice.stop");
     await s.ok("voice.start", { transport: "native" });
-    await s.ok("voice.stop");
+    expect(await s.ok("voice.start")).toEqual({ ok: false, otherTransportActive: true });
+    s.rpc.stopNativeVoice();
     expect(modes).toEqual(["direct", "native"]);
   });
+  it("a pending Native connection does not acknowledge ready or allow Direct to replace it", async () => {
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    const started = vi.fn(() => pending);
+    const s = await setup({ voiceMode: started });
+    const opening = s.ok("voice.start", { transport: "native" });
+    await until(() => started.mock.calls.length === 1);
+    try {
+      expect(await s.ok("voice.start", { transport: "native" })).toEqual({ ok: false, connecting: true });
+      expect(await s.ok("voice.start", { transport: "direct" })).toEqual({ ok: false, connecting: true });
+      expect(started).toHaveBeenCalledTimes(1);
+    } finally {
+      finish();
+      await opening;
+      await s.ok("voice.stop");
+    }
+  });
+
   it("rejects bad params for every new method", async () => {
     const { call } = await setup();
     const bad: [string, any][] = [

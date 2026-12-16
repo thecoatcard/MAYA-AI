@@ -292,7 +292,8 @@ export class Rpc {
   private agent?: TextAgentLike;
   private voice?: VoiceSessionLike;
   private voiceGen = 0;
-  private voiceStarting?: AbortController;
+  private voiceStarting?: { controller: AbortController; transport: VoiceTransport };
+  private activeVoiceTransport?: VoiceTransport;
   private speechRequests = new Map<string, AbortController>();
   private instagramDraft?: AbortController;
   private chatQueue: Promise<unknown> = Promise.resolve();
@@ -596,11 +597,19 @@ export class Rpc {
     await this.flushVoiceTranscript();
   }
 
+  stopNativeVoice() {
+    if (this.activeVoiceTransport === "native" || this.voiceStarting?.transport === "native") {
+      this.stopVoice("AiMagic Live authorization changed");
+      void this.flushVoiceTranscript();
+    }
+  }
+
   private stopVoice(reason: string) {
     const v = this.voice;
     this.voice = undefined;
+    this.activeVoiceTransport = undefined;
     this.voiceGen++;
-    this.voiceStarting?.abort();
+    this.voiceStarting?.controller.abort();
     this.voiceStarting = undefined;
     v?.close();
     this.denyPending("voice");
@@ -917,10 +926,15 @@ export class Rpc {
         this.cancelSpeech(p.requestId.toLowerCase());
         return { ok: true };
       case "voice.start": {
-        if (this.voice) return { ok: true, already: true };
-        if (this.voiceStarting) return { ok: false, connecting: true };
+        if (this.voice) return this.activeVoiceTransport === p.transport
+          ? { ok: true, already: true } : { ok: false, otherTransportActive: true };
+        if (this.voiceStarting) {
+          // Preserve the published Direct RPC acknowledgement for duplicate Direct calls only.
+          return p.transport === "direct" && this.voiceStarting.transport === "direct"
+            ? { ok: true, already: true } : { ok: false, connecting: true };
+        }
         const start = new AbortController();
-        this.voiceStarting = start;
+        this.voiceStarting = { controller: start, transport: p.transport };
         const gen = ++this.voiceGen;
         const vsteps = (this.voiceSteps = new VoiceSteps(this.emit));
         try {
@@ -954,6 +968,7 @@ export class Rpc {
               onClose: (reason) => {
                 if (gen !== this.voiceGen) return; // stale session
                 this.voice = undefined;
+                this.activeVoiceTransport = undefined;
                 void this.flushVoiceTranscript();
                 this.denyPending("voice");
                 const r = shortDetail(reason, 300);
@@ -965,13 +980,14 @@ export class Rpc {
           });
           if (gen !== this.voiceGen) { session.close(); return { ok: false, stopped: true }; } // stopped while starting
           this.voice = session;
+          this.activeVoiceTransport = p.transport;
           this.activity.push("voice", "Voice started", "ok");
         } catch (e) {
           if (start.signal.aborted) return { ok: false, stopped: true };
           this.activity.push("error", `Voice failed to start: ${userError(e).message}`, "error");
           throw e;
         } finally {
-          if (this.voiceStarting === start) this.voiceStarting = undefined;
+          if (this.voiceStarting?.controller === start) this.voiceStarting = undefined;
         }
         return { ok: true };
       }
@@ -989,8 +1005,9 @@ export class Rpc {
       case "voice.stop": {
         const v = this.voice;
         this.voice = undefined;
+        this.activeVoiceTransport = undefined;
         this.voiceGen++; // invalidates a start in flight and any late events
-        this.voiceStarting?.abort();
+        this.voiceStarting?.controller.abort();
         this.voiceStarting = undefined;
         v?.close();
         this.denyPending("voice");
@@ -1143,8 +1160,11 @@ export class Rpc {
     this.instagramDraft?.abort();
     for (const id of this.speechRequests.keys()) this.cancelSpeech(id);
     this.voiceGen++;
+    this.voiceStarting?.controller.abort();
+    this.voiceStarting = undefined;
     this.voice?.close();
     this.voice = undefined;
+    this.activeVoiceTransport = undefined;
     this.tasks.abortAll();
     void this.tasks.flush();
     this.offJobs?.(); this.offJobs = undefined;
