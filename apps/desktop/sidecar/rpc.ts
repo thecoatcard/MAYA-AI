@@ -44,15 +44,19 @@ export interface ToolLike {
   preview?(args: any, ctx: { cwd: string }): Promise<unknown>;
 }
 export type AskFn = (tool: ToolLike, args: unknown, preview?: unknown, info?: AskInfo) => Promise<Decision | DecisionDetail>;
+import type { VoiceTransport } from "../shared/liveAvailability.js";
+
 export interface VoiceEventsLike {
   onAudio(pcm: Uint8Array): void;
   onText(text: string, role: "user" | "model"): void;
+  onChatRequest?(request: string, signal: AbortSignal): Promise<string>;
+  onTurnComplete?(): void;
   onInterrupted(): void;
   onToolStatus?(name: string, status: "run" | "denied" | "error" | "done"): void;
   onReconnect?(i: { from: string; to: string; reason: string }): void;
   onClose(reason: string): void;
 }
-export interface VoiceSessionLike { sendAudio(p: Uint8Array): void; sendText(t: string): void; close(): void }
+export interface VoiceSessionLike { endAudio?(): void; sendAudio(p: Uint8Array): void; sendText(t: string): void; close(): void }
 export type DeltaLike = { type: "text"; text: string } | { type: "thought"; text: string } | { type: "reset" };
 export interface TextAgentLike {
   send(text: string, opts?: { thinking?: boolean; images?: ImagePart[] }): Promise<string>;
@@ -121,7 +125,7 @@ export interface TaskAgentHandlers {
 export interface Deps {
   /** Build the text agent; `ask` routes permission prompts to the UI. */
   makeAgent(h: AgentHandlers): TextAgentLike;
-  startVoice(h: { ask: AskFn; askUser: AskUser; events: VoiceEventsLike; cwd: string; modes: ModeController }): Promise<VoiceSessionLike>;
+  startVoice(h: { ask: AskFn; askUser: AskUser; events: VoiceEventsLike; cwd: string; modes: ModeController; signal: AbortSignal; transport: VoiceTransport }): Promise<VoiceSessionLike>;
   /** Separate agent (own history) for background tasks. Defaults to makeAgent with no-op text handlers. */
   makeTaskAgent?(h: TaskAgentHandlers): TaskAgentLike;
   workspace?: Workspace;
@@ -232,7 +236,8 @@ const schemas = {
   "secrets.clear": z.object({}).passthrough(),
   "activity.list": empty,
   "settings.get": empty,
-  "voice.start": z.object({}).passthrough(),
+  "voice.start": z.object({ transport: z.enum(["direct", "native"]).default("direct") }).passthrough(),
+  "voice.audioEnd": empty,
   "voice.audio": z.object({ pcmBase64: z.string().max(LIMITS.audioB64).regex(B64) }),
   "voice.text": z.object({ text: z.string().min(1).max(LIMITS.voiceText) }),
   "voice.stop": z.object({}).passthrough(),
@@ -287,7 +292,7 @@ export class Rpc {
   private agent?: TextAgentLike;
   private voice?: VoiceSessionLike;
   private voiceGen = 0;
-  private voiceStarting = false;
+  private voiceStarting?: AbortController;
   private speechRequests = new Map<string, AbortController>();
   private instagramDraft?: AbortController;
   private chatQueue: Promise<unknown> = Promise.resolve();
@@ -595,6 +600,8 @@ export class Rpc {
     const v = this.voice;
     this.voice = undefined;
     this.voiceGen++;
+    this.voiceStarting?.abort();
+    this.voiceStarting = undefined;
     v?.close();
     this.denyPending("voice");
     if (v) this.emit("voice.closed", { reason });
@@ -910,12 +917,16 @@ export class Rpc {
         this.cancelSpeech(p.requestId.toLowerCase());
         return { ok: true };
       case "voice.start": {
-        if (this.voice || this.voiceStarting) return { ok: true, already: true };
-        this.voiceStarting = true;
+        if (this.voice) return { ok: true, already: true };
+        if (this.voiceStarting) return { ok: false, connecting: true };
+        const start = new AbortController();
+        this.voiceStarting = start;
         const gen = ++this.voiceGen;
         const vsteps = (this.voiceSteps = new VoiceSteps(this.emit));
         try {
           const session = await this.deps.startVoice({
+            signal: start.signal,
+            transport: p.transport,
             ask: this.askFor("voice"),
             askUser: this.questions.asker("voice", { turnId: () => "voice" }),
             cwd,
@@ -927,6 +938,7 @@ export class Rpc {
                 this.recordVoiceTranscript(role, text);
                 this.emit("voice.transcript", { text, role });
               },
+              onTurnComplete: () => { if (gen === this.voiceGen) this.emit("voice.turnComplete", {}); },
               onInterrupted: () => { if (gen === this.voiceGen) this.emit("voice.interrupted", {}); },
               onToolStatus: (name, status) => {
                 if (gen !== this.voiceGen) return;
@@ -955,13 +967,17 @@ export class Rpc {
           this.voice = session;
           this.activity.push("voice", "Voice started", "ok");
         } catch (e) {
+          if (start.signal.aborted) return { ok: false, stopped: true };
           this.activity.push("error", `Voice failed to start: ${userError(e).message}`, "error");
           throw e;
         } finally {
-          this.voiceStarting = false;
+          if (this.voiceStarting === start) this.voiceStarting = undefined;
         }
         return { ok: true };
       }
+      case "voice.audioEnd":
+        this.voice?.endAudio?.();
+        return { ok: !!this.voice };
       case "voice.audio":
         this.voice?.sendAudio(new Uint8Array(Buffer.from(p.pcmBase64, "base64")));
         return { ok: !!this.voice };
@@ -974,6 +990,8 @@ export class Rpc {
         const v = this.voice;
         this.voice = undefined;
         this.voiceGen++; // invalidates a start in flight and any late events
+        this.voiceStarting?.abort();
+        this.voiceStarting = undefined;
         v?.close();
         this.denyPending("voice");
         if (v) this.activity.push("voice", "Voice stopped", "ok");

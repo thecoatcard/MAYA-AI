@@ -5,6 +5,8 @@ import { micOpen } from "../audio/gate.js";
 import { emitLevel, simulatedLevel } from "../audio/levels.js";
 import { layoutStore } from "../lib/layout/store.js";
 import { notify } from "../lib/workbench/notify.js";
+import { LIVE_UNAVAILABLE, readVoiceTransport, VOICE_PREFERENCE_UNAVAILABLE, liveStartNotice, type VoiceTransport } from "../../shared/liveAvailability.js";
+import { getAuthApi } from "../lib/auth.js";
 
 const isTextInput = (t: EventTarget | null) => {
   const el = t as HTMLElement | null;
@@ -29,6 +31,7 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
   const handsFreeRef = useRef(false);
   const starting = useRef<Promise<boolean> | null>(null);
   const attempt = useRef<AbortController | null>(null);
+  const selectedTransport = useRef<VoiceTransport | null>(null);
   const talkRequested = useRef(false);
   const pttRequested = useRef(false);
   const onT = useRef(onTranscript);
@@ -37,9 +40,15 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
   sim.current.talking = talking; sim.current.muted = muted;
 
   // One place decides whether mic audio flows.
-  useEffect(() => { audio.setOpen(micOpen({ talking, userMuted: muted, handsFree, pttHeld })); }, [audio, talking, muted, handsFree, pttHeld]);
+  useEffect(() => {
+    const open = live && micOpen({ talking, userMuted: muted, handsFree, pttHeld });
+    const wasOpen = !audio.muted;
+    audio.setOpen(open);
+    if (wasOpen && !open && live && !tp.mock) tp.call("voice.audioEnd", {});
+  }, [audio, tp, live, talking, muted, handsFree, pttHeld]);
 
   useEffect(() => tp.onEvent((ev, d) => {
+    if (!tp.mock && !liveRef.current && (!attempt.current || attempt.current.signal.aborted)) return;
     if (ev === "voice.audio") {
       setStatus("speaking");
       if (!tp.mock) void audio.enqueue(d.pcmBase64).catch(() => {
@@ -47,20 +56,22 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
       });
     }
     else if (ev === "voice.transcript") { if (tp.mock && d.role !== "user") sim.current.speakUntil = performance.now() + 2400; onT.current(d.role === "user" ? "user" : "model", String(d.text ?? "")); }
+    else if (ev === "voice.turnComplete") setStatus("listening");
     else if (ev === "voice.interrupted") { audio.flush(); setStatus("listening"); }
     else if (ev === "voice.reconnect") setStatus(`reconnecting ${d.from} -> ${d.to}`);
-    else if (ev === "voice.closed") {
+    else if (ev === "voice.closed" || ev === "sidecar.disconnected") {
       attempt.current?.abort();
       talkRequested.current = false; pttRequested.current = false;
       liveRef.current = false; handsFreeRef.current = false;
-      setLive(false); setTalking(false); setHandsFree(false); setMuted(false); setPttHeld(false); audio.stopMic(); audio.flush(); setStatus("disconnected");
+      setLive(false); setTalking(false); setHandsFree(false); setMuted(false); setPttHeld(false); audio.close(); setStatus("disconnected");
     }
   }), [tp, audio]);
 
   const stopSession = useCallback(() => {
     attempt.current?.abort();
     talkRequested.current = false; pttRequested.current = false;
-    tp.call("voice.stop"); audio.stopMic(); audio.flush();
+    tp.call("voice.stop"); audio.close();
+    if (!tp.mock && selectedTransport.current === "native") void getAuthApi()?.liveCancel?.().catch(() => {});
     liveRef.current = false; handsFreeRef.current = false;
     setLive(false); setTalking(false); setHandsFree(false); setMuted(false); setPttHeld(false); setStatus("idle");
   }, [tp, audio]);
@@ -71,8 +82,22 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
     attempt.current = controller;
     setStatus("connecting");
     let connected = false;
+    let setupNotice: string | undefined;
     try {
-      const response = await tp.request<{ ok: boolean }>("voice.start", {}, 45_000);
+      selectedTransport.current = null;
+      const mode = tp.mock ? "direct" : readVoiceTransport(window.localStorage);
+      selectedTransport.current = mode;
+      const auth = mode === "native" ? getAuthApi() : null;
+      if (mode === "native") {
+        if (!auth?.livePrepare) { setupNotice = LIVE_UNAVAILABLE; throw new Error(LIVE_UNAVAILABLE); }
+        const prepared = await auth.livePrepare();
+        if (controller.signal.aborted) return false;
+        if (!prepared.ok) {
+          setupNotice = prepared.error;
+          throw new Error("Live authorization unavailable");
+        }
+      }
+      const response = await tp.request<{ ok: boolean }>("voice.start", { transport: mode }, 45_000);
       if (controller.signal.aborted) return false;
       if (!response?.ok) throw new Error("Voice connection closed");
       connected = true;
@@ -80,13 +105,11 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
       if (controller.signal.aborted) return false;
       liveRef.current = true; setLive(true); setStatus("listening");
       return true;
-    } catch {
+    } catch (error) {
       if (!controller.signal.aborted) {
         stopSession();
         setStatus("unavailable");
-        notify.push({ tone: "error", key: "voice-start", text: connected
-          ? "Couldn’t start your microphone. Check microphone permissions and try again."
-          : "Couldn’t connect to Gemini Live. Check Settings → Plugin Marketplace and try again." });
+        notify.push({ tone: "error", key: "voice-start", text: setupNotice || (error instanceof Error && error.message === VOICE_PREFERENCE_UNAVAILABLE ? VOICE_PREFERENCE_UNAVAILABLE : !connected && selectedTransport.current === "direct" ? "Couldn’t connect to your direct voice provider. Check Settings → Plugin Marketplace and try again." : liveStartNotice(error, connected)) });
       }
       return false;
     } finally {
@@ -125,12 +148,14 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
     };
     const release = () => {
       if (!pttRequested.current) return;
-      pttRequested.current = false; setPttHeld(false); void open(false);
+      pttRequested.current = false; setPttHeld(false);
+      if (!handsFreeRef.current && starting.current) stopSession();
+      else void open(false);
     };
     window.addEventListener("keydown", down); window.addEventListener("keyup", up);
     window.addEventListener("blur", release);
     return () => { window.removeEventListener("keydown", down); window.removeEventListener("keyup", up); window.removeEventListener("blur", release); };
-  }, [open]);
+  }, [open, stopSession]);
 
   // Mock mode has no real audio: simulate mic and playback levels so the voice visuals can be exercised.
   useEffect(() => {
@@ -146,7 +171,16 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
     return () => { cancelAnimationFrame(raf); emitLevel("mic", 0); emitLevel("play", 0); };
   }, [tp, live]);
 
-  useEffect(() => () => { attempt.current?.abort(); audio.close(); }, [audio]);
+  useEffect(() => () => {
+    attempt.current?.abort();
+    if (starting.current || liveRef.current) {
+      tp.call("voice.stop");
+      if (!tp.mock && selectedTransport.current === "native") void getAuthApi()?.liveCancel?.().catch(() => {});
+    }
+    audio.close();
+  }, [audio, tp]);
 
-  return { live, talking, voiceOn, handsFree, muted, status, toggleVoice, toggleMute, stopSession, pushToTalk: open, liveRef };
+  // Expose the already-enforced gate to the renderer, including temporary unmute for push-to-talk.
+  const micActive = live && micOpen({ talking, userMuted: muted, handsFree, pttHeld });
+  return { live, talking, voiceOn, handsFree, muted, micActive, status, toggleVoice, toggleMute, stopSession, pushToTalk: open, liveRef };
 }

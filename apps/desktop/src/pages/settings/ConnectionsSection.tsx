@@ -11,6 +11,7 @@ import type { SettingsInfo } from "../../lib/types.js";
 import { Banner, Input } from "../../ui/index.js";
 import { Group, Row } from "./ui.js";
 import { ComposioSection } from "./ComposioSection.js";
+import { readVoiceTransport, VOICE_PREFERENCE_UNAVAILABLE, VOICE_TRANSPORT_KEY, type VoiceTransport } from "../../../shared/liveAvailability.js";
 
 /* ---------------- data ---------------- */
 
@@ -128,6 +129,53 @@ function AiMagicCard({ d }: { d: Data }) {
   const [models, setModels] = useState(""), [live, setLive] = useState(""), [decision, setDecision] = useState("");
   const modelBaseline = useRef({ models: "", live: "", decision: "" });
   const loaded = useRef(false);
+  const [voiceTransport, setVoiceTransport] = useState<VoiceTransport | null>(() => {
+    try { return typeof window === "undefined" ? "direct" : readVoiceTransport(window.localStorage); }
+    catch { return null; }
+  });
+  const voiceSetupRevision = useRef(0);
+  const selectVoiceTransport = (mode: VoiceTransport) => {
+    try {
+      window.localStorage.setItem(VOICE_TRANSPORT_KEY, mode);
+      voiceSetupRevision.current++;
+      setVoiceSetup(null);
+      setVoiceTransport(mode);
+      setAuthMsg(null);
+    } catch { setAuthMsg({ tone: "error", text: VOICE_PREFERENCE_UNAVAILABLE }); }
+  };
+  const [voiceSetup, setVoiceSetup] = useState<{ available: boolean; enrolled: boolean; enrollment?: "not_enrolled" | "enrolled" | "revoked" | "unavailable" } | null>(null);
+  const refreshVoiceSetup = useCallback(async () => {
+    if (!auth?.liveStatus || voiceTransport !== "native") return;
+    const request = ++voiceSetupRevision.current;
+    const authRequest = authGeneration.current;
+    try {
+      const status = await auth.liveStatus();
+      if (request === voiceSetupRevision.current && authRequest === authGeneration.current) setVoiceSetup(status);
+    } catch {
+      if (request === voiceSetupRevision.current && authRequest === authGeneration.current) setVoiceSetup({ available: false, enrolled: false });
+    }
+  }, [auth, voiceTransport]);
+
+  useEffect(() => {
+    if (session?.authenticated && voiceTransport === "native") void refreshVoiceSetup();
+    else setVoiceSetup(null);
+    return () => { voiceSetupRevision.current++; };
+  }, [session?.authenticated, session?.email, voiceTransport, refreshVoiceSetup]);
+
+  const enableLive = async () => {
+    if (!auth?.liveEnroll || authBusy || !voiceSetup?.available || voiceSetup.enrolled) return;
+    setAuthBusy(true); setAuthMsg(null);
+    try {
+      const result = await auth.liveEnroll();
+      if (result.cancelled) return;
+      setAuthMsg(result.ok ? { tone: "ok", text: "This device is enrolled for AiMagic Live." }
+        : { tone: "error", text: result.error || "Could not enable AiMagic Live. Try again." });
+      await refreshVoiceSetup();
+    } catch {
+      setAuthMsg({ tone: "error", text: "Could not enable AiMagic Live. Try again." });
+    } finally { setAuthBusy(false); }
+  };
+
   const refreshAuth = useCallback(async () => {
     if (!auth) return;
     const request = ++authGeneration.current;
@@ -257,6 +305,21 @@ function AiMagicCard({ d }: { d: Data }) {
               </button>
             )}
           </div>
+          {auth?.liveStatus && <fieldset>
+            <legend>Voice transport for new sessions</legend>
+            <label><input type="radio" name="voice-transport" checked={voiceTransport === "direct"} onChange={() => selectVoiceTransport("direct")} /> Direct Gemini (existing configured key)</label>
+            <label><input type="radio" name="voice-transport" checked={voiceTransport === "native"} onChange={() => selectVoiceTransport("native")} /> AiMagic Live (requires device enrollment)</label>
+            <p className="small muted">AiMagic Live never falls back to Direct Gemini. Restart voice after changing this choice.</p>
+            {voiceTransport === null && <p role="alert">{VOICE_PREFERENCE_UNAVAILABLE}</p>}
+          </fieldset>}
+          {voiceTransport === "native" && voiceSetup?.available && !voiceSetup.enrolled && (
+            <button type="button" className="btn small" disabled={authBusy} onClick={() => void enableLive()}>Enable Live Voice</button>
+          )}
+          {voiceTransport === "native" && voiceSetup && <span className="small muted">{voiceSetup.enrollment === "revoked"
+            ? "Live Voice enrollment was revoked. Text Chat remains available."
+            : voiceSetup.available
+              ? voiceSetup.enrolled ? "Live Voice is enrolled on this device." : "Live Voice requires one-time device enrollment."
+              : "Live Voice enrollment could not be verified. Text Chat remains available."}</span>}
           {quota && (
             <div style={{ display: "grid", gap: 5 }}>
               <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, opacity: 0.85 }}>

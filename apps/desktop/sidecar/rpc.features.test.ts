@@ -24,7 +24,7 @@ const dirs: string[] = [];
 const tmp = async (p = "cc-desk-") => { const d = await mkdtemp(join(tmpdir(), p)); dirs.push(d); return d; };
 afterEach(async () => { for (const d of dirs.splice(0)) await rm(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); });
 
-interface Opts { env?: NodeJS.ProcessEnv; probes?: Deps["probes"]; disk?: boolean; stateFile?: boolean; agent?: (h: AgentHandlers, history: Message[]) => TextAgentLike["send"]; taskAgent?: Deps["makeTaskAgent"] }
+interface Opts { env?: NodeJS.ProcessEnv; probes?: Deps["probes"]; disk?: boolean; stateFile?: boolean; agent?: (h: AgentHandlers, history: Message[]) => TextAgentLike["send"]; taskAgent?: Deps["makeTaskAgent"]; voiceMode?: (mode: "direct" | "native") => void }
 async function setup(o: Opts = {}) {
   const cwd = await tmp();
   const stateDir = await tmp("cc-state-");
@@ -55,7 +55,8 @@ async function setup(o: Opts = {}) {
       return a;
     },
     makeTaskAgent: o.taskAgent,
-    startVoice: async ({ events }) => {
+    startVoice: async ({ events, transport }) => {
+      o.voiceMode?.(transport);
       voiceEvents = events;
       return { sendAudio: vi.fn(), sendText: vi.fn(), close: vi.fn() };
     },
@@ -68,6 +69,17 @@ async function setup(o: Opts = {}) {
 const evs = (s: { events: any[] }, name: string) => s.events.filter((e) => e.event === name).map((e) => e.data);
 
 describe("validation", () => {
+  it("defaults legacy callers to Direct, pins explicitly Native requests, and rejects unknown transports", async () => {
+    const modes: Array<"direct" | "native"> = [];
+    const s = await setup({ voiceMode: (mode) => { modes.push(mode); } });
+    const invalid = await s.call("voice.start", { transport: "unexpected" });
+    expect(invalid.error).toMatch(/invalid params/i);
+    await s.ok("voice.start");
+    await s.ok("voice.stop");
+    await s.ok("voice.start", { transport: "native" });
+    await s.ok("voice.stop");
+    expect(modes).toEqual(["direct", "native"]);
+  });
   it("rejects bad params for every new method", async () => {
     const { call } = await setup();
     const bad: [string, any][] = [

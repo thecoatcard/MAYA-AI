@@ -1,7 +1,7 @@
 // Node sidecar: newline-delimited JSON-RPC over stdio. Owns all secrets.
 import { createInterface } from "node:readline";
 import { existsSync } from "node:fs";
-import { Agent, MemoryStore, Permissions, RuleStore, SkillManager, AgentManager, desktopMemoryDir, buildSystemPrompt, cachedProjectContext, loadProjectInstructions, modeNote, type ModeController } from "@coatcard/core";
+import { Agent, registerSecret, MemoryStore, Permissions, RuleStore, SkillManager, AgentManager, desktopMemoryDir, buildSystemPrompt, cachedProjectContext, loadProjectInstructions, modeNote, type ModeController } from "@coatcard/core";
 import { geminiPoolFromEnv, prewarm } from "@coatcard/models";
 import { redactSecrets } from "@coatcard/tools-fs";
 import { DECISION_GUIDANCE, MEMORY_GUIDANCE } from "@coatcard/tools-agent";
@@ -16,6 +16,8 @@ import { outputRedactionEnv } from "./outputRedact.js";
 import { diskSessionStore } from "./sessions.js";
 import { Workspace, defaultStateFile } from "./workspace.js";
 import type { SpeechAudio } from "@coatcard/voice";
+import { unavailableDesktopLive, withVoiceTransport } from "../shared/liveAvailability.js";
+import { startCoatcardLive, type CoatcardLiveIdentity } from "./liveGateway.js";
 
 for (const f of [".env", "../../.env"]) {
   if (existsSync(f)) {
@@ -46,6 +48,7 @@ mcp.installExitHook(); // last resort: kill MCP server process trees if we exit 
 const catalogueModel = { generate: async () => { throw new Error("catalogue only"); } };
 const agentTools = (cwd: string) => toolInfos(buildRegistry({ cwd, model: catalogueModel, permissions: new Permissions(async () => "deny", ["read"], { cwd }), memory: userMemory, skills, agents, mcp }));
 
+let nextVoiceIdentity: (CoatcardLiveIdentity & { validUntil: number }) | undefined;
 const deps: Deps = {
   workspace,
   userMemory,
@@ -101,18 +104,28 @@ const deps: Deps = {
       onTodos,
     });
   },
-  async startVoice({ ask, askUser, events, cwd, modes }) {
-    const { LiveSession, liveOptionsFromEnv } = await import("@coatcard/voice");
-    const model = geminiPoolFromEnv();
-    // Apply the selected mode. Calls that need approval still use an on-screen card.
-    const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd });
-    return LiveSession.start({
-      ...liveOptionsFromEnv(),
-      system: systemFor(cwd, modes)(),
-      tools: buildRegistry({ cwd, model, permissions, scope, modes, memory: userMemory, skills, agents, mcp }),
-      permissions,
-      ctx: { cwd, ask: askUser },
-      events,
+  startVoice({ ask, askUser, events, cwd, modes, signal, transport }) {
+    const identity = nextVoiceIdentity;
+    nextVoiceIdentity = undefined;
+    return withVoiceTransport<import("./rpc.js").VoiceSessionLike>(transport, {
+      native: async () => {
+        if (!identity || identity.validUntil <= Date.now()) return unavailableDesktopLive();
+        return startCoatcardLive({ identity, events, signal, baseUrl: process.env.AIMAGIC_BASE_URL });
+      },
+      direct: async () => {
+        const { LiveSession, liveOptionsFromEnv } = await import("@coatcard/voice");
+        const model = geminiPoolFromEnv();
+        // The published Direct branch keeps its existing permission checks and registry.
+        const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd });
+        return LiveSession.start({
+          ...liveOptionsFromEnv(),
+          system: systemFor(cwd, modes)(),
+          tools: buildRegistry({ cwd, model, permissions, scope, modes, memory: userMemory, skills, agents, mcp }),
+          permissions,
+          ctx: { cwd, ask: askUser },
+          events,
+        });
+      },
     });
   },
 };
@@ -128,6 +141,19 @@ const rl = createInterface({ input: process.stdin });
 rl.on("line", async (line) => {
   const m = parseLine(line);
   if (!m) return out({ event: "error", data: { message: "bad json" } });
+  if (m.method === "voice.identity") {
+    if (typeof m.id !== "string" || !m.id.startsWith("m:")) return out({ id: m.id, error: "forbidden" });
+    const identity = m.params?.identity;
+    if (identity === null) {
+      nextVoiceIdentity = undefined;
+      await rpc.handle({ method: "voice.stop" });
+    } else if (typeof identity?.installationId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(identity.installationId) &&
+        typeof identity?.accessToken === "string" && /^[A-Za-z0-9._~-]{16,8192}$/.test(identity.accessToken)) {
+      registerSecret(identity.accessToken);
+      nextVoiceIdentity = { installationId: identity.installationId, accessToken: identity.accessToken, validUntil: Date.now() + 45_000 };
+    } else return out({ id: m.id, error: "invalid voice authorization" });
+    return out({ id: m.id, result: { ok: true } });
+  }
   if (m.method === "secrets.apply") {
     // Only the Electron main process may push secrets: it uses string ids "m:<n>", which its rpc_send handler refuses to forward from the renderer.
     if (typeof m.id !== "string" || !m.id.startsWith("m:")) return out({ id: m.id, error: "forbidden" });

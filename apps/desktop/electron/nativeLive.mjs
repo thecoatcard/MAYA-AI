@@ -1,0 +1,196 @@
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { gatewayFetch, normalizeBaseUrl } from "@coatcard/models/gateway-policy";
+
+export const LIVE_DISCLOSURE = "Enabling voice on this device may sign out another Coatcard installation.";
+const UNAVAILABLE = "AiMagic Live is not available for this account right now. Text Chat is still available.";
+const NEEDS_SETUP = "Enable AiMagic Live in Settings before using the microphone.";
+const SIGN_IN = "Sign in to AiMagic in Settings first.";
+const SECURE = "Secure credential storage is required to enable AiMagic Live.";
+const TOKEN = /^[A-Za-z0-9._~-]{16,8192}$/;
+const ID = /^[A-Za-z0-9_-]{1,128}$/;
+const emailKey = (email) => typeof email === "string" ? email.trim().toLowerCase() : "";
+
+export function nativeLiveVault({ file, safeStorage }) {
+  function available() {
+    try { return safeStorage.isEncryptionAvailable() && safeStorage.getSelectedStorageBackend?.() !== "basic_text"; }
+    catch { return false; }
+  }
+  function load() {
+    if (!available()) throw new Error(SECURE);
+    try {
+      const saved = JSON.parse(safeStorage.decryptString(Buffer.from(fs.readFileSync(file, "utf8"), "base64")));
+      if (!saved || !emailKey(saved.account) || !ID.test(saved.installationId) || !TOKEN.test(saved.accessToken) ||
+          !TOKEN.test(saved.refreshToken) || !Number.isFinite(saved.expiresAt)) throw new Error("Invalid stored installation");
+      return saved;
+    } catch (err) {
+      if (err?.code === "ENOENT") return null;
+      throw new Error("Saved AiMagic Live credentials could not be read.");
+    }
+  }
+  function save(saved) {
+    if (!available()) throw new Error(SECURE);
+    const tmp = file + "." + randomUUID() + ".tmp";
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    try {
+      fs.writeFileSync(tmp, safeStorage.encryptString(JSON.stringify(saved)).toString("base64"), { mode: 0o600, flag: "wx" });
+      fs.renameSync(tmp, file);
+    } finally {
+      try { fs.unlinkSync(tmp); } catch { /* renamed or never written */ }
+    }
+  }
+  function clear() {
+    try { fs.unlinkSync(file); } catch (err) { if (err?.code !== "ENOENT") throw err; }
+  }
+  function ensureWritable() {
+    if (!available()) throw new Error(SECURE);
+    const probe = file + "." + randomUUID() + ".check";
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    try {
+      const marker = safeStorage.encryptString("AiMagic Live storage check");
+      if (safeStorage.decryptString(marker) !== "AiMagic Live storage check") throw new Error(SECURE);
+      fs.writeFileSync(probe, marker, { mode: 0o600, flag: "wx" });
+      fs.unlinkSync(probe);
+    } catch {
+      try { fs.unlinkSync(probe); } catch { /* no temporary marker remains writable */ }
+      throw new Error(SECURE);
+    }
+  }
+  return { available, ensureWritable, load, save, clear };
+}
+
+/** Only Electron main owns native registration, refresh tokens, and consent. Never return credentials to renderer. */
+export function nativeLiveController({ auth, vault, confirm, deliver, platform, version, fetch, now = Date.now }) {
+  let tail = Promise.resolve();
+  let epoch = 0;
+  function serial(work) {
+    const task = tail.then(work, work);
+    tail = task.catch(() => {});
+    return task;
+  }
+  function same(session) {
+    const current = auth();
+    return current.AIMAGIC_TOKEN === session.token &&
+      normalizeBaseUrl(current.AIMAGIC_BASE_URL) === session.origin && session.epoch === epoch;
+  }
+  async function request(origin, route, token, body) {
+    return gatewayFetch(origin, route, {
+      method: body ? "POST" : "GET",
+      headers: { ...(token ? { Authorization: "Bearer " + token } : {}), ...(body ? { "Content-Type": "application/json" } : {}) },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+      signal: AbortSignal.timeout(10_000),
+    }, fetch);
+  }
+  async function context() {
+    const sessionEpoch = epoch;
+    const env = auth();
+    if (!env.AIMAGIC_TOKEN) return null;
+    const origin = normalizeBaseUrl(env.AIMAGIC_BASE_URL);
+    const reply = await request(origin, "/auth/me", env.AIMAGIC_TOKEN);
+    const account = reply.ok ? emailKey((await reply.json()).email) : "";
+    const session = { origin, token: env.AIMAGIC_TOKEN, account, epoch: sessionEpoch };
+    return account && same(session) ? session : null;
+  }
+  async function available(s) {
+    const response = await request(s.origin, "/auth/v2/coatcard/live/availability", s.token);
+    return response.ok && (await response.json()).available === true && same(s);
+  }
+  function nativeSession(body, account, installationId) {
+    const id = body?.installation_id ?? installationId;
+    if (!ID.test(id ?? "") || (installationId && id !== installationId) || (body?.product != null && body.product !== "coatcard") ||
+        (!installationId && body?.product !== "coatcard") || !TOKEN.test(body?.access_token ?? "") || !TOKEN.test(body?.refresh_token ?? "") ||
+        !Number.isFinite(body?.access_expires_in) || body.access_expires_in <= 0) throw new Error(UNAVAILABLE);
+    return { account, installationId: id, accessToken: body.access_token, refreshToken: body.refresh_token, expiresAt: now() + body.access_expires_in * 1000 };
+  }
+  async function nativeStatus(s, device) {
+    const res = await request(s.origin, "/v1/ai/status", device.accessToken);
+    if (res.status === 401 && same(s)) return "expired";
+    const body = res.ok ? await res.json() : null;
+    return body?.product === "coatcard" && body.capabilities?.live === true && same(s);
+  }
+
+  return {
+    status: () => serial(async () => {
+      try {
+        const session = await context();
+        const unavailable = (error = UNAVAILABLE) => ({ available: false, enrolled: false, enrollment: "unavailable", error });
+        if (!session) return unavailable(SIGN_IN);
+        if (!vault.available()) return unavailable(SECURE);
+        const existing = vault.load();
+        if (!(await available(session)) || !same(session)) return unavailable();
+        if (existing?.account !== session.account) return { available: true, enrolled: false, enrollment: "not_enrolled" };
+        if (existing.expiresAt <= now()) return unavailable();
+        // Status reads do not renew, clear, re-enroll or disclose a device.
+        const reply = await request(session.origin, "/v1/ai/status", existing.accessToken);
+        const body = await reply.json().catch(() => null);
+        if (!same(session)) return unavailable(SIGN_IN);
+        if (reply.status === 401 && body?.error === "installation_revoked") {
+          return { available: false, enrolled: false, enrollment: "revoked", error: "Live Voice enrollment was revoked." };
+        }
+        if (!reply.ok || body?.product !== "coatcard" || body.capabilities?.live !== true) return unavailable();
+        return { available: true, enrolled: true, enrollment: "enrolled" };
+      } catch { return { available: false, enrolled: false, enrollment: "unavailable", error: UNAVAILABLE }; }
+    }),
+    enroll: () => serial(async () => {
+      try {
+        const session = await context();
+        if (!session) return { ok: false, error: SIGN_IN };
+        if (!vault.available()) return { ok: false, error: SECURE };
+        if (!(await available(session))) return { ok: false, error: UNAVAILABLE };
+        if (vault.load()?.account === session.account) return { ok: true };
+        if (!(await confirm(LIVE_DISCLOSURE))) return { ok: false, cancelled: true };
+        if (!same(session)) return { ok: false, error: SIGN_IN };
+        try { vault.ensureWritable(); } catch { return { ok: false, error: SECURE }; }
+        let res;
+        try {
+          res = await request(session.origin, "/auth/v2/installations/session", session.token,
+            { product: "coatcard", purpose: "coatcard_live", platform, version });
+        } catch {
+          return { ok: false, error: "Could not confirm device enrollment. Check your AiMagic devices before trying again." };
+        }
+        if (!res.ok) return { ok: false, error: UNAVAILABLE };
+        const device = nativeSession(await res.json(), session.account);
+        if (!same(session)) return { ok: false, error: SIGN_IN };
+        try { vault.save(device); } catch {
+          return { ok: false, error: "AI Magic accepted enrollment, but this device could not save the credentials securely. Text Chat is still available." };
+        }
+        return { ok: true };
+      } catch { return { ok: false, error: UNAVAILABLE }; }
+    }),
+    prepare: () => serial(async () => {
+      try {
+        const session = await context();
+        if (!session) return { ok: false, error: SIGN_IN };
+        if (!vault.available()) return { ok: false, error: SECURE };
+        let device = vault.load();
+        if (device?.account !== session.account) return { ok: false, error: NEEDS_SETUP };
+        // Cover a ten-minute call plus setup time with the 15-minute token.
+        const status = device.expiresAt <= now() + 11 * 60_000 ? "expired" : await nativeStatus(session, device);
+        if (status === "expired") {
+          if (!(await available(session))) return { ok: false, error: UNAVAILABLE };
+          // Remove the old rotation token before sending. An uncertain reply must not retry a consumed token.
+          vault.clear();
+          const res = await request(session.origin, "/auth/v2/installations/refresh", null, {
+            refresh_token: device.refreshToken, installation_id: device.installationId,
+          });
+          if (!res.ok || !same(session)) return { ok: false, error: NEEDS_SETUP };
+          device = nativeSession(await res.json(), session.account, device.installationId);
+          if (!same(session)) return { ok: false, error: SIGN_IN };
+          vault.save(device);
+          if (await nativeStatus(session, device) !== true) return { ok: false, error: UNAVAILABLE };
+        } else if (!status) return { ok: false, error: UNAVAILABLE };
+        await deliver({ installationId: device.installationId, accessToken: device.accessToken });
+        if (!same(session)) {
+          await deliver(null);
+          return { ok: false, error: SIGN_IN };
+        }
+        return { ok: true };
+      } catch { return { ok: false, error: UNAVAILABLE }; }
+    }),
+    invalidate() {
+      epoch++;
+      return deliver(null);
+    },
+  };
+}
