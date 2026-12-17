@@ -59,6 +59,45 @@ describe("legacy AiMagic session contracts", () => {
     expect(notifySession).toHaveBeenCalledWith(expect.objectContaining({ expired: true, authenticated: false }));
   });
 
+  it.each([403, 503, 0])("DS24 does not promote a retained token after check failure %i", async (status) => {
+    vi.stubGlobal("fetch", vi.fn().mockImplementation(async () => {
+      if (!status) throw Error("offline fixture");
+      return Response.json({}, { status });
+    }));
+    const { call, store } = setup({ AIMAGIC_TOKEN: "retained-fixture-token" });
+    expect(await call("auth_status")).toMatchObject({ authenticated: false, verification: status === 403 ? "denied" : "unverified" });
+    expect(store.set).not.toHaveBeenCalled();
+  });
+
+  it("DS27 reports saved verified sign-in separately and retry sends no OTP", async () => {
+    const fetch = vi.fn().mockImplementation(async (url) => url.endsWith("/auth/verify")
+      ? Response.json({ token: "fixture-token" })
+      : Response.json({ email: "fixture@example.test", plan: "free" }));
+    vi.stubGlobal("fetch", fetch);
+    const { call, store, apply } = setup();
+    apply.mockRejectedValueOnce(Error("sidecar fixture"));
+    expect(await call("auth_verify_otp", { email: "fixture@example.test", otp: "123456" }))
+      .toMatchObject({ ok: true, session: { authenticated: true, verification: "verified", sidecarSync: "pending" } });
+    expect(await call("auth_status")).toMatchObject({ authenticated: true, sidecarSync: "ready" });
+    expect(fetch.mock.calls.filter(([url]) => url.endsWith("/auth/verify"))).toHaveLength(1);
+    expect(store.set).toHaveBeenCalledOnce();
+  });
+
+  it("DS28 reports local clear before failed config delivery and does not replay logout", async () => {
+    const fetch = vi.fn().mockImplementation(async () => Response.json({}));
+    vi.stubGlobal("fetch", fetch);
+    const { call, store, apply, notifySession } = setup({ AIMAGIC_TOKEN: "fixture-token" });
+    apply.mockImplementationOnce(async () => {
+      await Promise.resolve();
+      expect(notifySession).toHaveBeenCalledWith(expect.objectContaining({ authenticated: false, sidecarSync: "pending" }));
+      throw Error("sidecar fixture");
+    });
+    expect(await call("auth_logout")).toMatchObject({ ok: true, session: { authenticated: false, sidecarSync: "pending" } });
+    expect(store.set).toHaveBeenCalledWith("aimagic", { token: null, email: null });
+    expect(await call("auth_status")).toMatchObject({ authenticated: false, sidecarSync: "ready" });
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
   it("does not report OTP success when the new session is rejected even if quota is offline", async () => {
     const fetch = vi.fn().mockResolvedValueOnce(Response.json({ token: "new-fixture-token" }))
       .mockResolvedValueOnce(Response.json({ code: "UNAUTHORIZED" }, { status: 401 }))
@@ -67,8 +106,8 @@ describe("legacy AiMagic session contracts", () => {
     const { call, notifySession } = setup();
     expect(await call("auth_verify_otp", { email: "fixture@example.test", otp: "123456" }))
       .toMatchObject({ ok: false, code: "UNAUTHORIZED" });
-    expect(notifySession).toHaveBeenCalledOnce();
-    expect(notifySession).toHaveBeenCalledWith(expect.objectContaining({ authenticated: false, expired: true }));
+    expect(notifySession).toHaveBeenCalledTimes(2);
+    expect(notifySession).toHaveBeenCalledWith(expect.objectContaining({ authenticated: false, expired: true, sidecarSync: "pending" }));
   });
 
   it("preserves fresh sign-in when old quota returns 401", async () => {

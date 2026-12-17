@@ -146,9 +146,12 @@ ipcMain.handle("rpc_send", async (e, line) => {
   let message; try { message = JSON.parse(line); } catch { throw new Error("bad line"); }
   if (!message || typeof message !== "object" || Array.isArray(message)) throw new Error("bad line");
   if (typeof message.id === "string" && message.id.startsWith("m:") || message.method === "voice.identity") throw new Error("reserved main message");
+  if (authSidecarSyncPending) throw new Error("AiMagic connection sync is pending.");
+  const authRevision = authSidecarRevision;
   const launched = child;
   if (!(await startup.waitReady()) || child !== launched || quitting || !child?.stdin.writable) throw new Error("Desktop service is not ready. Try again once it reconnects.");
   if (!trustedSender(e)) throw new Error("forbidden");
+  if (authSidecarSyncPending || authRevision !== authSidecarRevision) throw new Error("AiMagic connection changed. Try again once it syncs.");
   child.stdin.write(line.replace(/[\r\n]+/g, " ") + "\n");
 });
 
@@ -175,12 +178,20 @@ const nativeLive = nativeLiveController({
       buttons: ["Cancel", "Enable Live Voice"], defaultId: 0, cancelId: 0, noLink: true });
     return choice.response === 1;
   },
-  deliver: (identity) => sidecarCall("voice.identity", { identity }, 3500),
+  deliver: async (identity) => {
+    const launched = child;
+    const authRevision = authSidecarRevision;
+    if (authSidecarSyncPending || !(await startup.waitReady()) || child !== launched || quitting ||
+        authSidecarSyncPending || authRevision !== authSidecarRevision) throw new Error("The local voice connection is not ready.");
+    return sidecarCall("voice.identity", { identity }, 3500);
+  },
   platform: process.platform === "win32" ? "windows" : process.platform === "darwin" ? "macos" : "linux",
   version: app.getVersion(),
 });
 const voiceVault = () => nativeLiveVault({ file: path.join(app.getPath("userData"), "native-live.vault"), safeStorage });
 let lastLegacyBearer;
+let authSidecarSyncPending = false;
+let authSidecarRevision = 0;
 const applyStoredSecrets = async () => {
   const launched = child;
   if (!(await startup.waitReady()) || child !== launched || quitting) throw new Error("The desktop service is not ready.");
@@ -189,6 +200,7 @@ const applyStoredSecrets = async () => {
     lastLegacyBearer = env.AIMAGIC_TOKEN;
     await nativeLive.invalidate().catch(() => {});
   }
+  if (child !== launched || quitting) throw new Error("The desktop service changed during connection sync.");
   return sidecarCall("secrets.apply", { env }, 8000);
 };
 ipcMain.handle("auth_live_status", (e) => { guard(e); return nativeLive.status(); });
@@ -196,8 +208,10 @@ ipcMain.handle("auth_live_enroll", (e) => { guard(e); return nativeLive.enroll()
 ipcMain.handle("auth_live_cancel", async (e) => { guard(e); await nativeLive.invalidate().catch(() => {}); });
 ipcMain.handle("auth_live_prepare", async (e) => {
   guard(e);
+  if (authSidecarSyncPending) return { ok: false, error: "AiMagic connection sync is pending." };
+  const authRevision = authSidecarRevision;
   const prepared = await nativeLive.prepare();
-  if (!trustedSender(e)) {
+  if (!trustedSender(e) || authSidecarSyncPending || authRevision !== authSidecarRevision) {
     await nativeLive.invalidate().catch(() => {});
     return { ok: false, error: "Voice start was cancelled." };
   }
@@ -208,8 +222,14 @@ registerAuthIpc({
   ipcMain,
   guard,
   store: { env: () => store().env(), set: (s, f) => store().set(s, f), clear: (s) => store().clear(s) },
-  apply: applyStoredSecrets,
-  notifySession: (s) => { if (win && !win.isDestroyed()) win.webContents.send("auth-session-changed", s); },
+  apply: async () => {
+    authSidecarRevision++;
+    authSidecarSyncPending = true;
+    const ack = await applyStoredSecrets();
+    if (!Number.isSafeInteger(ack?.applied) || ack.applied < 0) throw new Error("AiMagic connection sync was not acknowledged.");
+    authSidecarSyncPending = false;
+  },
+  notifySession: (s) => sendToWindow("auth-session-changed", s),
 });
 ipcMain.handle("win_minimize", (e) => { guard(e); win?.minimize(); });
 ipcMain.handle("win_toggle_maximize", (e) => { guard(e); if (!win) return; if (win.isMaximized()) win.unmaximize(); else win.maximize(); });

@@ -201,7 +201,7 @@ function AiMagicCard({ d }: { d: Data }) {
       if (!r.ok) { setAuthMsg({ tone: "error", text: r.error || "Invalid code." }); return; }
       setOtp(""); setOtpSent(false);
       if (r.session) { setSession(r.session); setQuota(r.session.quota); }
-      setAuthMsg({ tone: "ok", text: "Signed in to AiMagic." });
+      setAuthMsg({ tone: "ok", text: r.message || "Signed in to AiMagic." });
       d.refresh();
     } finally { setAuthBusy(false); }
   };

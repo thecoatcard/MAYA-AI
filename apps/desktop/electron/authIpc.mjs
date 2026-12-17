@@ -58,6 +58,12 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession })
     return next;
   };
   let clearedEnvironmentToken;
+  let sidecarSync = "ready";
+  async function syncSidecar() {
+    sidecarSync = "pending";
+    try { await apply(); sidecarSync = "ready"; } catch { /* Retry only this local sync from status. */ }
+    return sidecarSync;
+  }
   const readAuthEnv = () => {
     const env = store.env();
     const fallback = (process.env.AIMAGIC_TOKEN || "").trim();
@@ -70,7 +76,7 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession })
   };
 
   const signedOut = (baseUrl, options = {}) => ({
-    authenticated: false, email: null, role: null, plan: null, baseUrl, quota: null, ...options,
+    authenticated: false, verification: "signed-out", email: null, role: null, plan: null, baseUrl, quota: null, sidecarSync, ...options,
   });
 
   function clearSession({ token, baseUrl }, expired, email = null) {
@@ -79,9 +85,12 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession })
       if (current.token !== token || current.baseUrl !== baseUrl) return null;
       await store.set("aimagic", expired ? { token: null } : { token: null, email: null });
       clearedEnvironmentToken = (process.env.AIMAGIC_TOKEN || "").trim();
-      await apply();
-      const state = signedOut(baseUrl, expired ? { expired: true, email } : {});
-      notifySession?.(state);
+      const extra = expired ? { expired: true, email } : {};
+      const sync = syncSidecar();
+      notifySession?.(signedOut(baseUrl, extra));
+      await sync;
+      const state = signedOut(baseUrl, extra);
+      if (sidecarSync === "ready") notifySession?.(state);
       return state;
     });
   }
@@ -89,10 +98,10 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession })
   async function fetchSessionState(retryStale = true) {
     const { token, email, baseUrl } = readAuthEnv();
     try { normalizeBaseUrl(baseUrl); } catch {
-      return { authenticated: false, email: email || null, role: null, plan: null, baseUrl: DEFAULT_AIMAGIC_BASE_URL, quota: null, offline: true };
+      return signedOut(DEFAULT_AIMAGIC_BASE_URL, { verification: token ? "unverified" : "signed-out", email: email || null, offline: true });
     }
     if (!token) {
-      return { authenticated: false, email: email || null, role: null, plan: null, baseUrl, quota: null };
+      return signedOut(baseUrl);
     }
     try {
       const [meResult, quotaResult] = await Promise.allSettled([
@@ -101,18 +110,23 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession })
       ]);
       const meRes = meResult.status === "fulfilled" ? meResult.value : null;
       const quotaRes = quotaResult.status === "fulfilled" ? quotaResult.value : null;
+      const current = readAuthEnv();
+      if (current.token !== token || current.baseUrl !== baseUrl) {
+        return retryStale ? fetchSessionState(false) : signedOut(current.baseUrl, { verification: "unverified" });
+      }
       if (meRes?.status === 401 || quotaRes?.status === 401) {
         const state = await clearSession({ token, baseUrl }, true, email || null);
         if (state) return state;
         if (retryStale) return fetchSessionState(false);
         const current = readAuthEnv();
-        return { ...signedOut(current.baseUrl), authenticated: !!current.token, email: current.email || null, offline: true };
+        return signedOut(current.baseUrl, { verification: current.token ? "unverified" : "signed-out", email: current.email || null });
       }
-      if (!meRes || !quotaRes) throw new Error("AiMagic session check incomplete.");
-      const user = meRes.ok ? meRes.data : null;
+      if (meRes?.status === 403 || quotaRes?.status === 403) return signedOut(baseUrl, { verification: "denied", email: email || null });
+      const user = meRes?.ok ? meRes.data : null;
+      if (!user || typeof user.email !== "string" || !user.email.trim() || !quotaRes?.ok) throw new Error("AiMagic session check incomplete.");
       const quota = quotaRes.ok ? quotaRes.data : null;
       return {
-        authenticated: true,
+        authenticated: true, verification: "verified", sidecarSync,
         email: user?.email || email || null,
         role: user?.role || null,
         plan: quota?.plan || user?.plan || "free",
@@ -120,20 +134,15 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession })
         quota,
       };
     } catch {
-      return {
-        authenticated: true,
-        email: email || null,
-        role: null,
-        plan: null,
-        baseUrl,
-        quota: null,
-        offline: true,
-      };
+      const current = readAuthEnv();
+      if (current.token !== token || current.baseUrl !== baseUrl) return retryStale ? fetchSessionState(false) : signedOut(current.baseUrl);
+      return signedOut(baseUrl, { verification: "unverified", email: email || null, offline: true });
     }
   }
 
   ipcMain.handle("auth_status", async (e) => {
     guard(e);
+    if (sidecarSync === "pending") await serialize(() => sidecarSync === "pending" && syncSidecar());
     return fetchSessionState();
   });
 
@@ -172,14 +181,15 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession })
           email: parsed.data.email,
           baseUrl,
         });
-        await apply();
+        await syncSidecar();
       });
       const session = await fetchSessionState();
-      if (!session.authenticated) {
-        return { ok: false, error: "Your session could not be verified. Please sign in again.", code: "UNAUTHORIZED" };
-      }
+      if (session.expired) return { ok: false, session, error: "Your session could not be verified. Please sign in again.", code: "UNAUTHORIZED" };
       notifySession?.(session);
-      return { ok: true, session, message: res.data.message || "Signed in successfully." };
+      const message = session.verification === "denied" ? "Sign-in was saved, but AiMagic denied access." : !session.authenticated
+        ? "Sign-in was saved, but the account could not be confirmed. Check the session status instead of sending another code."
+        : session.sidecarSync === "pending" ? "Account verified and saved. The local integration is unavailable; retry its connection." : res.data.message || "Signed in successfully.";
+      return { ok: true, session, message };
     } catch (err) {
       return { ok: false, error: err instanceof AiMagicOriginError || err?.name === "SecretError" ? err.message : "Could not complete sign-in. Try again." };
     }
@@ -200,6 +210,7 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession })
     try {
       const session = await clearSession({ token, baseUrl }, false);
       if (!session) return { ok: false, error: "The session changed during sign-out. Try again if you still want to sign out." };
+      if (session.sidecarSync === "pending") warning = [warning, "Signed out on this device; local integration sync is pending."].filter(Boolean).join(" ");
       return { ok: true, session, ...(warning ? { warning } : {}) };
     } catch {
       return { ok: false, error: "Could not finish signing out on this device. Try again." };

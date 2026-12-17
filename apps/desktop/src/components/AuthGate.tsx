@@ -19,11 +19,13 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!auth) return;
     let alive = true;
-    void auth.status().then((s) => { if (alive) setSession(s); }).catch(() => {
-      if (alive) setSession({ authenticated: false, email: null, role: null, plan: null, baseUrl: "https://aimagicbackend.onrender.com", quota: null });
+    let notified = false;
+    void auth.status().then((s) => { if (alive && !notified) setSession(s); }).catch(() => {
+      if (alive && !notified) setSession({ authenticated: false, email: null, role: null, plan: null, baseUrl: "https://aimagicbackend.onrender.com", quota: null });
     });
     const off = auth.onSessionChanged((s) => {
       if (!alive) return;
+      notified = true;
       setSession(s);
       if (s.authenticated) {
         setStep("email");
@@ -55,6 +57,21 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
     );
   }
 
+  if (session.sidecarSync === "pending" || session.verification === "unverified") {
+    const pending = session.sidecarSync === "pending";
+    const label = pending ? (session.authenticated ? "Account verified and saved. Local integration sync is pending." : session.verification === "signed-out" ? "Signed out on this device. Local integration sync is pending." : "Local integration sync is pending.") : "Saved sign-in could not be verified. Check your connection and retry.";
+    return <main role="status" style={{ display: "grid", placeContent: "center", gap: 12, height: "100vh" }}>
+      <p>{label}</p>
+      <button type="button" disabled={busy} onClick={() => {
+        setBusy(true);
+        void auth.status().then(setSession).catch(() => {}).finally(() => setBusy(false));
+      }}>{busy ? "Checking…" : "Retry connection"}</button>
+      {!pending && <button type="button" disabled={busy} onClick={() => {
+        setBusy(true);
+        void auth.logout().then(result => { if (result.session) setSession(result.session); }).catch(() => {}).finally(() => setBusy(false));
+      }}>Sign out on this device</button>}
+    </main>;
+  }
   if (session.authenticated) return <Fragment key={JSON.stringify([session.baseUrl, session.email?.trim().toLowerCase() ?? null])}>{children}</Fragment>;
 
   const sendOtp = async (e?: FormEvent) => {
@@ -102,7 +119,10 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
         setOtp("");
         return;
       }
-      if (res.session) setSession(res.session);
+      if (res.session) {
+        setSession(res.session);
+        if (res.session.verification === "denied") { setStep("email"); setOtp(""); setError("AiMagic denied access for this account."); }
+      }
     } finally {
       setBusy(false);
     }
@@ -200,13 +220,13 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
           </form>
         )}
 
-        {error && (
+        {(error || session.verification === "denied") && (
           <p role="alert" style={{
             margin: "14px 0 0", padding: "8px 10px", borderRadius: 8,
             background: "color-mix(in srgb, var(--bad) 12%, transparent)", border: "1px solid color-mix(in srgb, var(--bad) 30%, transparent)",
             color: "var(--bad)", fontSize: 12.5,
           }}>
-            {error}
+            {error || "AiMagic denied access for the saved account."}
           </p>
         )}
       </main>

@@ -13,6 +13,8 @@ export interface AuthSession {
   plan: string | null;
   baseUrl: string;
   quota: AiMagicQuota | null;
+  verification?: "signed-out" | "unverified" | "denied" | "verified";
+  sidecarSync?: "ready" | "pending";
   expired?: boolean;
   offline?: boolean;
 }
