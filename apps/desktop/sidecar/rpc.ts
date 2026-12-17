@@ -57,9 +57,11 @@ export interface VoiceEventsLike {
   onInterrupted(): void;
   onToolStatus?(name: string, status: "run" | "denied" | "error" | "done"): void;
   onReconnect?(i: { from: string; to: string; reason: string }): void;
+  onAuthExpiring?(info: { expiresAt: string; graceMs: number }): void;
   onClose(reason: string): void;
 }
-export interface VoiceSessionLike { sendAudio(p: Uint8Array): void; sendText(t: string): void; close(): void }
+type VoiceTextReceipt = { ok: true } | { ok: false; code: "too_large" | "unavailable" };
+export interface VoiceSessionLike { sendAudio(p: Uint8Array): void; sendText(t: string): VoiceTextReceipt | void; close(): void }
 export type DeltaLike = { type: "text"; text: string } | { type: "thought"; text: string } | { type: "reset" };
 export interface TextAgentLike {
   send(text: string, opts?: { thinking?: boolean; images?: ImagePart[] }): Promise<string>;
@@ -1131,6 +1133,7 @@ export class Rpc {
                 this.emit("voice.reconnect", i);
                 this.activity.push("voice", "Voice reconnected", "reconnect");
               },
+              onAuthExpiring: (info) => { if (gen === this.voiceGen && this.voice) this.emit("voice.authExpiring", info); },
               onClose: (reason) => {
                 if (gen !== this.voiceGen) return; // stale session
                 this.voice = undefined;
@@ -1159,10 +1162,13 @@ export class Rpc {
         this.voice?.sendAudio(new Uint8Array(Buffer.from(p.pcmBase64, "base64")));
         return { ok: !!this.voice };
       case "voice.text":
-        if (!this.voice) throw new Error("voice not started");
-        this.voice.sendText(p.text);
-        this.recordVoiceTranscript("user", p.text, false);
-        return { ok: true };
+        if (!this.voice) return { ok: false, code: "unavailable" };
+        {
+          const receipt = this.voice.sendText(p.text);
+          if (receipt && !receipt.ok) return receipt;
+          this.recordVoiceTranscript("user", p.text, false);
+          return { ok: true };
+        }
       case "voice.stop": {
         const v = this.voice;
         this.voice = undefined;

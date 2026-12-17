@@ -197,8 +197,20 @@ export function useChat(tp: Transport) {
     voiceGroup.current++;
     const builtin = isDesktopCommand(text); // /mode /clear /new: handled by the sidecar, no user bubble, no model turn
     const refs: ImageRef[] = pics.map((i) => ({ name: i.name, mime: i.mime, bytes: i.bytes, localUrl: i.previewUrl, localBlob: i.blob }));
+    if (opts.voice && !builtin) {
+      return tp.request("voice.text", { text }).then((receipt) => {
+        if (receipt?.ok !== true) {
+          notice(receipt?.code === "too_large" ? "Live Voice did not send this message. Shorten the draft and retry." : "Live Voice did not send this message. Reconnect and retry, or send it as text.");
+          return false;
+        }
+        setItems((p) => [...p, { kind: "msg", id: nid(), role: "user", text, via: "text", ts: Date.now() }]);
+        return true;
+      }).catch(() => {
+        notice("Live Voice could not confirm the send. Your draft is unchanged.");
+        return false;
+      });
+    }
     if (!builtin) setItems((p) => [...p, { kind: "msg", id: nid(), role: "user", text, via: "text", ts: Date.now(), ...(refs.length ? { images: refs } : {}) }]);
-    if (opts.voice && !builtin) { tp.call("voice.text", { text }); return; }
     setBusy(true);
     const params: Record<string, unknown> = { text };
     if (opts.thinking) params.thinking = true;

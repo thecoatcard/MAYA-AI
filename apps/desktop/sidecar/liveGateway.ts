@@ -84,11 +84,11 @@ export async function startCoatcardLive(o: LiveGatewayOptions): Promise<VoiceSes
     }
     function abortStart() { finish(CLOSED, startSignal.reason); }
     function abortActive() { finish(CLOSED, o.signal.reason); }
-    function send(value: string | Uint8Array) {
-      if (closed || socket.readyState !== 1) return;
-      if (socket.bufferedAmount > maxMessage) { finish("AiMagic Live connection could not keep up."); return; }
-      try { socket.send(typeof value === "string" ? value : Uint8Array.from(value)); }
-      catch { finish(CLOSED); }
+    function send(value: string | Uint8Array): boolean {
+      if (closed || socket.readyState !== 1) return false;
+      if (socket.bufferedAmount > maxMessage) { finish("AiMagic Live connection could not keep up."); return false; }
+      try { socket.send(typeof value === "string" ? value : Uint8Array.from(value)); return true; }
+      catch { finish(CLOSED); return false; }
     }
     const connection: VoiceSessionLike = {
       sendAudio(pcm) {
@@ -96,9 +96,10 @@ export async function startCoatcardLive(o: LiveGatewayOptions): Promise<VoiceSes
         send(pcm);
       },
       sendText(text) {
-        if (!ready) return;
         const frame = JSON.stringify({ type: "text", text });
-        if (Buffer.byteLength(frame) <= maxMessage) send(frame);
+        if (Buffer.byteLength(frame) > maxMessage) return { ok: false, code: "too_large" };
+        if (!ready || !send(frame)) return { ok: false, code: "unavailable" };
+        return { ok: true };
       },
       close() { finish("closed"); },
     };
@@ -113,7 +114,7 @@ export async function startCoatcardLive(o: LiveGatewayOptions): Promise<VoiceSes
       helloSent = true;
       send(JSON.stringify({ type: "hello", session_id: ticket.session_id, installation_id: o.identity.installationId }));
     });
-    socket.addEventListener("close", () => finish(CLOSED));
+    socket.addEventListener("close", (event) => finish((event as CloseEvent).code === 4401 ? "AiMagic Live authorization expired. Start voice again to reconnect." : CLOSED));
     socket.addEventListener("error", () => finish(CLOSED));
     socket.addEventListener("message", (event) => {
       if (closed) return;
@@ -134,7 +135,13 @@ export async function startCoatcardLive(o: LiveGatewayOptions): Promise<VoiceSes
       }
       if (frame?.type === "error" || frame?.type === "warning" && frame.code === "DRAINING") { finish(CLOSED); return; }
       if (!ready) return;
-      if (frame?.type === "auth_expiring") { finish("AiMagic Live session expired. Start voice again to reconnect."); return; }
+      if (frame?.type === "auth_expiring") {
+        const expires = typeof frame.expires_at === "string" ? Date.parse(frame.expires_at) : NaN;
+        if (Number.isFinite(expires) && Number.isSafeInteger(frame.grace_ms) && frame.grace_ms >= 0) {
+          o.events.onAuthExpiring?.({ expiresAt: new Date(expires).toISOString(), graceMs: frame.grace_ms });
+        }
+        return;
+      }
       if (frame?.type === "interrupted") o.events.onInterrupted();
       if (frame?.type === "transcript" && (frame.role === "input" || frame.role === "output") && typeof frame.text === "string")
         o.events.onText(frame.text, frame.role === "input" ? "user" : "model");

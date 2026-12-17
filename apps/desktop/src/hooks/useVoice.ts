@@ -62,6 +62,7 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
     }
     else if (ev === "voice.transcript") { if (tp.mock && d.role !== "user") sim.current.speakUntil = performance.now() + 2400; onT.current(d.role === "user" ? "user" : "model", String(d.text ?? "")); }
     else if (ev === "voice.interrupted") { audio.flush(); setStatus("listening"); }
+    else if (ev === "voice.authExpiring") notify.push({ tone: "info", key: "voice-auth-expiring", text: "Live Voice authorization is nearing expiry. Finish your turn and restart voice when it disconnects." });
     else if (ev === "voice.reconnect") setStatus(`reconnecting ${d.from} -> ${d.to}`);
     else if (ev === "voice.closed" || ev === "sidecar.disconnected") {
       sessionEpoch.current++;

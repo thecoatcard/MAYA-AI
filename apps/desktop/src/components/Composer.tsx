@@ -27,7 +27,7 @@ interface Props {
   /** Kept for callers; the working folder line now lives in the empty state and the status bar. */
   workspaceName?: string; onManage?: () => void;
   busy: boolean; /** a question is pending */ waitingForAnswer?: boolean; /** ...and accepts a typed answer */ answering?: boolean; voiceOn: boolean; voiceLive: boolean; voiceMicActive: boolean; voiceStatus: string; onToggleVoice: () => void; muted: boolean; onToggleMute: () => void;
-  onSend: (text: string, thinking: boolean, images: PendingImage[]) => void; onRunTask: (text: string, images: PendingImage[]) => void; onAbort: () => void;
+  onSend: (text: string, thinking: boolean, images: PendingImage[]) => void | Promise<boolean>; onRunTask: (text: string, images: PendingImage[]) => void; onAbort: () => void;
   /** Why pictures cannot be attached right now (voice mode): the attach button is disabled with this tooltip. */
   imagesBlocked?: string | null;
   onNotice: (text: string) => void;
@@ -41,6 +41,9 @@ export function Composer(p: Props) {
   const file = useRef<HTMLInputElement>(null);
   const [thinking, setThinking] = useState(false);
   const scope = p.draftScope ?? "default";
+  const pendingVoiceSend = useRef(false);
+  const currentDraft = useRef({ scope, value: p.value });
+  currentDraft.current = { scope, value: p.value };
   const [stagedFiles, setStagedFiles] = useState<Record<string, Attachment[]>>({});
   const files = stagedFiles[scope] ?? [];
   const setFiles = (update: (files: Attachment[]) => Attachment[]) =>
@@ -133,7 +136,20 @@ export function Composer(p: Props) {
     p.onChange("");
     return true;
   };
-  const send = () => { if (p.submissionBlocked || staging || tray.isBusy() || retireCommand()) return; const t = compose(); if (t === null || (p.busy && !p.answering)) return; const imgs = okImages(tray.items); p.onSend(t, thinking, imgs); hist.current = HIST_START; p.onChange(""); clearFiles(); tray.clear(true); };
+  const send = () => {
+    if (pendingVoiceSend.current || p.submissionBlocked || staging || tray.isBusy() || retireCommand()) return;
+    const t = compose();
+    if (t === null || (p.busy && !p.answering)) return;
+    const clear = () => { hist.current = HIST_START; p.onChange(""); clearFiles(); tray.clear(true); };
+    const result = p.onSend(t, thinking, okImages(tray.items));
+    if (!result) { clear(); return; }
+    pendingVoiceSend.current = true;
+    const saved = currentDraft.current;
+    void result.then((accepted) => {
+      const latest = currentDraft.current;
+      if (accepted && latest.scope === saved.scope && latest.value === saved.value && ta.current) clear();
+    }).catch(() => {}).finally(() => { pendingVoiceSend.current = false; });
+  };
   const task = () => { if (p.submissionBlocked || staging || tray.isBusy() || retireCommand()) return; const t = compose(); if (!t) return; p.onRunTask(t, okImages(tray.items)); p.onChange(""); clearFiles(); tray.clear(true); };
 
   const attach = async (list: FileList | null) => {

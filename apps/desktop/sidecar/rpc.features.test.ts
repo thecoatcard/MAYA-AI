@@ -161,6 +161,24 @@ describe("sessions", () => {
     expect(after).toMatchObject({ id: item.id, messageCount: 4 });
   });
 
+  it("does not save rejected voice text or close on an authorization advisory", async () => {
+    let advise: ((info: { expiresAt: string; graceMs: number }) => void) | undefined;
+    const s = await setup({ startVoice: async ({ events }) => {
+      advise = events.onAuthExpiring;
+      return { sendAudio: vi.fn(), sendText: () => ({ ok: false, code: "too_large" }), close: vi.fn() };
+    } });
+    await s.ok("voice.start");
+    const info = { expiresAt: "2026-12-16T14:00:00.000Z", graceMs: 1000 };
+    advise?.(info);
+    expect(evs(s, "voice.authExpiring")).toEqual([info]);
+    expect(evs(s, "voice.closed")).toEqual([]);
+    expect(await s.ok("voice.text", { text: "Must not enter history" })).toEqual({ ok: false, code: "too_large" });
+    await s.ok("voice.stop");
+    expect(await s.ok("sessions.list")).toEqual([]);
+    advise?.(info);
+    expect(evs(s, "voice.authExpiring")).toEqual([info]);
+  });
+
   it("flushes immediately on voice stop and before starting another session", async () => {
     const s = await setup();
     await s.ok("voice.start");

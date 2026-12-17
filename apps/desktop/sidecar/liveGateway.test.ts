@@ -22,12 +22,48 @@ const setup = () => {
   const ws = new SocketFixture();
   const socket = vi.fn(() => ws);
   const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json(ticket, { status: 201 }));
-  const events = { onAudio: vi.fn(), onText: vi.fn(), onClose: vi.fn(), onInterrupted: vi.fn() };
+  const events = { onAudio: vi.fn(), onText: vi.fn(), onClose: vi.fn(), onInterrupted: vi.fn(), onAuthExpiring: vi.fn() };
   const cancel = new AbortController();
   return { ws, socket, fetch, events, cancel, args: { identity, fetch, socket, events, signal: cancel.signal } };
 };
 
 describe("Coatcard native Live client", () => {
+  it("V17 rejects oversized UTF-8, unavailable socket, and thrown send without marking acceptance", async () => {
+    const s = setup();
+    const opening = startCoatcardLive(s.args);
+    await vi.waitFor(() => expect(s.socket).toHaveBeenCalledOnce());
+    s.ws.dispatchEvent(new Event("open"));
+    s.ws.frame(JSON.stringify({ type: "ready", session_id: ticket.session_id }));
+    const session = await opening;
+    expect(session.sendText("🙂".repeat(20_000))).toEqual({ ok: false, code: "too_large" });
+    expect(s.ws.send).toHaveBeenCalledOnce();
+    expect(session.sendText("small fixture")).toEqual({ ok: true });
+    s.ws.readyState = 2;
+    expect(session.sendText("other fixture")).toEqual({ ok: false, code: "unavailable" });
+    s.ws.readyState = 1;
+    s.ws.send.mockImplementationOnce(() => { throw Error("socket fixture"); });
+    expect(session.sendText("other fixture")).toEqual({ ok: false, code: "unavailable" });
+    expect(s.events.onClose).toHaveBeenCalledOnce();
+  });
+
+  it("V19 reports a timed authorization advisory without closing, refreshing, or confusing it with actual close", async () => {
+    const s = setup();
+    const opening = startCoatcardLive(s.args);
+    await vi.waitFor(() => expect(s.socket).toHaveBeenCalledOnce());
+    s.ws.dispatchEvent(new Event("open"));
+    s.ws.frame(JSON.stringify({ type: "ready", session_id: ticket.session_id }));
+    await opening;
+    const expiresAt = new Date(Date.now() + 10_000).toISOString();
+    s.ws.frame(JSON.stringify({ type: "auth_expiring", expires_at: "malformed", grace_ms: 1000 }));
+    s.ws.frame(JSON.stringify({ type: "auth_expiring", expires_at: expiresAt, grace_ms: 1000 }));
+    expect(s.events.onAuthExpiring).toHaveBeenCalledExactlyOnceWith({ expiresAt, graceMs: 1000 });
+    expect(s.ws.close).not.toHaveBeenCalled();
+    expect(s.events.onClose).not.toHaveBeenCalled();
+    expect(s.fetch).toHaveBeenCalledOnce();
+    s.ws.dispatchEvent(Object.assign(new Event("close"), { code: 4401 }));
+    expect(s.events.onClose).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("expired"));
+  });
+
   it("discovers only the gateway-confirmed Coatcard native capability", async () => {
     const s = setup();
     s.fetch.mockResolvedValueOnce(Response.json({ product: "coatcard", capabilities: { live: false } }))
