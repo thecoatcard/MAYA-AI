@@ -353,7 +353,7 @@ function AiMagicCard({ d, modelDraft }: { d: Data; modelDraft?: ModelDraftSlot }
             : voiceSetup.reason === "check-failed" ? "Could not check availability with AiMagic Backend. Check your connection and try again."
             : !voiceSetup.available ? "Live Voice is unavailable. Text Chat is still available."
             : voiceSetup.enrolled ? "Live Voice is enrolled on this device." : "AiMagic Live is available. Enable it once for this account on this device; server settings alone do not enroll it."}</span>}
-          {auth?.liveStatus && (!voiceSetup || !voiceSetup.available) && (
+          {typeof auth?.liveStatus === "function" && (!voiceSetup || !voiceSetup.available) && (
             <button type="button" className="btn small" disabled={authBusy || voicePending === voiceScope} onClick={() => void refreshVoiceSetup()}>Check Live Voice setup</button>
           )}
           {voiceMessage?.key === voiceScope && <Banner tone={voiceMessage.ok ? "info" : "error"}>{voiceMessage.text}</Banner>}
