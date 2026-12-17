@@ -45,6 +45,10 @@ export class TurnTracker {
   private turns = 0;
   private outTokens = 0;
   private modelMs = 0;
+  private hasReported = false;
+  private hasEstimate = false;
+  private hasUnknown = false;
+  private hasUntimedReply = false;
   private replyChars = 0;
   private cachedTokens: number | undefined;
   private ttftMs: number | undefined;
@@ -71,6 +75,7 @@ export class TurnTracker {
 
   /** Characters of reply text/thoughts since the last reply boundary (used to estimate tokens when usage is missing). */
   addChars(n: number) { this.replyChars += n; }
+  discardReplyEstimate() { this.replyChars = 0; }
 
   thought(text: string, final: boolean) {
     const t = this.now();
@@ -127,9 +132,17 @@ export class TurnTracker {
     if (typeof u.cachedTokens === "number") this.cachedTokens = (this.cachedTokens ?? 0) + u.cachedTokens;
     this.closeThinking();
     this.turns++;
-    this.modelMs += Math.max(0, ms);
-    const known = typeof u.outputTokens === "number" ? u.outputTokens + (u.thoughtTokens ?? 0) : undefined;
-    this.outTokens += known ?? Math.ceil(this.replyChars / 4);
+    const timed = Number.isFinite(ms) && ms > 0;
+    if (timed) this.modelMs += ms;
+    else this.hasUntimedReply = true;
+    const count = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+    if (count(u.outputTokens) && (u.thoughtTokens === undefined || count(u.thoughtTokens))) {
+      this.hasReported = true;
+      this.outTokens += u.outputTokens + (u.thoughtTokens ?? 0);
+    } else if (this.replyChars > 0) {
+      this.hasEstimate = true;
+      this.outTokens += Math.ceil(this.replyChars / 4);
+    } else this.hasUnknown = true;
     this.replyChars = 0;
     this.lastMark = this.now();
   }
@@ -144,11 +157,16 @@ export class TurnTracker {
     }
     this.ended = true;
     const endedAt = this.now();
-    // text produced by a reply that never reported usage (aborted mid-stream) still counts as an estimate
+    // Partial text has no matching completed model window and cannot contribute to a rate.
+    const partial = this.replyChars > 0;
+    const estimated = this.hasEstimate || partial;
+    const outputTokenSource = this.hasUnknown ? "unknown"
+      : this.hasReported ? estimated ? "mixed" : "reported" : estimated ? "estimated" : "unknown";
     const outputTokens = this.outTokens + Math.ceil(this.replyChars / 4);
     const secs = this.modelMs / 1000;
-    const tokensPerSec = secs > 0 && outputTokens > 0 ? Math.round((outputTokens / secs) * 10) / 10 : 0;
-    this.emit("turn.end", { turnId: this.id, ...(this.sessionId ? { sessionId: this.sessionId } : {}), outcome, endedAt, steps: this.steps.size, turns: this.turns, outputTokens, tokensPerSec, ...(this.ttftMs !== undefined ? { ttftMs: this.ttftMs } : {}), ...(this.cachedTokens !== undefined ? { cachedTokens: this.cachedTokens } : {}) });
+    const tokensPerSec = outcome === "completed" && outputTokenSource === "reported" && !this.hasUntimedReply && secs > 0
+      ? Math.round((outputTokens / secs) * 10) / 10 : 0;
+    this.emit("turn.end", { turnId: this.id, ...(this.sessionId ? { sessionId: this.sessionId } : {}), outcome, endedAt, steps: this.steps.size, turns: this.turns, outputTokens, outputTokenSource, tokensPerSec, ...(this.ttftMs !== undefined ? { ttftMs: this.ttftMs } : {}), ...(this.cachedTokens !== undefined ? { cachedTokens: this.cachedTokens } : {}) });
   }
 }
 

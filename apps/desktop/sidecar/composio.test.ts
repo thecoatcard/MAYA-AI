@@ -5,26 +5,74 @@ import { ModeController, Permissions } from "@coatcard/core";
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 
 describe("Composio sidecar", () => {
-  it("requires explicit disconnected evidence for an exact toolkit; supports old known-connected rows", async () => {
+  const legacyRouter = () => Response.json({
+    statusCode: 404, error: "Not Found", message: "Route GET:/v1/composio/toolkit-status?toolkit=gmail not found",
+  }, { status: 404 });
+
+  it("CA02 prefers exact account-scoped reads and never falls back on unknown or errors", async () => {
     vi.stubEnv("AIMAGIC_TOKEN", "fixture-account-token");
     vi.stubEnv("AIMAGIC_BASE_URL", "");
     const fetcher = vi.fn<typeof fetch>()
-      .mockResolvedValueOnce(Response.json({ items: [{ slug: "gmail_other", connected: false, isNoAuth: false }] }))
-      .mockResolvedValueOnce(Response.json({ items: [{ slug: "gmail", connected: false, isNoAuth: true }] }))
-      .mockResolvedValueOnce(Response.json({ items: [{ slug: "gmail", connected: false, isNoAuth: false }] }))
-      .mockResolvedValueOnce(Response.json({ items: [{ slug: "gmail", connected: true, isNoAuth: false }] }))
-      .mockResolvedValueOnce(Response.json({ items: [{ slug: "gmail", connected: false, isNoAuth: false, connectionState: "pending" }] }))
-      .mockResolvedValueOnce(Response.json({ items: [{ slug: "gmail", connected: true, isNoAuth: false, connectionState: "unknown" }] }))
-      .mockResolvedValueOnce(Response.json({ items: [{ slug: "gmail", connectionState: "no-auth" }] }))
-      .mockResolvedValueOnce(Response.json({ items: [{ slug: "gmail", connectionState: "disconnected" }] }))
-      .mockResolvedValueOnce(Response.json({ items: [{ slug: "gmail", connectionState: "connected" }] }));
+      .mockResolvedValueOnce(Response.json({ toolkit: "gmail", connectionState: "connected" }))
+      .mockResolvedValueOnce(Response.json({ toolkit: "gmail", connectionState: "disconnected" }))
+      .mockResolvedValueOnce(Response.json({ toolkit: "gmail", connectionState: "unknown" }))
+      .mockResolvedValueOnce(Response.json({ toolkit: "gmail", connectionState: "pending" }))
+      .mockResolvedValueOnce(Response.json({ toolkit: "gmail", connectionState: "no-auth" }))
+      .mockResolvedValueOnce(Response.json({ toolkit: "notion", connectionState: "connected" }))
+      .mockResolvedValueOnce(Response.json({ toolkit: "gmail", connectionState: true }))
+      .mockResolvedValueOnce(Response.json({ error: "Provider not found" }, { status: 404 }))
+      .mockResolvedValueOnce(Response.json({ error: "Rate limit" }, { status: 429 }))
+      .mockResolvedValueOnce(new Response("bad JSON"))
+      .mockRejectedValueOnce(new DOMException("Timed out", "TimeoutError"));
     vi.stubGlobal("fetch", fetcher);
-    for (const want of ["unknown", "unknown", "unknown", "connected", "unknown", "unknown", "unknown", "disconnected", "connected"]) {
+    for (const want of ["connected", "disconnected", ...Array(9).fill("unknown")]) {
       await expect(getComposioToolkitStatus("gmail")).resolves.toBe(want);
     }
-    expect(fetcher.mock.calls.every(([url, init]) => String(url).endsWith("/v1/composio/toolkits?search=gmail") &&
-      (init?.headers instanceof Headers ? init.headers.get("Authorization") : (init?.headers as Record<string, unknown>)?.Authorization) === "Bearer fixture-account-token" && init?.method !== "POST")).toBe(true);
+    expect(fetcher).toHaveBeenCalledTimes(11);
+    expect(fetcher.mock.calls.every(([url, init]) => String(url).endsWith("/v1/composio/toolkit-status?toolkit=gmail") &&
+      new Headers(init?.headers).get("Authorization") === "Bearer fixture-account-token" && init?.method === "GET")).toBe(true);
   });
+
+  it("CA02 accepts only a unique exact complete legacy row after the exact old router 404", async () => {
+    vi.stubEnv("AIMAGIC_TOKEN", "fixture-account-token");
+    const fetcher = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", fetcher);
+    const cases = [
+      [{items: [{slug: "gmail_other", connectionState: "connected"}]}, "unknown"],
+      [{items: [{slug: "gmail", connected: false, isNoAuth: false}]}, "unknown"],
+      [{items: [{slug: "gmail", connected: true, isNoAuth: false}]}, "connected"],
+      [{items: [{slug: "gmail", connected: true, isNoAuth: true}]}, "unknown"],
+      [{items: [{slug: "gmail", connected: true, isNoAuth: false, connectionState: "pending"}]}, "unknown"],
+      [{items: [{slug: "gmail", connectionState: "disconnected"}]}, "disconnected"],
+      [{items: [{slug: "gmail", connectionState: "connected"}], cursor: "next"}, "unknown"],
+      [{items: [{slug: "gmail", connectionState: "connected"}, {slug: "gmail", connectionState: "connected"}]}, "unknown"],
+    ] as const;
+    for (const [reply, want] of cases) {
+      fetcher.mockResolvedValueOnce(legacyRouter()).mockResolvedValueOnce(Response.json(reply));
+      await expect(getComposioToolkitStatus("gmail")).resolves.toBe(want);
+    }
+    expect(fetcher.mock.calls.map(([url]) => String(url).split("/v1/composio/")[1])).toEqual(
+      cases.flatMap(() => ["toolkit-status?toolkit=gmail", "toolkits?search=gmail"]),
+    );
+  });
+
+  it("CA02 drops old login results and never starts a fallback under a new account", async () => {
+    vi.stubEnv("AIMAGIC_TOKEN", "fixture-account-one");
+    const fetcher = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", fetcher);
+    fetcher.mockImplementationOnce(async () => {
+      vi.stubEnv("AIMAGIC_TOKEN", "fixture-account-two");
+      return legacyRouter();
+    }).mockImplementationOnce(async () => {
+      vi.stubEnv("AIMAGIC_EMAIL", "other@example.test");
+      return Response.json({ toolkit: "gmail", connectionState: "connected" });
+    });
+    await expect(getComposioToolkitStatus("gmail")).resolves.toBe("unknown");
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    await expect(getComposioToolkitStatus("gmail")).resolves.toBe("unknown");
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
 
   it("strips legacy direct settings from only the supplied process env", () => {
     const fixture = { GMAIL_APP_PASSWORD: "legacy-one", GITHUB_TOKEN: "legacy-two", GH_TOKEN: "legacy-three", NOTION_TOKEN: "legacy-four",

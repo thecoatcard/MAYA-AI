@@ -83,7 +83,12 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
   }, [audio, tp, live, talking, muted, handsFree, pttHeld]);
 
   useEffect(() => tp.onEvent((ev, d) => {
-    if (!tp.mock && !liveRef.current && (!attempt.current || attempt.current.signal.aborted)) return;
+    if (!tp.mock && !liveRef.current && (!attempt.current || attempt.current.signal.aborted)) {
+      // A later transport loss or interruption must still cut an already draining output.
+      if (audio.drainingPlayback && (ev === "sidecar.disconnected" || ev === "voice.interrupted" ||
+          (ev === "voice.closed" && d?.code !== "completed" && d?.code !== "session_limit"))) audio.close();
+      return;
+    }
     if (ev === "voice.audio") {
       const owner = sessionEpoch.current;
       if (tp.mock) setStatus("speaking");
@@ -102,14 +107,21 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
     else if (ev === "voice.authExpiring") notify.push({ tone: "info", key: "voice-auth-expiring", text: "Live Voice authorization is nearing expiry. Finish your turn and restart voice when it disconnects." });
     else if (ev === "voice.reconnect") setStatus(`reconnecting ${d.from} -> ${d.to}`);
     else if (ev === "voice.closed" || ev === "sidecar.disconnected") {
+      const completed = ev === "voice.closed" && d?.code === "completed";
+      const sessionLimit = ev === "voice.closed" && d?.code === "session_limit";
+      const drain = !tp.mock && liveRef.current && (completed || sessionLimit);
       sessionEpoch.current++;
       setCaption(null);
       attempt.current?.abort();
       starting.current = null;
       talkRequested.current = false; pttRequested.current = false;
       liveRef.current = false; handsFreeRef.current = false;
-      setLive(false); setTalking(false); setHandsFree(false); setMuted(false); setPttHeld(false); audio.close(); setStatus("disconnected");
-      if (!tp.mock) notify.push({ tone: "error", key: "voice-disconnected", text: voiceDisconnectNotice(d?.error?.kind, d?.code) });
+      setLive(false); setTalking(false); setHandsFree(false); setMuted(false); setPttHeld(false);
+      if (drain) audio.drainPlayback(); else audio.close();
+      setStatus(completed ? "idle" : "disconnected");
+      if (!tp.mock && !completed) notify.push(sessionLimit
+        ? { tone: "info", key: "voice-disconnected", text: "This Live Voice session reached its limit. Start Voice again to continue." }
+        : { tone: "error", key: "voice-disconnected", text: voiceDisconnectNotice(d?.error?.kind, d?.code) });
     }
   }), [tp, audio, reportPlayback]);
 
@@ -130,6 +142,7 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
   const ensureVoice = useCallback(() => {
     if (liveRef.current) return Promise.resolve(true);
     if (starting.current) return starting.current.promise;
+    if (audio.drainingPlayback) audio.close(); // never overlap output from an earlier session
     const controller = new AbortController();
     attempt.current = controller;
     setCaption(null);

@@ -70,6 +70,72 @@ describe("legacy generation request limits", () => {
 });
 
 describe("AiMagic app-session Text Chat", () => {
+  it("keeps an older valid tool reply compatible without inventing STOP or native provenance", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({
+      model: "fixture-model", text: "Choose a tool.", functionCalls: [{ name: "fixture_read", args: {} }],
+    }));
+    const model = aimagicModel({ token, baseUrl, model: "fixture-model", fetchImpl });
+    const reply = await model.generate(req);
+    expect(reply.finishReason).toBeUndefined();
+    expect(reply.raw).toBeUndefined();
+    expect(reply.parts).toMatchObject([{ type: "text", text: "Choose a tool." }, { type: "call", name: "fixture_read", args: {} }]);
+  });
+
+  it("replays whitelisted ordered signed parts only with matching explicit model provenance", async () => {
+    const newBrokerReply = {
+      model: "fixture-model", finishReason: "STOP",
+      parts: [
+        { text: "before", thoughtSignature: "opaque-one", incidental: "not part of the contract" },
+        { functionCall: { name: "fixture_read", args: { sample: 1 }, incidental: "drop" }, thoughtSignature: "opaque-two" },
+        { text: "after", thoughtSignature: "opaque-three" },
+        { text: "not forwarded as native history", thought: true, thoughtSignature: "opaque-hidden" },
+        { arbitrary: "not a known part", thoughtSignature: "opaque-unrecognized" },
+      ],
+    };
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json(newBrokerReply))
+      .mockImplementation(async () => Response.json({ text: "next" }));
+    const model = aimagicModel({ token, baseUrl, model: "fixture-model", fetchImpl });
+    const reply = await model.generate(req);
+    expect(reply.finishReason).toBe("STOP");
+    expect(reply.parts.map(p => p.type)).toEqual(["text", "call", "text"]);
+    const call = reply.parts[1];
+    if (call.type !== "call") throw new Error("fixture did not return a tool");
+    const followup = { ...req, messages: [reply, { role: "user" as const, parts: [{ type: "result" as const, id: call.id, name: call.name, output: "fixture" }] }] };
+    await model.generate(followup);
+    await aimagicModel({ token, baseUrl, model: "other-model", fetchImpl }).generate(followup);
+    await aimagicModel({ token, baseUrl, fetchImpl }).generate(followup);
+    const copiedReply = { ...reply, raw: structuredClone(reply.raw) };
+    await model.generate({ ...followup, messages: [copiedReply, followup.messages[1]] });
+    const history = (i: number) => JSON.parse(String(fetchImpl.mock.calls[i][1]?.body)).history[0].parts;
+    expect(history(1)).toEqual([
+      { text: "before", thoughtSignature: "opaque-one" },
+      { functionCall: { id: call.id, name: "fixture_read", args: { sample: 1 } }, thoughtSignature: "opaque-two" },
+      { text: "after", thoughtSignature: "opaque-three" },
+    ]);
+    expect(JSON.parse(String(fetchImpl.mock.calls[1][1]?.body)).parts[0].functionResponse.id).toBe(call.id);
+    for (const i of [2, 3, 4]) {
+      expect(JSON.stringify(history(i))).not.toContain("opaque-");
+      expect(history(i)).toMatchObject([{ text: "before" }, { functionCall: { id: call.id, name: "fixture_read" } }, { text: "after" }]);
+    }
+  });
+
+  it("keeps signed SSE part boundaries and rejects later attempts to overwrite a blocked finish", async () => {
+    const frame = (parts: unknown[], finishReason?: string) =>
+      `data: ${JSON.stringify({ candidates: [{ content: { parts }, finishReason }] })}\n\n`;
+    const headers = { "content-type": "text/event-stream", "x-model-used": "fixture-model" };
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(frame([{ text: "one", thoughtSignature: "signed-1" }, { text: "two", thoughtSignature: "signed-2" }], "STOP"), { headers }))
+      .mockResolvedValueOnce(new Response(frame([{ text: "preview" }]) + frame([{ text: "blocked remainder" }], "SAFETY") + frame([{ text: "late STOP" }], "STOP"), { headers }));
+    const model = aimagicModel({ token, baseUrl, model: "fixture-model", fetchImpl });
+    const valid = await model.stream!(req, vi.fn());
+    expect(valid.parts).toEqual([{ type: "text", text: "onetwo" }]);
+    expect(valid.raw).toMatchObject({ model: "fixture-model", parts: [{ text: "one", thoughtSignature: "signed-1" }, { text: "two", thoughtSignature: "signed-2" }] });
+    const delta = vi.fn();
+    const blocked = await model.stream!(req, delta);
+    expect(blocked.finishReason).toBe("SAFETY");
+    expect(delta.mock.calls).toEqual([[{ type: "text", text: "preview" }]]);
+  });
   it("preserves the provider's explicit malformed terminal outcome without reading a later STOP", async () => {
     const malformed = 'data: {"candidates":[{"finishReason":"MALFORMED_FUNCTION_CALL"}],"usageMetadata":{"promptTokenCount":7}}\n\n';
     const cancel = vi.fn();

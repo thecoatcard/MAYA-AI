@@ -2,14 +2,27 @@ import { randomUUID } from "node:crypto";
 import { registerSecret } from "@coatcard/core";
 import { gatewayFetch, normalizeBaseUrl } from "@coatcard/models/gateway-policy";
 import type { VoiceEventsLike, VoiceSessionLike } from "./rpc.js";
-import { LIVE_DRAINING } from "../shared/liveAvailability.js";
+import { voiceDisconnectNotice, type LiveCloseCause } from "../shared/liveAvailability.js";
 
 const CONNECT_PATH = "/v1/ai/live/connect";
 const SESSION_PATH = "/v1/ai/live/sessions";
 const SUBPROTOCOL = "aimagic-live.v1";
 const MAX_WAIT = 20_000;
+const MAX_TURN_TEXT = 65_536;
 const SESSION_UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const CLOSED = "AiMagic Live disconnected. Start voice again to reconnect.";
+const frameCauses = new Map<string, LiveCloseCause>([
+  ["DRAINING", "draining"], ["TOKEN_EXPIRED", "auth_expired"], ["SESSION_REVOKED", "revoked"],
+  ["FORBIDDEN", "forbidden"], ["IDLE_TIMEOUT", "idle"], ["SESSION_LIMIT", "limit_unconfirmed"],
+  ["RATE_LIMITED", "rate_limited"], ["UPSTREAM_FAILED", "upstream_failed"],
+  ["GATEWAY_UNAVAILABLE", "unavailable"], ["SLOW_CONSUMER", "slow_consumer"],
+  ["INVALID_FRAME", "invalid_frame"], ["FRAME_TOO_LARGE", "frame_too_large"],
+]);
+const socketCauses = new Map<number, LiveCloseCause>([
+  [4401, "auth_expired"], [4410, "revoked"], [4403, "forbidden"], [4408, "idle"],
+  [4409, "limit_unconfirmed"], [4429, "rate_limited"], [4500, "upstream_failed"],
+  [4503, "unavailable"], [4508, "slow_consumer"], [4400, "invalid_frame"], [1009, "frame_too_large"],
+]);
 
 export interface CoatcardLiveIdentity {
   installationId: string;
@@ -128,11 +141,27 @@ export async function startCoatcardLive(o: LiveGatewayOptions): Promise<VoiceSes
       send(Buffer.byteLength(data) <= maxMessage ? data :
         JSON.stringify({ ...frame, response: { error: "Result too large. See desktop chat." } }));
     }
-    let helloSent = false, ready = false, closed = false, hasAudio = false, warnedDraining = false;
+    let helloSent = false, ready = false, closed = false, hasAudio = false, warnedDraining = false, limitAnnounced = false;
     let closing: ReturnType<typeof setTimeout> | undefined;
-    function finish(message: string, error = new Error(message), code?: "draining" | "backpressure") {
+    let turnText = "", turnTextTruncated = false, hasOutputTranscript = false;
+    function resetTurnText() {
+      turnText = "";
+      turnTextTruncated = false;
+      hasOutputTranscript = false;
+    }
+    function bufferVisibleText(text: string) {
+      if (hasOutputTranscript || turnTextTruncated) return;
+      if (text.length <= MAX_TURN_TEXT - turnText.length) { turnText += text; return; }
+      let prefix = text.slice(0, MAX_TURN_TEXT - turnText.length);
+      const tail = prefix.charCodeAt(prefix.length - 1);
+      if (tail >= 0xd800 && tail <= 0xdbff) prefix = prefix.slice(0, -1);
+      turnText += prefix;
+      turnTextTruncated = true;
+    }
+    function finish(message: string, error = new Error(message), code?: Parameters<VoiceEventsLike["onClose"]>[1]) {
       if (closed) return;
       closed = true;
+      resetTurnText();
       clearTimeout(closing);
       for (const id of calls.keys()) cancel(id);
       startSignal.removeEventListener("abort", abortStart);
@@ -141,6 +170,9 @@ export async function startCoatcardLive(o: LiveGatewayOptions): Promise<VoiceSes
       if (!ready) { cancelReservation(); reject(error); }
       else if (code) o.events.onClose(message, code);
       else o.events.onClose(message);
+    }
+    function finishCause(code: LiveCloseCause) {
+      finish(voiceDisconnectNotice(undefined, code), undefined, code);
     }
     function abortStart() { finish(CLOSED, startSignal.reason); }
     function abortActive() { finish(CLOSED, o.signal.reason); }
@@ -178,6 +210,7 @@ export async function startCoatcardLive(o: LiveGatewayOptions): Promise<VoiceSes
       closeGracefully() {
         if (closed || closing) return;
         if (!ready || !send(JSON.stringify({ type: "close" }))) { finish("closed"); return; }
+        resetTurnText();
         for (const id of calls.keys()) cancel(id);
         // Older gateways may not send a terminal control frame; never hold the socket indefinitely.
         closing = setTimeout(() => finish("closed"), 2_500);
@@ -195,8 +228,17 @@ export async function startCoatcardLive(o: LiveGatewayOptions): Promise<VoiceSes
       helloSent = true;
       send(helloFrame);
     });
-    socket.addEventListener("close", (event) => finish(closing ? "closed" : (event as CloseEvent).code === 4401 ? "AiMagic Live authorization expired. Start voice again to reconnect." : CLOSED));
-    socket.addEventListener("error", () => finish(CLOSED));
+    socket.addEventListener("close", (event) => {
+      const { code, wasClean } = event as CloseEvent;
+      if (closing) { finish("closed"); return; }
+      if (ready && wasClean && code === 1000 && !limitAnnounced) { finishCause("completed"); return; }
+      if (ready && wasClean && code === 4409) { finishCause("session_limit"); return; }
+      const cause = socketCauses.get(code);
+      if (cause) finishCause(cause);
+      else if (limitAnnounced) finishCause("limit_unconfirmed");
+      else finish(CLOSED);
+    });
+    socket.addEventListener("error", () => limitAnnounced && !closing ? finishCause("limit_unconfirmed") : finish(CLOSED));
     socket.addEventListener("message", (event) => {
       if (closed) return;
       const data = (event as MessageEvent).data;
@@ -218,10 +260,15 @@ export async function startCoatcardLive(o: LiveGatewayOptions): Promise<VoiceSes
         if (ready && !closing && !warnedDraining) { warnedDraining = true; o.events.onDraining?.(); }
         return;
       }
-      if ((frame?.type === "closing" || frame?.type === "error") && frame.code === "DRAINING") {
-        finish(LIVE_DRAINING, new Error(LIVE_DRAINING), "draining"); return;
+      if (frame?.type === "closing" || frame?.type === "error") {
+        if (closing) return;
+        const cause = typeof frame.code === "string" ? frameCauses.get(frame.code) : undefined;
+        // The clean WebSocket close is required before bounded playback drain for a session limit.
+        if (frame.type === "closing" && cause === "limit_unconfirmed") { limitAnnounced = true; return; }
+        if (cause) finishCause(cause);
+        else finish(CLOSED);
+        return;
       }
-      if (frame?.type === "error") { finish(CLOSED); return; }
       if (!ready || closing) return;
       if (frame?.type === "auth_expiring") {
         const expires = typeof frame.expires_at === "string" ? Date.parse(frame.expires_at) : NaN;
@@ -230,12 +277,36 @@ export async function startCoatcardLive(o: LiveGatewayOptions): Promise<VoiceSes
         }
         return;
       }
-      if (frame?.type === "interrupted") o.events.onInterrupted();
-      if (frame?.type === "turn_complete") o.events.onTurnComplete?.();
+      if (frame?.type === "text" && typeof frame.text === "string" &&
+          Object.keys(frame).every(key => key === "type" || key === "text")) {
+        // The relay emits this exact shape only for visible model parts.
+        bufferVisibleText(frame.text);
+        return;
+      }
+      if (frame?.type === "interrupted") {
+        resetTurnText();
+        o.events.onInterrupted();
+      }
+      if (frame?.type === "turn_complete") {
+        // Output transcripts remain canonical when both representations arrive.
+        const visible = hasOutputTranscript ? "" : turnText.trim();
+        const truncated = turnTextTruncated && !hasOutputTranscript;
+        resetTurnText();
+        if (visible || truncated)
+          o.events.onText(visible + (truncated ? "\n\n[Additional Live Voice text was not shown.]" : ""), "model");
+        o.events.onTurnComplete?.();
+      }
       if (frame?.type === "transcript" && (frame.role === "input" || frame.role === "output") && typeof frame.text === "string") {
         const role = frame.role === "input" ? "user" : "model";
         if (frame.final === false) o.events.onCaption?.(frame.text, role);
-        else if (frame.text.trim()) o.events.onText(frame.text, role);
+        else if (frame.text.trim()) {
+          if (role === "model") {
+            hasOutputTranscript = true;
+            turnText = "";
+            turnTextTruncated = false;
+          }
+          o.events.onText(frame.text, role);
+        }
       }
       if (frame?.type === "tool_call" && frame.name === "maya_chat") void handleChat(frame.call_id, frame.args);
       if (frame?.type === "tool_cancel" && Array.isArray(frame.call_ids)) {

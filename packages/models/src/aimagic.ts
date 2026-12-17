@@ -1,4 +1,4 @@
-import { assertProviderCalls, MALFORMED_FUNCTION_CALL, MalformedFunctionCallError, registerSecret, supportRequestId, type GenerateRequest, type Message, type ModelProvider, type Part, type StreamDelta } from "@coatcard/core";
+import { assertProviderCalls, isRejectedProviderFinish, MALFORMED_FUNCTION_CALL, MalformedFunctionCallError, registerSecret, supportRequestId, type GenerateRequest, type Message, type ModelProvider, type Part, type StreamDelta } from "@coatcard/core";
 
 import { gatewayFetch, normalizeBaseUrl } from "./gateway-policy.mjs";
 export { DEFAULT_AIMAGIC_BASE_URL, normalizeBaseUrl, gatewayRequestInit, gatewayFetch } from "./gateway-policy.mjs";
@@ -235,9 +235,13 @@ export async function checkAiMagicToken(token: string, baseUrl?: string, signal?
 
 // ── Payload Conversion (Coatcard Message <-> AiMagicBackend /v1/generate*) ──
 
-function messageToParts(m: Message): any[] {
-  if (m.raw && Array.isArray((m.raw as any).parts) && (m.raw as any).parts.length > 0) {
-    return (m.raw as any).parts;
+// Only replies parsed by this adapter may carry native metadata into another gateway request.
+const trustedNativeReplies = new WeakMap<object, { model: string; parts: Record<string, unknown>[] }>();
+
+function messageToParts(m: Message, requestedModel?: string): any[] {
+  const native = m.raw && typeof m.raw === "object" ? trustedNativeReplies.get(m.raw) : undefined;
+  if (m.role === "model" && requestedModel && requestedModel !== "auto" && native?.model === requestedModel) {
+    return native.parts;
   }
   let signed = false;
   return m.parts.map((p) =>
@@ -279,12 +283,12 @@ function buildBackendPayload(req: GenerateRequest, model?: string): string {
     if (last.role === "user") {
       for (let i = 0; i < msgs.length - 1; i++) {
         const m = msgs[i]!;
-        history.push({ role: m.role, parts: messageToParts(m) });
+        history.push({ role: m.role, parts: messageToParts(m, model) });
       }
-      lastParts = messageToParts(last);
+      lastParts = messageToParts(last, model);
     } else {
       for (const m of msgs) {
-        history.push({ role: m.role, parts: messageToParts(m) });
+        history.push({ role: m.role, parts: messageToParts(m, model) });
       }
     }
   }
@@ -325,32 +329,46 @@ const usageOf = (u: any): Message["usage"] | undefined =>
       }
     : undefined;
 
-function partsToMessage(content: any, finishReason?: string, usageMetadata?: any): Message {
-  let n = 0;
-  const parts: Part[] = ((content?.parts ?? []) as any[]).flatMap((p): Part[] => {
-    if (p && Object.hasOwn(p, "functionCall")) {
-      const call = p.functionCall;
-      return [
-        {
-          type: "call",
-          id: call?.id ?? `call_${Date.now()}_${n++}`,
-          name: call?.name ?? "",
-          // Omission supports zero-argument calls; explicit null and nonobjects must not be normalized into valid calls.
-          args: (call?.args === undefined ? {} : call.args) as Record<string, unknown>,
-        },
-      ];
+const reportedModel = (value: unknown) => typeof value === "string" && /^[A-Za-z0-9._:\/-]{1,160}$/.test(value) ? value : undefined;
+const providerFinish = (value: unknown) =>
+  typeof value === "string" && /^[A-Z0-9_:]{1,80}$/.test(value) && value !== "FINISH_REASON_UNSPECIFIED" ? value : undefined;
+
+function partsToMessage(input: unknown[], finishReason?: string, usageMetadata?: any, model?: string): Message {
+  const parts: Part[] = [];
+  const native: Record<string, unknown>[] = [];
+  let n = 0, thoughts = "";
+  for (const part of input) {
+    if (!part || typeof part !== "object") continue;
+    const p = part as Record<string, any>;
+    if (p.thought) {
+      if (typeof p.text === "string") thoughts += p.text;
+      continue;
     }
-    return p.text && !p.thought ? [{ type: "text", text: p.text }] : [];
-  });
-  const thoughts = ((content?.parts ?? []) as any[])
-    .filter((p) => p.thought && typeof p.text === "string")
-    .map((p) => p.text)
-    .join("");
+    const thoughtSignature = typeof p.thoughtSignature === "string" && p.thoughtSignature.length > 0 &&
+      p.thoughtSignature.length <= 65_536 ? { thoughtSignature: p.thoughtSignature } : {};
+    if (Object.hasOwn(p, "functionCall")) {
+      const call = p.functionCall;
+      // Optional IDs and args preserve legacy no-argument tools; explicit nonobjects still fail validation.
+      const id = call?.id ?? `call_${Date.now()}_${n++}`;
+      const name = call?.name ?? "";
+      const args = (call?.args === undefined ? {} : call.args) as Record<string, unknown>;
+      parts.push({ type: "call", id, name, args });
+      native.push({ functionCall: { id, name, args }, ...thoughtSignature });
+    } else if (typeof p.text === "string" && p.text.length) {
+      const last = parts.at(-1);
+      if (last?.type === "text") last.text += p.text;
+      else parts.push({ type: "text", text: p.text });
+      // Keep provider part boundaries; display text can coalesce but opaque signatures cannot.
+      native.push({ text: p.text, ...thoughtSignature });
+    }
+  }
   const usage = usageOf(usageMetadata);
+  const raw = model && native.length ? { provider: "aimagic", model, parts: native } : undefined;
+  if (raw) trustedNativeReplies.set(raw, { model: raw.model, parts: structuredClone(native) });
   return {
     role: "model",
     parts,
-    raw: content,
+    ...(raw ? { raw } : {}),
     ...(finishReason ? { finishReason } : {}),
     ...(thoughts ? { thoughts } : {}),
     ...(usage && Object.keys(usage).length ? { usage } : {}),
@@ -380,6 +398,9 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
         text?: string;
         functionCalls?: Array<{ id?: string; name: string; args?: Record<string, unknown> }> | null;
         finishReason?: string;
+        /** Additive native parts from newer gateways. */
+        parts?: unknown[];
+        model?: string;
         request_id?: string;
         usageMetadata?: any;
       }>("/v1/generate", {
@@ -391,13 +412,14 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
         fetchImpl: f,
         onRequestId: id => { requestId = id; },
       });
-      const rawParts: any[] = [];
-      if (data.text) rawParts.push({ text: data.text });
-      if (Array.isArray(data.functionCalls)) {
-        for (const fc of data.functionCalls) rawParts.push({ functionCall: fc });
-      }
-      const invalidCallsField = data.functionCalls != null && !Array.isArray(data.functionCalls);
-      const reply = partsToMessage({ role: "model", parts: rawParts }, invalidCallsField ? MALFORMED_FUNCTION_CALL : data.finishReason ?? "STOP", data.usageMetadata);
+      const hasNative = Array.isArray(data.parts) && data.parts.length > 0;
+      const rawParts: unknown[] = hasNative ? data.parts! : [
+        ...(typeof data.text === "string" && data.text ? [{ text: data.text }] : []),
+        ...(Array.isArray(data.functionCalls) ? data.functionCalls.map(functionCall => ({ functionCall })) : []),
+      ];
+      const invalidCallsField = !hasNative && data.functionCalls != null && !Array.isArray(data.functionCalls);
+      const reply = partsToMessage(rawParts, invalidCallsField ? MALFORMED_FUNCTION_CALL : providerFinish(data.finishReason),
+        data.usageMetadata, hasNative ? reportedModel(data.model) : undefined);
       assertProviderCalls(reply, requestId ?? data.request_id);
       req.onFirstChunk?.();
       return reply;
@@ -428,6 +450,7 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
 
       req.signal?.throwIfAborted();
       const requestId = supportRequestId(res.headers.get("x-request-id"));
+      const servedModel = reportedModel(res.headers.get("x-model-used"));
       if (!res.ok) {
         const error = await parseErrorResponse(res, requestId, true);
         req.signal?.throwIfAborted();
@@ -469,9 +492,11 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
           });
         }
         started = true;
-        reason = (chunk?.code === MALFORMED_FUNCTION_CALL ? MALFORMED_FUNCTION_CALL : chunk?.candidates?.[0]?.finishReason)
-          ?? (chunk?.promptFeedback?.blockReason ? `BLOCKED:${chunk.promptFeedback.blockReason}` : undefined)
-          ?? reason;
+        const block = providerFinish(chunk?.promptFeedback?.blockReason);
+        const candidateFinish = providerFinish(chunk?.candidates?.[0]?.finishReason);
+        reason = chunk?.code === MALFORMED_FUNCTION_CALL || candidateFinish === MALFORMED_FUNCTION_CALL ? MALFORMED_FUNCTION_CALL
+          : block && block !== "BLOCK_REASON_UNSPECIFIED" ? `BLOCKED:${block}`
+          : candidateFinish ?? reason;
         if (chunk?.usageMetadata) {
           for (const [key, value] of Object.entries(usageOf(chunk.usageMetadata) ?? {}) as Array<[keyof typeof usage, number]>) {
             if (Number.isFinite(value) && value >= 0) usage[key] = value;
@@ -480,23 +505,15 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
         if (reason === MALFORMED_FUNCTION_CALL) {
           throw new MalformedFunctionCallError(Object.keys(usage).length ? usage : undefined, requestId);
         }
+        if (isRejectedProviderFinish(reason)) {
+          // Honor the explicit rejection, not possible later frames or visible parts in the rejected frame.
+          receivedDone = true;
+          return;
+        }
         for (const p of chunk?.candidates?.[0]?.content?.parts ?? []) {
           req.signal?.throwIfAborted();
           if (!p || typeof p !== "object") continue;
-          const last = acc[acc.length - 1];
-          if (
-            typeof p.text === "string" &&
-            !Object.hasOwn(p, "functionCall") &&
-            last &&
-            typeof last.text === "string" &&
-            !Object.hasOwn(last, "functionCall") &&
-            !!last.thought === !!p.thought
-          ) {
-            last.text += p.text;
-            if (p.thoughtSignature) last.thoughtSignature = p.thoughtSignature;
-          } else {
-            acc.push({ ...p });
-          }
+          acc.push(p);
           if (typeof p.text === "string" && p.text.length) {
             if (!emittedOutput) {
               emittedOutput = true;
@@ -563,7 +580,7 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
         reader.releaseLock();
       }
 
-      const result = partsToMessage({ role: "model", parts: acc }, reason);
+      const result = partsToMessage(acc, reason, undefined, servedModel);
       const reply = Object.keys(usage).length ? { ...result, usage } : result;
       assertProviderCalls(reply, requestId);
       return reply;

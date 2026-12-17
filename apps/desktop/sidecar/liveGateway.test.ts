@@ -114,6 +114,104 @@ describe("Coatcard native Live client", () => {
     } finally { vi.useRealTimers(); }
   });
 
+  async function openedTextFixture() {
+    const fixture = setup();
+    const pending = startCoatcardLive(fixture.args);
+    await vi.waitFor(() => expect(fixture.socket).toHaveBeenCalledOnce());
+    fixture.ws.dispatchEvent(new Event("open"));
+    fixture.ws.frame(JSON.stringify({ type: "ready", session_id: ticket.session_id }));
+    const session = await pending;
+    return { ...fixture, session, frame: (frame: Record<string, unknown>) => fixture.ws.frame(JSON.stringify(frame)) };
+  }
+
+  it.each([[1000, true, "completed"], [4409, true, "session_limit"], [4410, true, "revoked"], [4409, false, "limit_unconfirmed"], [1000, false, null]] as const)(
+    "LIVE-19: classifies close %i clean=%s before deciding whether to let output finish", async (code, wasClean, kind) => {
+      const f = await openedTextFixture();
+      f.ws.frame(new Uint8Array([0, 0]).buffer);
+      f.ws.dispatchEvent(Object.assign(new Event("close"), { code, wasClean }));
+      expect(f.events.onAudio).toHaveBeenCalledOnce();
+      if (kind !== null) expect(f.events.onClose).toHaveBeenCalledExactlyOnceWith(expect.any(String), kind);
+      else expect(f.events.onClose).toHaveBeenCalledExactlyOnceWith(expect.any(String));
+    },
+  );
+
+  it.each([
+    ["IDLE_TIMEOUT", "idle", /idle/], ["SESSION_REVOKED", "revoked", /revoked/],
+    ["FORBIDDEN", "forbidden", /could not access/], ["UPSTREAM_FAILED", "upstream_failed", /stopped responding/],
+    ["GATEWAY_UNAVAILABLE", "unavailable", /temporarily unavailable/], ["RATE_LIMITED", "rate_limited", /allowed rate/],
+    ["SLOW_CONSUMER", "slow_consumer", /backed up/], ["INVALID_FRAME", "invalid_frame", /could not read/],
+    ["FRAME_TOO_LARGE", "frame_too_large", /exceeded/],
+  ] as const)("LIVE-03: classifies terminal %s with fixed safe text", async (code, cause, copy) => {
+    const f = await openedTextFixture();
+    f.frame({ type: "closing", code, message: "untrusted diagnostic fixture" });
+    f.ws.dispatchEvent(Object.assign(new Event("close"), { code: 1000, wasClean: true }));
+    expect(f.events.onClose).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(copy), cause);
+    expect(JSON.stringify(f.events.onClose.mock.calls)).not.toContain("untrusted diagnostic fixture");
+  });
+
+  it("LIVE-03: unknown terminal frames stay generic rather than becoming clean playback completion", async () => {
+    const f = await openedTextFixture();
+    f.frame({ type: "closing", code: "unknown-future", message: "untrusted diagnostic fixture" });
+    f.ws.dispatchEvent(Object.assign(new Event("close"), { code: 1000, wasClean: true }));
+    expect(f.events.onClose).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("disconnected"));
+  });
+
+  it("LIVE-03: a limit notice does not claim successful close before the socket confirms it", async () => {
+    const f = await openedTextFixture();
+    f.frame({ type: "closing", code: "SESSION_LIMIT" });
+    expect(f.events.onClose).not.toHaveBeenCalled();
+    f.ws.dispatchEvent(Object.assign(new Event("close"), { code: 4409, wasClean: true }));
+    expect(f.events.onClose).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("session's limit"), "session_limit");
+    const mismatch = await openedTextFixture();
+    mismatch.frame({ type: "closing", code: "SESSION_LIMIT" });
+    mismatch.ws.dispatchEvent(Object.assign(new Event("close"), { code: 1000, wasClean: true }));
+    expect(mismatch.events.onClose).toHaveBeenCalledExactlyOnceWith(expect.any(String), "limit_unconfirmed");
+  });
+
+  it("LIVE-15: presents ordinary visible text exactly once before turn completion, never hidden thoughts", async () => {
+    const f = await openedTextFixture();
+    f.frame({ type: "text", thought: true, text: "hidden fixture" });
+    f.frame({ type: "thought", text: "hidden fixture" });
+    f.frame({ type: "text", text: "Synthetic " });
+    f.frame({ type: "text", text: "reply." });
+    expect(f.events.onText).not.toHaveBeenCalled();
+    f.frame({ type: "turn_complete" });
+    f.frame({ type: "turn_complete" });
+    expect(f.events.onText).toHaveBeenCalledExactlyOnceWith("Synthetic reply.", "model");
+    expect(f.events.onText.mock.invocationCallOrder[0]).toBeLessThan(f.events.onTurnComplete.mock.invocationCallOrder[0]);
+    f.session.close();
+  });
+
+  it("LIVE-15: selects the canonical transcript without carrying it into a later turn", async () => {
+    const f = await openedTextFixture();
+    f.frame({ type: "text", text: "Paired answer" });
+    // Older servers omitted final on their final transcript.
+    f.frame({ type: "transcript", role: "output", text: "Paired answer" });
+    f.frame({ type: "text", text: "Paired answer" });
+    f.frame({ type: "turn_complete" });
+    expect(f.events.onText).toHaveBeenCalledExactlyOnceWith("Paired answer", "model");
+    f.frame({ type: "transcript", role: "input", text: "next input", final: true });
+    f.frame({ type: "text", text: "Next answer" });
+    f.frame({ type: "turn_complete" });
+    expect(f.events.onText.mock.calls.slice(1)).toEqual([["next input", "user"], ["Next answer", "model"]]);
+    f.session.close();
+  });
+
+  it("LIVE-15: bounds visible text and never commits an interrupted or closed partial turn", async () => {
+    const f = await openedTextFixture();
+    f.frame({ type: "text", text: "discarded interrupted" });
+    f.frame({ type: "interrupted" });
+    f.frame({ type: "turn_complete" });
+    expect(f.events.onText).not.toHaveBeenCalled();
+    for (let i = 0; i < 3; i++) f.frame({ type: "text", text: "x".repeat(32_768) });
+    f.frame({ type: "turn_complete" });
+    expect(f.events.onText).toHaveBeenCalledExactlyOnceWith("x".repeat(65_536) + "\n\n[Additional Live Voice text was not shown.]", "model");
+    f.frame({ type: "text", text: "discarded on close" });
+    f.session.close();
+    f.frame({ type: "turn_complete" });
+    expect(f.events.onText).toHaveBeenCalledOnce();
+  });
+
   it("V17 rejects oversized UTF-8, unavailable socket, and thrown send without marking acceptance", async () => {
     const s = setup();
     const opening = startCoatcardLive(s.args);
@@ -147,7 +245,7 @@ describe("Coatcard native Live client", () => {
     expect(s.events.onClose).not.toHaveBeenCalled();
     expect(s.fetch).toHaveBeenCalledOnce();
     s.ws.dispatchEvent(Object.assign(new Event("close"), { code: 4401 }));
-    expect(s.events.onClose).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("expired"));
+    expect(s.events.onClose).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("expired"), "auth_expired");
   });
 
   it("discovers only the gateway-confirmed Coatcard native capability", async () => {

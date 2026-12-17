@@ -6,6 +6,7 @@ type Playback = { ctx: AudioContext; node: AudioWorkletNode; rate: number; owner
 export const PLAYBACK_RATE = 24_000;
 const PLAYBACK_SECONDS = 5;
 export const MAX_PLAYBACK_SAMPLES = PLAYBACK_RATE * PLAYBACK_SECONDS;
+export const PLAYBACK_DRAIN_TIMEOUT_MS = PLAYBACK_SECONDS * 1_000;
 const MIC_RESUME_TIMEOUT_MS = 3_000;
 export const MIC_PERMISSION_TIMEOUT_MS = 15_000;
 const MIC_TAIL_TIMEOUT_MS = 150;
@@ -71,6 +72,8 @@ export class AudioEngine {
   private queuedPlayback = 0;
   private pendingPlayback = 0;
   private playOwner?: AbortController;
+  private drainTimer?: ReturnType<typeof setTimeout>;
+  get drainingPlayback() { return this.drainTimer !== undefined; }
   onPlaybackDrained?: () => void;
   onPlaybackFailure?: (error: PlaybackError) => void;
   get hasPlayback() { return this.queuedPlayback > 0; }
@@ -251,7 +254,10 @@ export class AudioEngine {
               data.samples < 1 || data.samples > this.queuedPlayback) return;
           this.queuedPlayback -= data.samples;
           if (data.overflow === true) this.onPlaybackFailure?.(new PlaybackError("backlog", "Live playback backlog is full"));
-          if (!this.hasPlayback) this.onPlaybackDrained?.();
+          if (!this.hasPlayback) {
+            if (this.drainingPlayback) this.finishDrainIfEmpty();
+            else this.onPlaybackDrained?.();
+          }
         };
         node.onprocessorerror = () => {
           if (this.play?.node !== node) return;
@@ -279,6 +285,7 @@ export class AudioEngine {
   async preparePlayback(): Promise<boolean> { return !!await this.ensurePlayback(); }
 
   async enqueue(pcmBase64: unknown) {
+    if (this.drainingPlayback) return false; // only frames already accepted at the close may play
     if (typeof pcmBase64 !== "string" || !pcmBase64.length)
       throw new PlaybackError("invalid-audio", "Live playback audio is missing");
     if (pcmBase64.length > Math.ceil(MAX_PLAYBACK_SAMPLES * 2 / 3) * 4)
@@ -308,15 +315,36 @@ export class AudioEngine {
         throw new PlaybackError("playback-unavailable", "Live playback lost its output", error);
       }
       return true;
-    } finally { if (epoch === this.playEpoch) this.pendingPlayback -= pending; }
+    } finally {
+      if (epoch === this.playEpoch) {
+        this.pendingPlayback -= pending;
+        this.finishDrainIfEmpty();
+      }
+    }
   }
+
+  /** Stop capture immediately, but allow already accepted output one bounded drain. */
+  drainPlayback() {
+    this.stopMic();
+    if (this.drainingPlayback) return;
+    if (!this.pendingPlayback && !this.queuedPlayback) { this.close(); return; }
+    this.drainTimer = setTimeout(() => this.close(), PLAYBACK_DRAIN_TIMEOUT_MS);
+  }
+
+  private finishDrainIfEmpty() {
+    if (this.drainingPlayback && !this.pendingPlayback && !this.queuedPlayback) this.close();
+  }
+
   flush() {
+    if (this.drainingPlayback) { this.close(); return; }
     this.playEpoch++;
     this.queuedPlayback = 0;
     this.pendingPlayback = 0;
     try { this.play?.node.port.postMessage("flush"); } catch { this.retirePlayback(); }
   }
   private retirePlayback() {
+    clearTimeout(this.drainTimer);
+    this.drainTimer = undefined;
     const current = this.play;
     this.play = undefined;
     this.playStarting = undefined;

@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { AudioEngine, MAX_PLAYBACK_SAMPLES, MIC_PERMISSION_TIMEOUT_MS } from "./engine.js";
+import { AudioEngine, MAX_PLAYBACK_SAMPLES, MIC_PERMISSION_TIMEOUT_MS, PLAYBACK_DRAIN_TIMEOUT_MS } from "./engine.js";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { voiceDisconnectNotice } from "../../shared/liveAvailability.js";
@@ -266,6 +266,54 @@ it("V07/V09 bounds queued playback and resets only after current audio drains", 
   expect(engine.hasPlayback).toBe(false);
   await expect(engine.enqueue("AAA=")).resolves.toBe(true);
   engine.close();
+});
+
+function fakeDrainOutput(module: Promise<void> = Promise.resolve()) {
+  const close = vi.fn(async () => {});
+  const postMessage = vi.fn();
+  const port: { postMessage: typeof postMessage; onmessage?: ((e: any) => void) | null } = { postMessage };
+  vi.stubGlobal("AudioContext", function () {
+    return { audioWorklet: { addModule: () => module }, destination: {}, state: "running",
+      createAnalyser: () => ({}), close };
+  });
+  vi.stubGlobal("AudioWorkletNode", function () { return { port, connect() {} }; });
+  return { close, port, postMessage };
+}
+
+it("LIVE-19 drains only accepted pending and queued audio and stops capture immediately", async () => {
+  const engine = new AudioEngine();
+  const mic = fakeCapture();
+  await engine.startMic(vi.fn());
+  let release!: () => void;
+  const output = fakeDrainOutput(new Promise(resolve => { release = resolve; }));
+  const pending = engine.enqueue("AAA=");
+  engine.drainPlayback();
+  expect(mic.track.stop).toHaveBeenCalledOnce();
+  expect(engine.drainingPlayback).toBe(true);
+  await expect(engine.enqueue("AAA=")).resolves.toBe(false);
+  release();
+  await expect(pending).resolves.toBe(true);
+  expect(output.close).not.toHaveBeenCalled();
+  const packet = output.postMessage.mock.calls[0][0];
+  output.port.onmessage?.({ data: { epoch: packet.epoch, samples: 1 } });
+  expect(output.postMessage).toHaveBeenCalledOnce();
+  expect(output.close).toHaveBeenCalledOnce();
+  expect(engine.drainingPlayback).toBe(false);
+});
+
+it("LIVE-19 caps an unacknowledged playback drain and never repeats frames", async () => {
+  vi.useFakeTimers();
+  const output = fakeDrainOutput();
+  const engine = new AudioEngine();
+  await engine.enqueue("AAA=");
+  engine.drainPlayback();
+  await vi.advanceTimersByTimeAsync(PLAYBACK_DRAIN_TIMEOUT_MS - 1);
+  engine.drainPlayback(); // duplicate close must not extend the cap
+  expect(output.close).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(output.close).toHaveBeenCalledOnce();
+  expect(output.postMessage).toHaveBeenCalledOnce();
+  expect(engine.hasPlayback).toBe(false);
 });
 
 it("does not open an output for an invalid Live PCM packet", async () => {

@@ -16,7 +16,8 @@ export interface Step {
 }
 export type ApprovedBy = "mode:auto-edit" | "mode:allow-all" | "rule" | "user";
 const APPROVED = ["mode:auto-edit", "mode:allow-all", "rule", "user"];
-export interface TurnStats { steps: number; turns: number; outputTokens: number; tokensPerSec: number }
+export type OutputTokenSource = "reported" | "estimated" | "mixed" | "unknown";
+export interface TurnStats { steps: number; turns: number; outputTokens: number; tokensPerSec: number; outputTokenSource?: OutputTokenSource }
 export interface Turn {
   id: string; startedAt: number; endedAt?: number; done: boolean; voice?: boolean; outcome?: TurnOutcome;
   steps: Step[]; stats?: TurnStats;
@@ -97,7 +98,8 @@ export function reduceTurns(state: TurnsState, ev: string, d: any, now = Date.no
       if (!cur) return state;
       const steps = cur.steps.map((s) => (s.status === "running" ? { ...s, status: "unreported" as const, endedAt: s.endedAt ?? num(d.endedAt, now) } : s));
       return { ...state, [id]: { ...cur, steps, done: true, outcome: cur.outcome ?? readOutcome(d.outcome), endedAt: cur.endedAt ?? num(d.endedAt, now), stats: {
-        steps: num(d.steps, steps.length), turns: num(d.turns, 1), outputTokens: num(d.outputTokens, 0), tokensPerSec: num(d.tokensPerSec, 0) } } };
+        steps: num(d.steps, steps.length), turns: num(d.turns, 1), outputTokens: num(d.outputTokens, 0), tokensPerSec: num(d.tokensPerSec, 0),
+        ...(["reported", "estimated", "mixed", "unknown"].includes(d.outputTokenSource) ? { outputTokenSource: d.outputTokenSource } : {}) } } };
     }
   }
   return state;

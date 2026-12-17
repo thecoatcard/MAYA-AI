@@ -18,6 +18,7 @@ vi.mock("react", () => ({
 vi.mock("../audio/engine.js", () => ({ AudioEngine: class {
   muted = true;
   hasPlayback = false;
+  drainingPlayback = false;
   onPlaybackDrained?: () => void;
   onPlaybackFailure?: (error: unknown) => void;
   preparePlayback = vi.fn(async () => true);
@@ -27,7 +28,8 @@ vi.mock("../audio/engine.js", () => ({ AudioEngine: class {
   startMic = async (chunk: (frame: string) => void) => { this.chunk = chunk; };
   enqueue = async () => { this.hasPlayback = true; return true; };
   flush = () => { this.hasPlayback = false; };
-  close = () => this.flush();
+  drainPlayback = vi.fn(() => { this.drainingPlayback = true; });
+  close = vi.fn(() => { this.drainingPlayback = false; this.flush(); });
 }}));
 vi.mock("../lib/auth.js", () => ({ getAuthApi: () => ({ livePrepare: harness.prepare, liveCancel: async () => {} }) }));
 vi.mock("../lib/layout/store.js", () => ({ layoutStore: { getState: () => ({ activityBar: { active: harness.active } }), setActive: (value: string) => {harness.active=value;} } }));
@@ -150,6 +152,46 @@ it("LIVE-13 closes the connected gateway when microphone permission times out", 
   expect(f.tp.call).toHaveBeenCalledWith("voice.stop", { graceful: false });
   expect(f.render().status).toBe("unavailable");
   expect(vi.mocked(notify.push)).toHaveBeenCalledWith(expect.objectContaining({ text: expect.stringContaining("stopped waiting for microphone permission") }));
+});
+
+it.each(["completed", "session_limit"])("LIVE-19 drains only admitted audio on %s, then a new session cuts the old output", async (code) => {
+  const f = fixture();
+  harness.prepare.mockResolvedValue({ ok: true });
+  await f.render().toggleVoice();
+  const engine = harness.audio;
+  const enqueue = engine.enqueue = vi.fn(async () => { engine.hasPlayback = true; return true; });
+  f.event("voice.audio", { pcmBase64: "AAA=" });
+  f.event("voice.closed", { code });
+  expect(f.render().live).toBe(false);
+  expect(engine.drainPlayback).toHaveBeenCalledOnce();
+  expect(engine.close).not.toHaveBeenCalled();
+  f.event("voice.audio", { pcmBase64: "AAA=" });
+  expect(enqueue).toHaveBeenCalledOnce();
+  await f.render().toggleVoice();
+  expect(engine.close).toHaveBeenCalledOnce();
+  expect(f.render().live).toBe(true);
+});
+
+it.each(["voice.interrupted", "sidecar.disconnected", "stop"])("LIVE-19 cuts already draining output immediately on %s", async (event) => {
+  const f = fixture();
+  harness.prepare.mockResolvedValue({ ok: true });
+  await f.render().toggleVoice();
+  const engine = harness.audio;
+  f.event("voice.closed", { code: "completed" });
+  if (event === "stop") f.render().stopSession(); else f.event(event);
+  expect(engine.drainPlayback).toHaveBeenCalledOnce();
+  expect(engine.close).toHaveBeenCalledOnce();
+});
+
+it.each([undefined, "revoked", "backpressure"])("LIVE-19 cuts output rather than draining on abrupt close %s", async (code) => {
+  const f = fixture();
+  harness.prepare.mockResolvedValue({ ok: true });
+  await f.render().toggleVoice();
+  const engine = harness.audio;
+  f.event("voice.closed", { code });
+  expect(engine.drainPlayback).not.toHaveBeenCalled();
+  expect(engine.close).toHaveBeenCalledOnce();
+  expect(f.render().live).toBe(false);
 });
 
 it("V09 keeps Speaking through turnComplete until local playback drains", async () => {

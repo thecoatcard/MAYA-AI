@@ -35,6 +35,23 @@ it.each([true, false])("preserves the original cancellation during speech JSON b
   expect(fetcher).toHaveBeenCalledOnce();
 });
 
+it("LIVE-20 plays every compatible PCM part in order rather than just the first", async () => {
+  const mimeType = "audio/pcm;rate=24000";
+  const audioParts = [{ data: "AQI=", mimeType }, { data: "AwQ=", mimeType }];
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ audio: audioParts[0]!.data, mimeType, audioParts })));
+  await expect(synthesizeSpeech("Fixture", env, new AbortController().signal)).resolves.toEqual({ pcmBase64: "AQIDBA==", sampleRate: 24000 });
+});
+
+it.each(["audio/mp3", "audio/pcm;rate=48000", "audio/pcm;rate=24000;channels=2"])(
+  "LIVE-20 never plays only a prefix when the remaining audio uses %s", async secondType => {
+    const mimeType = "audio/pcm;rate=24000";
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ audio: "AQI=", mimeType, audioParts: [
+      { data: "AQI=", mimeType }, { data: "AwQ=", mimeType: secondType },
+    ] })));
+    await expect(synthesizeSpeech("Fixture", env, new AbortController().signal)).rejects.toThrow(/No partial audio was played/);
+  },
+);
+
 it("still rejects invalid audio when the body genuinely is malformed", async () => {
   vi.stubGlobal("fetch", vi.fn(async () => Response.json({ audio: "not audio", mimeType: "text/plain" })));
   await expect(synthesizeSpeech("Hello", env, new AbortController().signal)).rejects.toThrow(/playable speech audio/);

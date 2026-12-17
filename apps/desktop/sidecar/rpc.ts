@@ -65,7 +65,7 @@ export interface VoiceEventsLike {
   onReconnect?(i: { from: string; to: string; reason: string }): void;
   onDraining?(): void;
   onAuthExpiring?(info: { expiresAt: string; graceMs: number }): void;
-  onClose(reason: string, code?: "draining" | "backpressure"): void;
+  onClose(reason: string, code?: import("../shared/liveAvailability.js").LiveCloseCause): void;
 }
 type VoiceTextReceipt = { ok: true } | { ok: false; code: "too_large" | "unavailable" };
 export interface VoiceSessionLike { sendAudio(p: Uint8Array): boolean | void; endAudio?(): void; sendText(t: string): VoiceTextReceipt | void; close(): void; closeGracefully?(): void }
@@ -674,7 +674,7 @@ export class Rpc {
       thinking: () => this.thinkingOn,
       onText: (text) => { this.turnEmitted = true; this.turn?.addChars(text.length); this.emit("text", { text, turnId: this.turn?.id }); },
       onDelta: (d) => {
-        if (d.type === "reset") { this.deltaBuf = ""; this.emit("text.reset", {}); return; }
+        if (d.type === "reset") { this.deltaBuf = ""; this.turn?.discardReplyEstimate(); this.emit("text.reset", {}); return; }
         if (d.type === "thought") { this.turn?.thought(d.text, false); return; }
         this.deltaBuf += d.text;
         this.turn?.addChars(d.text.length);

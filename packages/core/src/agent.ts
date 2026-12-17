@@ -14,6 +14,14 @@ import { normalizeTodos, todoSchema, type Todo } from "./todos.js";
 
 export { normalizeTodos, todoSchema, type Todo } from "./todos.js";
 
+const REJECTED_FINISHES = new Set([
+  "SAFETY", "RECITATION", "LANGUAGE", "OTHER", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII",
+  "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "IMAGE_RECITATION", "NO_IMAGE", "UNEXPECTED_TOOL_CALL", "TOO_MANY_TOOL_CALLS",
+]);
+export function isRejectedProviderFinish(reason?: string): boolean {
+  return typeof reason === "string" && (reason === "BLOCKED" || reason.startsWith("BLOCKED:") || REJECTED_FINISHES.has(reason));
+}
+
 export interface AgentOptions {
   model: ModelProvider;
   tools: ToolRegistry;
@@ -239,6 +247,14 @@ export class Agent {
       if (signal.aborted) this.reportUsage(reply, modelMs, ttftMs);
       check();
 
+      const calls = reply.parts.filter((p): p is Call => p.type === "call");
+      const finish = reply.finishReason === "FINISH_REASON_UNSPECIFIED" ? undefined : reply.finishReason;
+      if (isRejectedProviderFinish(finish) || (calls.length > 0 && finish !== undefined && finish !== "STOP")) {
+        if (hasPartial) onDelta({ type: "reset" });
+        this.reportUsage(reply, modelMs, ttftMs);
+        throw Object.assign(new Error("The AI stopped without completing this response. No proposed tool was executed."), { code: "MODEL_FINISH_REJECTED" });
+      }
+
       // An empty reply (no parts, or only thoughts) must never enter history: the API rejects empty content.
       if (reply.parts.length === 0) {
         this.reportUsage(reply, modelMs, ttftMs);
@@ -248,9 +264,12 @@ export class Agent {
       this.history.push({ ...reply, createdAt: Date.now() });
 
       let out = reply.parts.filter((p) => p.type === "text").map((p) => (p as any).text).join("");
-      const calls = reply.parts.filter((p): p is Call => p.type === "call");
       if (calls.length === 0) {
-        if (reply.finishReason === "MAX_TOKENS") out += "\n\n[Reply truncated: the model hit its output limit.]";
+        if (finish === "MAX_TOKENS") {
+          const notice = "\n\n[Reply truncated: the model hit its output limit.]";
+          out += notice;
+          if (streaming) onDelta({ type: "text", text: notice });
+        }
         else if (!out && reply.finishReason && reply.finishReason !== "STOP") out = `[No reply text: ${reply.finishReason}]`;
         if (out && !streaming) this.o.onText?.(out);
         this.replyDone(reply, modelMs, ttftMs);

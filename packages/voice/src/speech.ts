@@ -10,6 +10,8 @@ const MAX_SPEECH_BODY = MAX_PCM_BASE64 + 65536; // allow ordinary JSON metadata,
 const UNAVAILABLE = "Speech synthesis is unavailable right now. Try again later.";
 const INVALID_AUDIO = "AiMagic did not return playable speech audio.";
 class UnsupportedChannelsError extends Error {}
+class UnsupportedSpeechPartsError extends Error {}
+const PARTIAL_AUDIO = "AiMagic returned speech in parts that cannot be played together. No partial audio was played.";
 const ACCESS = "Sign in to AiMagic to use Speak.";
 const QUOTA = "AiMagic quota limit reached. Try again later.";
 const NETWORK = "Could not reach AiMagic for text-to-speech. Check your connection and try again.";
@@ -19,7 +21,7 @@ export interface SpeechAudio {
   sampleRate: number;
 }
 
-async function readSpeechJson(response: Response, signal: AbortSignal): Promise<{ audio?: unknown; mimeType?: string }> {
+async function readSpeechJson(response: Response, signal: AbortSignal): Promise<{ audio?: unknown; mimeType?: unknown; audioParts?: unknown }> {
   const length = Number(response.headers.get("content-length"));
   if (Number.isFinite(length) && length > MAX_SPEECH_BODY) {
     void response.body?.cancel().catch(() => {});
@@ -58,6 +60,45 @@ async function readSpeechJson(response: Response, signal: AbortSignal): Promise<
   }
 }
 
+function decodePcm(data: unknown, mime: unknown) {
+  if (typeof mime !== "string") throw new Error(INVALID_AUDIO);
+  const [mimeType, ...params] = mime.toLowerCase().split(";").map((part) => part.trim());
+  const channels = params.filter((p) => /^channels(?:\s*=|\s*$)/.test(p));
+  if (channels.length && (channels.length !== 1 || !/^channels\s*=\s*(?:1|"1")$/.test(channels[0]!))) {
+    throw new UnsupportedChannelsError("AiMagic did not return playable speech audio. This app supports mono speech only.");
+  }
+  const fields = new URLSearchParams(params.join("&"));
+  const sampleRate = Number(fields.get("rate") ?? DEFAULT_SAMPLE_RATE);
+  if (!/^audio\/(?:l16|pcm)$/.test(mimeType) || !Number.isInteger(sampleRate) || sampleRate < MIN_SAMPLE_RATE ||
+      sampleRate > MAX_SAMPLE_RATE || typeof data !== "string" || !data.length || data.length > MAX_PCM_BASE64) throw new Error(INVALID_AUDIO);
+  const pcm = Buffer.from(data, "base64");
+  if (!pcm.length || pcm.length % BYTES_PER_SAMPLE !== 0 || pcm.toString("base64") !== data ||
+      pcm.length > sampleRate * BYTES_PER_SAMPLE * MAX_AUDIO_SECONDS) throw new Error(INVALID_AUDIO);
+  return { pcm, sampleRate, format: [mimeType, ...params].join(";") };
+}
+
+function completeSpeech(result: Awaited<ReturnType<typeof readSpeechJson>>): SpeechAudio {
+  // When the gateway provides an ordered set, the legacy audio field may be only the first item.
+  if (result && Object.hasOwn(result, "audioParts")) {
+    try {
+      if (!Array.isArray(result.audioParts) || !result.audioParts.length || result.audioParts.length > 64) throw new Error(INVALID_AUDIO);
+      const chunks: Buffer[] = [];
+      let total = 0, sampleRate = 0, format = "";
+      for (const part of result.audioParts) {
+        const decoded = decodePcm(part?.data, part?.mimeType);
+        if (format && decoded.format !== format) throw new Error(INVALID_AUDIO);
+        format = decoded.format; sampleRate = decoded.sampleRate;
+        total += decoded.pcm.length;
+        if (total > sampleRate * BYTES_PER_SAMPLE * MAX_AUDIO_SECONDS) throw new Error(INVALID_AUDIO);
+        chunks.push(decoded.pcm);
+      }
+      return { pcmBase64: Buffer.concat(chunks, total).toString("base64"), sampleRate };
+    } catch { throw new UnsupportedSpeechPartsError(PARTIAL_AUDIO); }
+  }
+  const { pcm, sampleRate } = decodePcm(result?.audio, result?.mimeType);
+  return { pcmBase64: pcm.toString("base64"), sampleRate };
+}
+
 /** One-shot speech synthesis routed through AiMagic Backend (`POST /v1/generate` with AUDIO modality). */
 export async function synthesizeSpeech(text: string, env: NodeJS.ProcessEnv, signal: AbortSignal): Promise<SpeechAudio> {
   const token = (env.AIMAGIC_TOKEN ?? "").trim();
@@ -89,36 +130,10 @@ export async function synthesizeSpeech(text: string, env: NodeJS.ProcessEnv, sig
   if (!response.ok) throw new Error(UNAVAILABLE);
 
   try {
-    const result = await readSpeechJson(response, signal);
-    const data = result?.audio;
-    const [mimeType, ...params] = (result?.mimeType ?? "").toLowerCase().split(";").map((part) => part.trim());
-    // The desktop player consumes one mono stream. Reject ambiguous or non-mono
-    // layouts rather than interpreting interleaved channels as successive samples.
-    // Older gateway responses omit channels and continue to use the mono contract.
-    const channels = params.filter((p) => /^channels(?:\s*=|\s*$)/.test(p));
-    if (channels.length && (channels.length !== 1 || !/^channels\s*=\s*(?:1|"1")$/.test(channels[0]!))) {
-      throw new UnsupportedChannelsError("AiMagic did not return playable speech audio. This app supports mono speech only.");
-    }
-    const fields = new URLSearchParams(params.join("&"));
-    const sampleRate = Number(fields.get("rate") ?? DEFAULT_SAMPLE_RATE);
-    if (
-      !/^audio\/(?:l16|pcm)$/.test(mimeType) ||
-      !Number.isInteger(sampleRate) || sampleRate < MIN_SAMPLE_RATE || sampleRate > MAX_SAMPLE_RATE ||
-      typeof data !== "string" || data.length === 0 || data.length > MAX_PCM_BASE64
-    ) {
-      throw new Error();
-    }
-    const pcm = Buffer.from(data, "base64");
-    if (
-      !pcm.length || pcm.length % BYTES_PER_SAMPLE !== 0 || pcm.toString("base64") !== data ||
-      pcm.length > sampleRate * BYTES_PER_SAMPLE * MAX_AUDIO_SECONDS
-    ) {
-      throw new Error();
-    }
-    return { pcmBase64: data, sampleRate };
+    return completeSpeech(await readSpeechJson(response, signal));
   } catch (error) {
     signal.throwIfAborted();
-    if (error instanceof UnsupportedChannelsError) throw error;
+    if (error instanceof UnsupportedChannelsError || error instanceof UnsupportedSpeechPartsError) throw error;
     throw new Error(INVALID_AUDIO);
   }
 }

@@ -31,6 +31,8 @@ export function setComposioReadTrust(tool: string, enabled: boolean) {
   return { trusted: enabled };
 }
 
+class LegacyToolkitStatusRoute extends Error {}
+
 export async function composioRequest(path: string, body?: Record<string, unknown>, caller?: AbortSignal) {
   const token = process.env.AIMAGIC_TOKEN?.trim();
   if (!token) throw new Error("Sign in to AiMagic to use connected apps.");
@@ -55,6 +57,11 @@ export async function composioRequest(path: string, body?: Record<string, unknow
     if (mutation) throw new Error("This action may have completed. Check the connected app before trying again.");
     throw new Error("Could not reach connected apps. Try again.");
   }
+  if (response.status === 404 && !mutation && path.startsWith("toolkit-status?toolkit=") &&
+      result?.statusCode === 404 && result.error === "Not Found" &&
+      result.message === `Route GET:/v1/composio/${path} not found`) {
+    throw new LegacyToolkitStatusRoute("Exact toolkit status route is not available.");
+  }
   if (!response.ok) throw new Error(typeof result?.error === "string" ? result.error : `Connected app request failed (${response.status})`);
   return result;
 }
@@ -63,14 +70,24 @@ export const CONNECTOR_TOOLKITS = ["gmail", "github", "notion"] as const;
 export type ConnectorToolkit = (typeof CONNECTOR_TOOLKITS)[number];
 export type ToolkitConnectionStatus = "connected" | "disconnected" | "unknown";
 
-/** Positive evidence only: a single exact authenticated row with explicit connection/authorization flags. */
+/** Prefer the broker's account-scoped exact read; only older routers get a catalogue fallback. */
 export async function getComposioToolkitStatus(toolkit: ConnectorToolkit, signal?: AbortSignal): Promise<ToolkitConnectionStatus> {
   if (!CONNECTOR_TOOLKITS.includes(toolkit)) return "unknown";
   const key = account(), token = process.env.AIMAGIC_TOKEN;
-  if (!token?.trim()) return "unknown";
+  const stillOwned = () => !signal?.aborted && key === account() && token === process.env.AIMAGIC_TOKEN;
+  if (!token?.trim() || !stillOwned()) return "unknown";
+  try {
+    const result = await composioRequest(`toolkit-status?toolkit=${toolkit}`, undefined, signal);
+    if (!stillOwned() || result?.toolkit !== toolkit) return "unknown";
+    return result.connectionState === "connected" || result.connectionState === "disconnected"
+      ? result.connectionState : "unknown";
+  } catch (error) {
+    if (!(error instanceof LegacyToolkitStatusRoute) || !stillOwned()) return "unknown";
+  }
   try {
     const result = await composioRequest(`toolkits?search=${toolkit}`, undefined, signal);
-    if (signal?.aborted || key !== account() || token !== process.env.AIMAGIC_TOKEN || !Array.isArray(result?.items)) return "unknown";
+    if (!stillOwned() || !Array.isArray(result?.items) || result.cursor != null ||
+        (result.totalPages !== undefined && (!Number.isSafeInteger(result.totalPages) || result.totalPages > 1 || result.totalPages < 0))) return "unknown";
     const exact = result.items.filter((row: unknown) => !!row && typeof row === "object" && (row as { slug?: unknown }).slug === toolkit);
     if (exact.length !== 1) return "unknown";
     const row = exact[0];

@@ -18,6 +18,20 @@ export function TurnActivityPill({ phase }: { phase: TurnPhase }) {
   return <div className="turn-activity" data-turn-phase={phase}><PhaseContent phase={phase} /></div>;
 }
 
+/** Historical rows without provenance and partial turns do not have comparable rates. */
+export function turnTokenDetail(turn: Turn): string {
+  const stats = turn.stats;
+  if (turn.outcome !== "completed" || !stats) return "";
+  if (stats.outputTokenSource === "reported" && Number.isFinite(stats.tokensPerSec) && stats.tokensPerSec > 0) {
+    return stats.tokensPerSec.toFixed(1) + " reported tok/s (model-call time)";
+  }
+  if ((stats.outputTokenSource === "estimated" || stats.outputTokenSource === "mixed") &&
+    Number.isSafeInteger(stats.outputTokens) && stats.outputTokens > 0) {
+    return (stats.outputTokenSource === "mixed" ? "Reported + estimated tokens: ~" : "Estimated tokens: ~") + stats.outputTokens;
+  }
+  return "";
+}
+
 /** The active phase and the trace are one row. Only actual, recorded steps are expanded. */
 export function WorkLog({ turn, waiting = false, streaming = false, announce = true }: {
   turn: Turn; waiting?: boolean; streaming?: boolean; announce?: boolean;
@@ -42,7 +56,7 @@ export function WorkLog({ turn, waiting = false, streaming = false, announce = t
   const show = hasTrace && open;
   const stats = terminal && turn.stats ? [
     plural(turn.stats.turns, "turn"),
-    turn.stats.tokensPerSec > 0 && turn.stats.tokensPerSec.toFixed(1) + " tok/s",
+    turnTokenDetail(turn),
   ].filter(Boolean).join(" · ") : "";
   const content = <PhaseContent phase={phase}>
     {detail && <span className="turn-activity-detail">{detail}</span>}

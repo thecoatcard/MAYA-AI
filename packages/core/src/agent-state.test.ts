@@ -60,8 +60,37 @@ describe("agent delivery, accounting and parallel history", () => {
   it.each(["SAFETY", "UNRECOGNIZED_FINISH", "MAX_TOKENS", undefined, "STOP"])("does not infer todo completion from any provider finish (%s)", async (finishReason) => {
     const a = new Agent(settings({ generate: async () => msg("fixture output", { finishReason }) }));
     a.todos = [{ content: "unfinished fixture", status: "in_progress" }];
-    await a.send("task");
+    const outcome = a.send("task");
+    if (finishReason === "SAFETY") await expect(outcome).rejects.toMatchObject({ code: "MODEL_FINISH_REJECTED" });
+    else await outcome;
     expect(a.todos[0].status).toBe("in_progress");
+  });
+
+  it.each(["SAFETY", "BLOCKED", "MAX_TOKENS", "UNEXPECTED_TOOL_CALL", "UNRECOGNIZED_FINISH"])("does not dispatch or replay a tool from an explicit non-success finish (%s)", async finishReason => {
+    const run = vi.fn(async () => "should not run");
+    const tool: Tool = { name: "fixture-read", description: "mock only", risk: "read", schema: z.object({}), run };
+    const stream = vi.fn<NonNullable<ModelProvider["stream"]>>(async (_r, onDelta) => {
+      onDelta({ type: "text", text: "Abandoned fragment" });
+      return msg("", { parts: [call("proposed", tool.name)], finishReason, usage: { inputTokens: 8 } });
+    });
+    const onUsage = vi.fn(), onDelta = vi.fn();
+    const a = new Agent({ ...settings({ generate: async () => msg("unused"), stream }), tools: new ToolRegistry([tool]), onDelta, onUsage });
+    await expect(a.send("fixture")).rejects.toMatchObject({ code: "MODEL_FINISH_REJECTED" });
+    expect(stream).toHaveBeenCalledOnce();
+    expect(run).not.toHaveBeenCalled();
+    expect(onDelta.mock.calls.at(-1)).toEqual([{ type: "reset" }]);
+    expect(onUsage.mock.calls.map(([u]) => u)).toEqual([{ inputTokens: 8 }]);
+    expect(a.history.flatMap(m => m.parts).some(p => p.type === "call")).toBe(false);
+  });
+
+  it("shows a text-only MAX_TOKENS truncation for streamed replies", async () => {
+    const onDelta = vi.fn();
+    const a = new Agent({ ...settings({
+      generate: async () => msg("unused"),
+      stream: async (_r, delta) => { delta({ type: "text", text: "Fixture partial" }); return msg("Fixture partial", { finishReason: "MAX_TOKENS" }); },
+    }), onDelta });
+    await expect(a.send("fixture")).resolves.toContain("Reply truncated");
+    expect(onDelta.mock.calls).toEqual([[{ type: "text", text: "Fixture partial" }], [{ type: "text", text: expect.stringContaining("Reply truncated") }]]);
   });
 
   it("clears abandoned streamed thought when the pool resets", async () => {
