@@ -22,7 +22,7 @@ const setup = () => {
   const ws = new SocketFixture();
   const socket = vi.fn(() => ws);
   const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json(ticket, { status: 201 }));
-  const events = { onAudio: vi.fn(), onText: vi.fn(), onClose: vi.fn(), onInterrupted: vi.fn(), onAuthExpiring: vi.fn(), onCaption: vi.fn(), onTurnComplete: vi.fn() };
+  const events = { onAudio: vi.fn(), onText: vi.fn(), onClose: vi.fn(), onInterrupted: vi.fn(), onAuthExpiring: vi.fn(), onCaption: vi.fn(), onTurnComplete: vi.fn(), onDraining: vi.fn() };
   const cancel = new AbortController();
   return { ws, socket, fetch, events, cancel, args: { identity, fetch, socket, events, signal: cancel.signal } };
 };
@@ -83,8 +83,35 @@ describe("Coatcard native Live client", () => {
     s.ws.frame(JSON.stringify({ type: "turn_complete" }));
     expect(s.events.onTurnComplete).toHaveBeenCalledOnce();
     s.ws.frame(JSON.stringify({ type: "warning", code: "DRAINING", message: "fixture-only diagnostic" }));
+    s.ws.frame(JSON.stringify({ type: "warning", code: "DRAINING" }));
+    expect(s.events.onDraining).toHaveBeenCalledOnce();
+    expect(s.events.onClose).not.toHaveBeenCalled();
+    expect(s.ws.close).not.toHaveBeenCalled();
+    s.ws.frame(new Uint8Array([0, 0]).buffer);
+    expect(s.events.onAudio).toHaveBeenCalledOnce();
+    s.ws.frame(JSON.stringify({ type: "closing", code: "DRAINING" }));
     expect(s.events.onClose).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("restarting"), "draining");
     expect(s.fetch).toHaveBeenCalledOnce();
+  });
+
+  it("LIVE-02 sends one protocol close for explicit Stop, distinct from abrupt teardown", async () => {
+    const s = setup();
+    const opening = startCoatcardLive(s.args);
+    await vi.waitFor(() => expect(s.socket).toHaveBeenCalledOnce());
+    s.ws.dispatchEvent(new Event("open"));
+    s.ws.frame(JSON.stringify({ type: "ready", session_id: ticket.session_id }));
+    const session = await opening;
+    vi.useFakeTimers();
+    try {
+      session.closeGracefully?.();
+      session.closeGracefully?.();
+      expect(s.ws.send.mock.calls.slice(1)).toEqual([['{"type":"close"}']]);
+      expect(session.sendAudio(new Uint8Array(2))).toBe(false);
+      expect(s.ws.close).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(2_500);
+      expect(s.ws.close).toHaveBeenCalledOnce();
+      expect(s.events.onClose).toHaveBeenCalledExactlyOnceWith("closed");
+    } finally { vi.useRealTimers(); }
   });
 
   it("V17 rejects oversized UTF-8, unavailable socket, and thrown send without marking acceptance", async () => {

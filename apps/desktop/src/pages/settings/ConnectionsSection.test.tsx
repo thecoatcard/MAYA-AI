@@ -238,3 +238,17 @@ it("keeps setup visible without allowing enrollment after an offline session che
   expect(markup).not.toContain(">Enable Live Voice<");
   expect(fixture.liveEnroll).not.toHaveBeenCalled();
 });
+
+it("offers explicit recovery for unknown renewal without labeling it revoked or enrolling automatically", async () => {
+  fixture.status.mockResolvedValue(signedIn);
+  fixture.liveStatus.mockResolvedValue({available:false,enrolled:false,reason:"renewal-unknown",canRecover:true});
+  fixture.liveEnroll.mockResolvedValue({ok:false,cancelled:true});
+  await mount(LiveVoiceSection);
+  click("Check Live Voice setup"); await settle();
+  expect(render(LiveVoiceSection)).toContain("Review Live Voice recovery");
+  expect(render(LiveVoiceSection)).not.toContain("This device was revoked");
+  expect(fixture.liveEnroll).not.toHaveBeenCalled();
+  click("Review Live Voice recovery"); await settle();
+  expect(fixture.liveEnroll).toHaveBeenCalledOnce();
+  expect(render(LiveVoiceSection)).not.toContain("This device is enrolled for AiMagic Live");
+});

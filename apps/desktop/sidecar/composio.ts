@@ -4,6 +4,9 @@ export { CONNECTOR_TOOLKITS, composioRequest, composioTools, getComposioToolkitS
 
 import type { ConnectorToolkit } from "@coatcard/tools-agent";
 
+// Manual monitor only; bounded below the renderer’s 10s RPC timeout.
+export const COMPOSIO_MANUAL_STATUS_MS = 7_500;
+
 // Intentionally small: only direct imperative requests for a named supported app.
 export function connectorIntent(text: string): ConnectorToolkit | undefined {
   if (text.length > 160 || /[\r\n"'\x60<>]/.test(text)) return undefined;

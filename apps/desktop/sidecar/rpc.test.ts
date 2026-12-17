@@ -95,6 +95,23 @@ describe("Rpc", () => {
     await s.rpc.handle({ method: "voice.stop" });
     expect(s.voice.close).toHaveBeenCalled();
   });
+  it("LIVE-01/02 scopes the drain advisory and chooses graceful stop only on explicit intent", async () => {
+    const s = setup();
+    const graceful = vi.fn();
+    Object.assign(s.voice, { closeGracefully: graceful });
+    await s.rpc.handle({ method: "voice.start" });
+    s.vh().events.onDraining?.();
+    expect(s.events.filter((event) => event.event === "voice.draining")).toHaveLength(1);
+    await s.rpc.handle({ method: "voice.stop", params: { graceful: true } });
+    expect(graceful).toHaveBeenCalledOnce();
+    expect(s.voice.close).not.toHaveBeenCalled();
+    s.vh().events.onDraining?.();
+    expect(s.events.filter((event) => event.event === "voice.draining")).toHaveLength(1);
+    await s.rpc.handle({ method: "voice.start" });
+    await s.rpc.handle({ method: "voice.stop" });
+    expect(s.voice.close).toHaveBeenCalledOnce();
+  });
+
   it("does not resurrect a session closed before startup returns", async () => {
     const close = vi.fn();
     const events: string[] = [];

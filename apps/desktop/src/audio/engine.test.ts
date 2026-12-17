@@ -1,11 +1,11 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { AudioEngine, MAX_PLAYBACK_SAMPLES } from "./engine.js";
+import { AudioEngine, MAX_PLAYBACK_SAMPLES, MIC_PERMISSION_TIMEOUT_MS } from "./engine.js";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { voiceDisconnectNotice } from "../../shared/liveAvailability.js";
 import { resample } from "./pcm.js";
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 it.each([44100, 48000])("keeps a second of microphone audio below the Live frame cap at %i Hz", (sampleRate) => {
   const packets: Float32Array[] = [];
@@ -107,6 +107,22 @@ function fakeCapture(worklet = Promise.resolve()) {
   return { track, ctx, close, port, node };
 }
 
+it("LIVE-13 bounds an unanswered permission prompt and disposes its late stream", async () => {
+  vi.useFakeTimers();
+  const f = fakeCapture();
+  let grant!: (stream: unknown) => void;
+  vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: () => new Promise(resolve => { grant = resolve; }) } });
+  const pending = new AudioEngine().startMic(vi.fn());
+  const rejection = expect(pending).rejects.toMatchObject({ name: "MicPermissionTimeoutError" });
+  await vi.advanceTimersByTimeAsync(MIC_PERMISSION_TIMEOUT_MS);
+  await rejection;
+  grant({ getAudioTracks: () => [f.track], getTracks: () => [f.track] });
+  await Promise.resolve();
+  expect(f.track.enabled).toBe(false);
+  expect(f.track.stop).toHaveBeenCalledOnce();
+  expect(f.ctx).not.toHaveBeenCalled();
+});
+
 it("V01 releases the locally acquired stream even if worklet startup never settles", async () => {
   const f = fakeCapture(new Promise(() => {}));
   const abort = new AbortController();
@@ -161,11 +177,30 @@ it("V05/V06 forwards only the owned partial before resolving end, ignoring later
   const epoch = (f.port.postMessage.mock.calls[0][0] as any).epoch;
   const finish = engine.setOpen(false, true);
   f.port.onmessage?.({ data: { epoch, pcm: Float32Array.of(0.5), final: true } });
-  await finish;
+  await expect(finish).resolves.toBe("confirmed");
   await engine.setOpen(true);
   f.port.onmessage?.({ data: { epoch, pcm: Float32Array.of(0.75) } });
   expect(send).toHaveBeenCalledOnce();
   engine.close();
+});
+
+it("LIVE-11 reports an unconfirmed microphone tail and drops its late packet", async () => {
+  const f = fakeCapture();
+  const engine = new AudioEngine();
+  const send = vi.fn();
+  await engine.startMic(send);
+  await engine.setOpen(true);
+  const { epoch } = f.port.postMessage.mock.calls[0]![0] as { epoch: number };
+  vi.useFakeTimers();
+  const end = engine.setOpen(false, true);
+  await vi.advanceTimersByTimeAsync(150);
+  await expect(end).resolves.toBe("incomplete");
+  f.port.onmessage?.({ data: { epoch, pcm: Float32Array.of(0.5), final: true } });
+  expect(send).not.toHaveBeenCalled();
+  await engine.setOpen(true);
+  const cancelled = engine.setOpen(false, true);
+  engine.stopMic();
+  await expect(cancelled).resolves.toBe("cancelled");
 });
 
 it("V08 does not admit a playback chunk if the audio context fails to resume", async () => {

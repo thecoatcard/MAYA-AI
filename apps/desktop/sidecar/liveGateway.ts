@@ -128,10 +128,12 @@ export async function startCoatcardLive(o: LiveGatewayOptions): Promise<VoiceSes
       send(Buffer.byteLength(data) <= maxMessage ? data :
         JSON.stringify({ ...frame, response: { error: "Result too large. See desktop chat." } }));
     }
-    let helloSent = false, ready = false, closed = false, hasAudio = false;
+    let helloSent = false, ready = false, closed = false, hasAudio = false, warnedDraining = false;
+    let closing: ReturnType<typeof setTimeout> | undefined;
     function finish(message: string, error = new Error(message), code?: "draining" | "backpressure") {
       if (closed) return;
       closed = true;
+      clearTimeout(closing);
       for (const id of calls.keys()) cancel(id);
       startSignal.removeEventListener("abort", abortStart);
       o.signal.removeEventListener("abort", abortActive);
@@ -143,7 +145,7 @@ export async function startCoatcardLive(o: LiveGatewayOptions): Promise<VoiceSes
     function abortStart() { finish(CLOSED, startSignal.reason); }
     function abortActive() { finish(CLOSED, o.signal.reason); }
     function send(value: string | Uint8Array): boolean {
-      if (closed || socket.readyState !== 1) return false;
+      if (closed || closing || socket.readyState !== 1) return false;
       const bytes = typeof value === "string" ? Buffer.byteLength(value) : value.byteLength;
       if (bytes > maxMessage || socket.bufferedAmount > maxMessage - bytes) {
         const message = "AiMagic Live connection could not keep up. Start voice again to reconnect.";
@@ -173,6 +175,14 @@ export async function startCoatcardLive(o: LiveGatewayOptions): Promise<VoiceSes
         return { ok: true };
       },
       close() { finish("closed"); },
+      closeGracefully() {
+        if (closed || closing) return;
+        if (!ready || !send(JSON.stringify({ type: "close" }))) { finish("closed"); return; }
+        for (const id of calls.keys()) cancel(id);
+        // Older gateways may not send a terminal control frame; never hold the socket indefinitely.
+        closing = setTimeout(() => finish("closed"), 2_500);
+        closing.unref?.();
+      },
     };
     startSignal.addEventListener("abort", abortStart, { once: true });
     o.signal.addEventListener("abort", abortActive, { once: true });
@@ -185,7 +195,7 @@ export async function startCoatcardLive(o: LiveGatewayOptions): Promise<VoiceSes
       helloSent = true;
       send(helloFrame);
     });
-    socket.addEventListener("close", (event) => finish((event as CloseEvent).code === 4401 ? "AiMagic Live authorization expired. Start voice again to reconnect." : CLOSED));
+    socket.addEventListener("close", (event) => finish(closing ? "closed" : (event as CloseEvent).code === 4401 ? "AiMagic Live authorization expired. Start voice again to reconnect." : CLOSED));
     socket.addEventListener("error", () => finish(CLOSED));
     socket.addEventListener("message", (event) => {
       if (closed) return;
@@ -204,11 +214,15 @@ export async function startCoatcardLive(o: LiveGatewayOptions): Promise<VoiceSes
         resolve(connection);
         return;
       }
-      if ((frame?.type === "warning" || frame?.type === "error") && frame.code === "DRAINING") {
+      if (frame?.type === "warning" && frame.code === "DRAINING") {
+        if (ready && !closing && !warnedDraining) { warnedDraining = true; o.events.onDraining?.(); }
+        return;
+      }
+      if ((frame?.type === "closing" || frame?.type === "error") && frame.code === "DRAINING") {
         finish(LIVE_DRAINING, new Error(LIVE_DRAINING), "draining"); return;
       }
       if (frame?.type === "error") { finish(CLOSED); return; }
-      if (!ready) return;
+      if (!ready || closing) return;
       if (frame?.type === "auth_expiring") {
         const expires = typeof frame.expires_at === "string" ? Date.parse(frame.expires_at) : NaN;
         if (Number.isFinite(expires) && Number.isSafeInteger(frame.grace_ms) && frame.grace_ms >= 0) {

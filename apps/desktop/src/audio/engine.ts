@@ -7,6 +7,9 @@ export const PLAYBACK_RATE = 24_000;
 const PLAYBACK_SECONDS = 5;
 export const MAX_PLAYBACK_SAMPLES = PLAYBACK_RATE * PLAYBACK_SECONDS;
 const MIC_RESUME_TIMEOUT_MS = 3_000;
+export const MIC_PERMISSION_TIMEOUT_MS = 15_000;
+const MIC_TAIL_TIMEOUT_MS = 150;
+export type MicTailReceipt = "not-requested" | "confirmed" | "incomplete" | "cancelled";
 const PLAYBACK_START_TIMEOUT_MS = 3_000;
 
 export type PlaybackFailure = "invalid-audio" | "backlog" | "output-blocked" | "playback-unavailable";
@@ -31,6 +34,30 @@ function waitForOutput<T>(work: Promise<T>, signal: AbortSignal, code: PlaybackF
   });
 }
 
+function requestMic(scope: AbortSignal): Promise<MediaStream> {
+  if (scope.aborted) return Promise.reject(scope.reason);
+  let work: Promise<MediaStream>;
+  try {
+    work = navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+  } catch (error) { return Promise.reject(error); }
+  return new Promise((resolve, reject) => {
+    let expired = false;
+    const cleanup = () => { clearTimeout(timeout); scope.removeEventListener("abort", cancelled); };
+    const abandon = (error: unknown) => { expired = true; cleanup(); reject(error); };
+    const cancelled = () => abandon(scope.reason);
+    const timeout = setTimeout(() => abandon(Object.assign(new Error("Microphone permission was not answered in time"), { name: "MicPermissionTimeoutError" })), MIC_PERMISSION_TIMEOUT_MS);
+    scope.addEventListener("abort", cancelled, { once: true });
+    if (scope.aborted) cancelled();
+    void work.then(stream => {
+      cleanup();
+      if (expired) {
+        for (const track of stream.getAudioTracks()) track.enabled = false;
+        for (const track of stream.getTracks()) track.stop();
+      } else resolve(stream);
+    }, error => { cleanup(); reject(error); });
+  });
+}
+
 function closeOutput(ctx?: AudioContext) {
   try { void ctx?.close().catch(() => {}); } catch { /* closed or unusable context */ }
 }
@@ -49,7 +76,7 @@ export class AudioEngine {
   get hasPlayback() { return this.queuedPlayback > 0; }
   private micOwner?: AbortController;
   private gateEpoch = 0;
-  private tail?: { epoch: number; finish(): void };
+  private tail?: { epoch: number; promise: Promise<MicTailReceipt>; finish(receipt: MicTailReceipt): void };
   muted = true;
   private analysers: { mic?: AnalyserNode; play?: AnalyserNode } = {};
   private buf?: Float32Array<ArrayBuffer>;
@@ -80,7 +107,7 @@ export class AudioEngine {
     this.stopMic();
     const owner = this.micOwner = new AbortController();
     const scope = signal ? AbortSignal.any([signal, owner.signal]) : owner.signal;
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+    const stream = await requestMic(scope);
     stream.getAudioTracks().forEach((track) => { track.enabled = false; });
     let context: AudioContext | undefined;
     let node: AudioWorkletNode | undefined;
@@ -97,7 +124,7 @@ export class AudioEngine {
         this.mic = undefined;
         this.analysers.mic = undefined;
         this.muted = true;
-        this.tail?.finish();
+        this.tail?.finish("cancelled");
         emitLevel("mic", 0);
       }
     };
@@ -130,7 +157,7 @@ export class AudioEngine {
       current.port.onmessage = ({ data }: MessageEvent<{ epoch: number; pcm: Float32Array; final?: boolean }>) => {
         if (this.mic?.node !== current || scope.aborted || data.epoch !== this.gateEpoch || (this.muted && this.tail?.epoch !== data.epoch)) return;
         if (data.pcm.length) onChunk(bytesToBase64(int16ToBytes(floatToInt16(resample(data.pcm, ctx.sampleRate, 16000)))));
-        if (data.final) this.tail?.finish();
+        if (data.final && this.tail?.epoch === data.epoch) this.tail.finish("confirmed");
       };
       const srcNode = ctx.createMediaStreamSource(stream);
       srcNode.connect(current);
@@ -145,27 +172,33 @@ export class AudioEngine {
     }
   }
   /** Gate captured audio: stops forwarding chunks and disables the track so the OS mic indicator reflects it. */
-  setOpen(open: boolean, flushTail = false): Promise<void> {
-    if (open === !this.muted) return Promise.resolve();
+  setOpen(open: boolean, flushTail = false): Promise<MicTailReceipt> {
+    if (open === !this.muted) return !open && flushTail && this.tail ? this.tail.promise : Promise.resolve("not-requested");
     this.muted = !open;
     this.mic?.stream.getAudioTracks().forEach((t) => { t.enabled = open; });
     const port = this.mic?.node.port;
     if (open) {
-      this.tail?.finish();
+      this.tail?.finish("cancelled");
       port?.postMessage({ type: "open", epoch: ++this.gateEpoch });
     } else if (flushTail && port) {
-      return new Promise(resolve => {
-        const finish = () => { clearTimeout(timer); this.tail = undefined; resolve(); };
-        const timer = setTimeout(finish, 150);
-        this.tail = { epoch: this.gateEpoch, finish };
-        port.postMessage({ type: "flush", epoch: this.gateEpoch });
-      });
+      let resolve!: (receipt: MicTailReceipt) => void;
+      const promise = new Promise<MicTailReceipt>(done => { resolve = done; });
+      const finish = (receipt: MicTailReceipt) => {
+        clearTimeout(timer);
+        if (this.tail?.promise === promise) this.tail = undefined;
+        resolve(receipt);
+      };
+      const timer = setTimeout(() => finish("incomplete"), MIC_TAIL_TIMEOUT_MS);
+      this.tail = { epoch: this.gateEpoch, promise, finish };
+      try { port.postMessage({ type: "flush", epoch: this.gateEpoch }); }
+      catch { finish("incomplete"); }
+      return promise;
     } else port?.postMessage({ type: "discard", epoch: this.gateEpoch });
-    return Promise.resolve();
+    return Promise.resolve(flushTail ? "incomplete" : "not-requested");
   }
   stopMic() {
     this.muted = true;
-    this.tail?.finish();
+    this.tail?.finish("cancelled");
     this.micOwner?.abort();
   }
   private resumeOutput(ctx: AudioContext, owner: AbortController): Promise<void> {

@@ -24,7 +24,7 @@ import { ActivityLog, summarizeArgs } from "./activity.js";
 import { listArtifacts } from "./artifacts.js";
 import { deleteArtifact, previewArtifact, renameArtifact, revealArtifact } from "./artifactOps.js";
 import { CONNECTION_IDS, TEST_TIMEOUT_MS, connectionStatus, testConnection, type Probes } from "./connections.js";
-import { CONNECTOR_TOOLKITS, composioRequest, connectorIntent, reviewedComposioActions, setComposioReadTrust,
+import { COMPOSIO_MANUAL_STATUS_MS, CONNECTOR_TOOLKITS, composioRequest, connectorIntent, reviewedComposioActions, setComposioReadTrust,
   type ConnectorToolkit, type ToolkitConnectionStatus } from "./composio.js";
 import { SECRETS_UNAVAILABLE, SecretsApplier } from "./secrets.js";
 import { settingsFromEnv } from "./env.js";
@@ -63,11 +63,12 @@ export interface VoiceEventsLike {
   onTurnComplete?(): void;
   onToolStatus?(name: string, status: "run" | "denied" | "error" | "done"): void;
   onReconnect?(i: { from: string; to: string; reason: string }): void;
+  onDraining?(): void;
   onAuthExpiring?(info: { expiresAt: string; graceMs: number }): void;
   onClose(reason: string, code?: "draining" | "backpressure"): void;
 }
 type VoiceTextReceipt = { ok: true } | { ok: false; code: "too_large" | "unavailable" };
-export interface VoiceSessionLike { sendAudio(p: Uint8Array): boolean | void; endAudio?(): void; sendText(t: string): VoiceTextReceipt | void; close(): void }
+export interface VoiceSessionLike { sendAudio(p: Uint8Array): boolean | void; endAudio?(): void; sendText(t: string): VoiceTextReceipt | void; close(): void; closeGracefully?(): void }
 export type DeltaLike = { type: "text"; text: string } | { type: "thought"; text: string } | { type: "reset" };
 export interface TextAgentLike {
   send(text: string, opts?: { thinking?: boolean; images?: ImagePart[] }): Promise<string>;
@@ -1188,7 +1189,7 @@ export class Rpc {
         return composioRequest(`toolkits?${query}`);
       }
       case "composio.toolkit-status":
-        return { status: await this.toolkitStatus(p.toolkit, 2_000) };
+        return { status: await this.toolkitStatus(p.toolkit, COMPOSIO_MANUAL_STATUS_MS) };
       case "composio.connect": {
         const current = this.connectorScope();
         const result = await composioRequest("connect", { toolkit: p.toolkit });
@@ -1282,6 +1283,7 @@ export class Rpc {
                 this.emit("voice.reconnect", i);
                 this.activity.push("voice", "Voice reconnected", "reconnect");
               },
+              onDraining: () => { if (gen === this.voiceGen && this.voice) this.emit("voice.draining", {}); },
               onAuthExpiring: (info) => { if (gen === this.voiceGen && this.voice) this.emit("voice.authExpiring", info); },
               onClose: (reason, code) => {
                 if (gen !== this.voiceGen) return; // stale session
@@ -1337,7 +1339,8 @@ export class Rpc {
         this.voiceGen++; // invalidates a start in flight and any late events
         this.voiceStarting?.abort();
         this.voiceStarting = undefined;
-        v?.close();
+        if (p.graceful === true && v?.closeGracefully) v.closeGracefully();
+        else v?.close();
         this.denyPending("voice");
         if (v) this.activity.push("voice", "Voice stopped", "ok");
         const saved = this.flushVoiceTranscript();

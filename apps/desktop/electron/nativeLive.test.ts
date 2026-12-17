@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 // @ts-expect-error Electron main JavaScript is loaded natively.
-import { nativeLiveController, nativeLiveVault, LIVE_DISCLOSURE } from "./nativeLive.mjs";
+import { nativeLiveController, nativeLiveVault, LIVE_DISCLOSURE, LIVE_RECOVERY_DISCLOSURE } from "./nativeLive.mjs";
 
 const origin = "https://aimagicbackend.onrender.com";
 const now = Date.UTC(2026, 0, 1);
@@ -202,7 +202,7 @@ describe("explicit Coatcard Live enrollment", () => {
     }
   });
 
-  it("does not re-enroll a pending rotation or hand off a replacement after logout", async () => {
+  it("does not hand off a replacement after logout or re-enroll when explicit recovery is declined", async () => {
     const expired = { ...saved, expiresAt: now };
     const s = setup(expired);
     let reply!: (value: Response) => void;
@@ -217,19 +217,26 @@ describe("explicit Coatcard Live enrollment", () => {
     expect(s.vault.load()).toEqual({ ...expired, rotationPending: true });
     const restarted = setup(s.vault.load());
     restarted.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({ available: true }));
-    expect(await restarted.live.enroll()).toMatchObject({ ok: false, error: expect.stringContaining("Could not confirm") });
-    expect(restarted.confirm).not.toHaveBeenCalled();
+    restarted.confirm.mockResolvedValueOnce(false);
+    expect(await restarted.live.enroll()).toEqual({ ok: false, cancelled: true });
+    expect(restarted.confirm).toHaveBeenCalledExactlyOnceWith(LIVE_RECOVERY_DISCLOSURE);
+    expect(restarted.vault.save).not.toHaveBeenCalled();
     expect(restarted.fetch).toHaveBeenCalledTimes(2);
   });
 
-  it("clears only authoritative revocation; a malformed replacement remains blocked", async () => {
+  it("preserves authoritative revocation across restart; a malformed replacement remains uncertain", async () => {
     for (const revoked of [false, true]) {
       const s = setup({ ...saved, expiresAt: now });
       s.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({ available: true }))
         .mockResolvedValueOnce(revoked ? response({ error: "installation_revoked" }, 401)
           : response({ ...registration, installation_id: "wrong-fixture" }));
       expect(await s.live.prepare()).toMatchObject({ ok: false });
-      expect(s.vault.load()).toEqual(revoked ? null : { ...saved, expiresAt: now, rotationPending: true });
+      expect(s.vault.load()).toEqual({ ...saved, expiresAt: now, rotationPending: true, ...(revoked ? { revocationConfirmed: true } : {}) });
+      const restarted = setup(s.vault.load());
+      restarted.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({ available: true }));
+      expect(await restarted.live.status()).toMatchObject(revoked ? { reason: "revoked", canReenroll: true } : { reason: "renewal-unknown", canRecover: true });
+      expect(restarted.vault.clear).not.toHaveBeenCalled();
+      expect(restarted.vault.save).not.toHaveBeenCalled();
       expect(s.deliver).not.toHaveBeenCalled();
     }
   });
@@ -322,6 +329,60 @@ describe("missing local Live enrollment explains the actual prerequisite", () =>
     expect(await s.live.prepare()).toMatchObject({ok:false,reason:"not-enrolled"});
     expect(s.vault.load()).toEqual(other);
     expect(s.vault.clear).not.toHaveBeenCalled();
+    expect(s.vault.save).not.toHaveBeenCalled();
+  });
+});
+
+describe("explicit recovery of an unconfirmed native renewal", () => {
+  it.each([[401,"Invalid refresh token"], [401,"refresh expired"], [403,"installation_revoked"], [503,"temporarily unavailable"]])(
+    "does not infer authoritative revocation from %i %s and still blocks renewal replay", async (code, message) => {
+      const original = { ...saved, expiresAt: now };
+      const s = setup(original);
+      s.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({ available:true }))
+        .mockResolvedValueOnce(response({error:message},code));
+      expect(await s.live.prepare()).toMatchObject({ok:false});
+      expect(s.vault.load()).toEqual({...original,rotationPending:true});
+      s.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({ available:true }));
+      expect(await s.live.status()).toMatchObject({available:false,enrolled:false,reason:"renewal-unknown",canRecover:true});
+      s.fetch.mockResolvedValueOnce(response({ email }));
+      expect(await s.live.prepare()).toMatchObject({ok:false,reason:"renewal-unknown"});
+      expect(s.fetch.mock.calls.filter(([url])=>String(url).endsWith("/refresh"))).toHaveLength(1);
+      expect(s.confirm).not.toHaveBeenCalled();
+      expect(s.vault.clear).not.toHaveBeenCalled();
+    }
+  );
+
+  it("shows native recovery consent, preserves old record until receipt and replaces it with no old-token replay", async () => {
+    const original = { ...saved, expiresAt: now, rotationPending:true };
+    const s = setup(original);
+    const replacement = {...registration,installation_id:"recovery-fixture",refresh_token:"recovered-refresh-token-fixture"};
+    let receipt!: (res:Response)=>void;
+    s.fetch.mockResolvedValueOnce(response({email})).mockResolvedValueOnce(response({available:true}))
+      .mockImplementationOnce(()=>new Promise(resolve=>{receipt=resolve;}));
+    const decision=s.live.enroll();
+    await vi.waitFor(()=>expect(s.fetch).toHaveBeenCalledTimes(3));
+    expect(s.confirm).toHaveBeenCalledExactlyOnceWith(LIVE_RECOVERY_DISCLOSURE);
+    expect(s.vault.load()).toEqual(original);
+    expect(s.fetch.mock.calls.some(([url])=>String(url).endsWith("/refresh"))).toBe(false);
+    receipt(response(replacement,201));
+    expect(await decision).toEqual({ok:true});
+    expect(s.vault.load()).toMatchObject({installationId:replacement.installation_id,refreshToken:replacement.refresh_token});
+    expect(s.vault.load()).not.toHaveProperty("rotationPending");
+    expect(s.vault.clear).not.toHaveBeenCalled();
+    expect(s.deliver).not.toHaveBeenCalled();
+  });
+
+  it("refuses recovery after the signed-in account changes during consent", async () => {
+    const original = { ...saved, expiresAt: now, rotationPending:true };
+    const s = setup(original);
+    s.confirm.mockImplementationOnce(async ()=>{
+      s.auth.mockReturnValue({AIMAGIC_TOKEN:"new-synthetic-account-session",AIMAGIC_BASE_URL:origin});
+      return true;
+    });
+    s.fetch.mockResolvedValueOnce(response({email})).mockResolvedValueOnce(response({available:true}));
+    expect(await s.live.enroll()).toMatchObject({ok:false});
+    expect(s.fetch).toHaveBeenCalledTimes(2);
+    expect(s.vault.load()).toEqual(original);
     expect(s.vault.save).not.toHaveBeenCalled();
   });
 });

@@ -64,6 +64,7 @@ export function useChat(tp: Transport) {
   const [stopping, setStopping] = useState(false);
   const stoppingRef = useRef<symbol | null>(null);
   const submission = useRef<TextSubmission | null>(null);
+  const voiceDispatch = useRef<{ revision: number } | null>(null);
   const replies = useRef(new Map<string, symbol>());
   const permissionTurns = useRef(new Map<string, string | undefined>());
   const [permissionDelivery, setPermissionDelivery] = useState<Record<string, "sending" | "uncertain">>({});
@@ -311,17 +312,26 @@ export function useChat(tp: Transport) {
     }
     if (opts.voice && !builtin) {
       const revision = conversationRevision.current;
+      if (voiceDispatch.current?.revision === revision) return Promise.resolve(false);
+      const owned = { revision };
+      voiceDispatch.current = owned;
+      const current = () => revision === conversationRevision.current && voiceDispatch.current === owned;
       return tp.request("voice.text", { text }).then((receipt) => {
-        if (revision !== conversationRevision.current) return false;
-        if (receipt?.ok !== true) {
-          notice(receipt?.code === "too_large" ? "Live Voice did not send this message. Shorten the draft and retry." : "Live Voice did not send this message. Reconnect and retry, or send it as text.");
-          return false;
+        if (!current()) return false;
+        if (receipt?.ok === true) {
+          // This receipt confirms only local socket queueing, not acceptance of a gateway turn.
+          notice("Queued for Live Voice, but delivery is not confirmed. Your draft was kept. Wait for a reply before sending again.", "info");
+        } else if (receipt?.code === "too_large") {
+          notice("Live Voice did not send this message. Shorten the draft and try again.");
+        } else {
+          notice("Live Voice could not confirm delivery. Your draft was kept. Check for a reply before sending again.");
         }
-        setItems((p) => [...p, { kind: "msg", id: nid(), role: "user", text, via: "text", ts: Date.now() }]);
-        return true;
-      }).catch(() => {
-        if (revision === conversationRevision.current) notice("Live Voice could not confirm the send. Your draft is unchanged.");
         return false;
+      }).catch(() => {
+        if (current()) notice("Live Voice could not confirm delivery. Your draft was kept. Check for a reply before sending again.");
+        return false;
+      }).finally(() => {
+        if (voiceDispatch.current === owned) voiceDispatch.current = null;
       });
     }
     setBusy(true);

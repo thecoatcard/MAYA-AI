@@ -596,6 +596,32 @@ describe("verified inline connector assistance", () => {
     expect(s.agents[0].history?.[0].parts[0]).toMatchObject({ text: "Check my Gmail." });
   });
 
+  it("CA03: a manual exact status check accepts delayed replies with a bounded budget", async () => {
+    const s = await setup({ env: env(), composioStatus: async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 2_100));
+      return "connected";
+    } });
+    await s.ok("workspace.get"); // settle filesystem startup before installing fake time
+    const deadlines: Array<{ ms: number; controller: AbortController }> = [];
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+      const controller = new AbortController();
+      deadlines.push({ ms, controller });
+      return controller.signal;
+    });
+    vi.useFakeTimers();
+    try {
+      const delayed = s.ok("composio.toolkit-status", { toolkit: "gmail" });
+      await vi.advanceTimersByTimeAsync(2_100);
+      expect(await delayed).toEqual({ status: "connected" });
+      expect(deadlines.map((x) => x.ms)).toEqual([7_500]);
+      const cancelled = s.ok("composio.toolkit-status", { toolkit: "gmail" });
+      await vi.advanceTimersByTimeAsync(0);
+      deadlines.at(-1)!.controller.abort();
+      expect(await cancelled).toEqual({ status: "unknown" });
+      await vi.advanceTimersByTimeAsync(2_100);
+    } finally { timeout.mockRestore(); vi.useRealTimers(); }
+  });
+
   it("does not infer a connection requirement for unknown status or quoted/ambiguous text", async () => {
     const status = vi.fn(async () => "unknown" as const);
     const generate = vi.fn(async () => "normal response");
@@ -764,7 +790,7 @@ describe("pending voice connection", () => {
     const first = s.call("voice.start");
     await until(() => !!signal);
     expect(await s.ok("voice.start")).toEqual({ ok: false, connecting: true });
-    expect(await s.ok("voice.audio", { pcmBase64: "AAA=" })).toEqual({ ok: false });
+    expect(await s.ok("voice.audio", { pcmBase64: "AAA=" })).toEqual({ ok: false, code: "unavailable" });
     expect(await s.ok("voice.stop")).toEqual({ ok: true });
     expect(signal?.aborted).toBe(true);
     resolveStart({ sendAudio: vi.fn(), sendText: vi.fn(), close });

@@ -23,7 +23,8 @@ vi.mock("../audio/engine.js", () => ({ AudioEngine: class {
   preparePlayback = vi.fn(async () => true);
   constructor() { harness.audio = this; }
   setOpen = async () => {};
-  startMic = async () => {};
+  chunk?: (frame: string) => void;
+  startMic = async (chunk: (frame: string) => void) => { this.chunk = chunk; };
   enqueue = async () => { this.hasPlayback = true; return true; };
   flush = () => { this.hasPlayback = false; };
   close = () => this.flush();
@@ -46,14 +47,15 @@ function fixture() {
   vi.stubGlobal("window", { addEventListener: (name: string, fn: (e: any) => void) => handlers.set(name, fn) });
   vi.stubGlobal("document", { querySelector: () => harness.modal ? {} : null });
   let event!: (name: string, payload?: unknown) => void;
-  const tp = { request: vi.fn(async () => ({ ok: true })), call: vi.fn(), onEvent: (fn: typeof event) => { event = fn; } };
+  const tp = { request: vi.fn(async (_method?: string, _payload?: unknown, _deadline?: number) => ({ ok: true })), call: vi.fn(), onEvent: (fn: typeof event) => { event = fn; } };
   const render = () => { harness.i = 0; return useVoice(tp as any, () => {}); };
   const key = (target: unknown = null) => {
     const preventDefault = vi.fn();
     handlers.get("keydown")!({ code: "KeyM", target, preventDefault });
     return preventDefault;
   };
-  return { tp, render, key, event: (name: string, payload?: unknown) => event(name, payload) };
+  const space = (name: "keydown" | "keyup") => handlers.get(name)!({ code: "Space", target: null, preventDefault: vi.fn() });
+  return { tp, render, key, space, event: (name: string, payload?: unknown) => event(name, payload) };
 }
 
 it("V11 starts a fresh attempt while canceled startup is pending and ignores its late result", async () => {
@@ -86,6 +88,68 @@ it("V12 ignores mute outside a live, unobstructed Chat and on interactive contro
   expect(f.key({ closest: () => ({}) })).not.toHaveBeenCalled();
   expect(f.key()).toHaveBeenCalledOnce();
   expect(f.render().muted).toBe(true);
+});
+
+it("LIVE-09 rejects missing mic receipt once, and never retries or forwards another frame", async () => {
+  const f = fixture();
+  harness.prepare.mockResolvedValue({ ok: true });
+  await f.render().toggleVoice();
+  f.tp.request.mockResolvedValueOnce({ ok: false });
+  harness.audio.chunk("AAA=");
+  await vi.waitFor(() => expect(f.render().status).toBe("unavailable"));
+  expect(f.tp.request).toHaveBeenCalledWith("voice.audio", { pcmBase64: "AAA=" }, 1_500);
+  expect(f.tp.call).toHaveBeenCalledExactlyOnceWith("voice.stop", { graceful: false });
+  expect(notify.push).toHaveBeenLastCalledWith(expect.objectContaining({ key: "voice-mic-delivery" }));
+  harness.audio.chunk("AAA=");
+  expect(f.tp.request.mock.calls.filter(([method]) => method === "voice.audio")).toHaveLength(1);
+});
+
+it("LIVE-09 ignores a failed receipt after the owner stops, without stopping the replacement session", async () => {
+  const f = fixture();
+  harness.prepare.mockResolvedValue({ ok: true });
+  await f.render().toggleVoice();
+  let reject!: (error: Error) => void;
+  f.tp.request.mockImplementationOnce(() => new Promise((_, no) => { reject = no; }));
+  harness.audio.chunk("AAA=");
+  f.render().stopSession();
+  await f.render().toggleVoice();
+  reject(new Error("fixture rejected"));
+  await Promise.resolve(); await Promise.resolve();
+  expect(f.render().live).toBe(true);
+  expect(f.tp.call).toHaveBeenCalledExactlyOnceWith("voice.stop", { graceful: true });
+});
+
+it("LIVE-11 flags a missing PTT tail and sends one end without starting another turn mid-flush", async () => {
+  const f = fixture();
+  harness.prepare.mockResolvedValue({ ok: true });
+  f.render();
+  await f.render().pushToTalk(true);
+  f.space("keydown");
+  harness.audio.muted = false;
+  let finish!: (receipt: "incomplete") => void;
+  harness.audio.setOpen = vi.fn(async (open: boolean, flush?: boolean) => {
+    harness.audio.muted = !open;
+    if (flush) return new Promise(resolve => { finish = resolve; });
+  });
+  f.space("keyup");
+  f.space("keydown");
+  f.space("keyup");
+  expect(f.tp.call).not.toHaveBeenCalledWith("voice.audioEnd", {});
+  finish("incomplete");
+  await vi.waitFor(() => expect(f.tp.call.mock.calls.filter(([method]) => method === "voice.audioEnd")).toHaveLength(1));
+  expect(vi.mocked(notify.push)).toHaveBeenCalledWith(expect.objectContaining({ key: "voice-mic-tail", tone: "warn" }));
+});
+
+it("LIVE-13 closes the connected gateway when microphone permission times out", async () => {
+  const f = fixture();
+  harness.prepare.mockResolvedValue({ ok: true });
+  f.render();
+  harness.audio.startMic = vi.fn().mockRejectedValue(Object.assign(new Error("deadline"), { name: "MicPermissionTimeoutError" }));
+  await f.render().toggleVoice();
+  expect(f.tp.request).toHaveBeenCalledWith("voice.start", {}, 45_000);
+  expect(f.tp.call).toHaveBeenCalledWith("voice.stop", { graceful: false });
+  expect(f.render().status).toBe("unavailable");
+  expect(vi.mocked(notify.push)).toHaveBeenCalledWith(expect.objectContaining({ text: expect.stringContaining("stopped waiting for microphone permission") }));
 });
 
 it("V09 keeps Speaking through turnComplete until local playback drains", async () => {

@@ -26,6 +26,7 @@ export interface LiveSetupStatus {
   available: boolean;
   enrolled: boolean;
   canReenroll?: boolean;
+  canRecover?: boolean;
   reason?: LiveSetupReason;
   error?: string;
 }
