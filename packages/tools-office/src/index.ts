@@ -12,6 +12,9 @@ import { editXlsx } from "./xlsxEdit.js";
 import { validateDocument } from "./validate.js";
 import { listDocThemes, loadWorkspaceDocTheme } from "./theme.js";
 
+/** Short routing only; full format instructions are loaded by use_skill when relevant. */
+export const OFFICE_WORKFLOW_GUIDANCE = "For a requested PDF, Word, Excel, or PowerPoint deliverable, load the matching built-in pdf, docx, xlsx, or pptx skill with use_skill if it is available. Use only registered typed Office tools and verify the returned output path and content before claiming success. State any unverified rendering, OCR, or recalculation; a draft in chat is not a file.";
+
 /** Directory containing built-in Office skills (e.g. `docx/SKILL.md`). */
 export const OFFICE_SKILLS_DIR = fileURLToPath(new URL("../skills", import.meta.url));
 

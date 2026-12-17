@@ -8,7 +8,7 @@ import {
 } from "@coatcard/core";
 import { geminiPoolFromEnv, prewarm } from "@coatcard/models";
 import { fsTools } from "@coatcard/tools-fs";
-import { officeTools } from "@coatcard/tools-office";
+import { officeTools, OFFICE_SKILLS_DIR, OFFICE_WORKFLOW_GUIDANCE } from "@coatcard/tools-office";
 import { gmailTools } from "@coatcard/tools-gmail";
 import { githubTools } from "@coatcard/tools-github";
 import { notionTools } from "@coatcard/tools-notion";
@@ -161,7 +161,7 @@ const cwd = process.cwd();
 const ragOff = /^(off|0|false|no)$/i.test(process.env.COATCARD_RAG ?? "on");
 let sessionId = newSessionId();
 const memory = new MemoryStore(cliMemoryDir());
-const skills = new SkillManager();
+const skills = new SkillManager({ builtinDir: OFFICE_SKILLS_DIR });
 const mcp = new McpManager({ cwd });
 mcp.installExitHook(); // last resort: kill MCP server process trees on any exit
 const agents = new AgentManager();
@@ -240,7 +240,7 @@ const agent = new Agent({
   tools: registry,
   permissions,
   // Rebuilt per model call: stable prefix first, project context + mode note in the dynamic tail.
-  get system() { return buildSystemPrompt({ cwd, guidance: [DECISION_GUIDANCE, MEMORY_GUIDANCE], dynamic: [loadProjectInstructions(cwd), cachedProjectContext(cwd), modeNote(modes.get()), memory.promptBlock(), skills.catalogue(cwd), agents.catalogue(cwd), webGuidance()] }); },
+  get system() { return buildSystemPrompt({ cwd, guidance: [DECISION_GUIDANCE, MEMORY_GUIDANCE, OFFICE_WORKFLOW_GUIDANCE], dynamic: [loadProjectInstructions(cwd), cachedProjectContext(cwd), modeNote(modes.get()), memory.promptBlock(), skills.catalogue(cwd), agents.catalogue(cwd), webGuidance()] }); },
   ctx: { cwd, ask: (q) => askUser(q), showPreview: (p) => { void printPreview(cwd, p); }, reviewPlan },
   onDelta: (d) => {
     if (d.type === "reset") {

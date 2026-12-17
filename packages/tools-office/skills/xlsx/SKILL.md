@@ -23,6 +23,8 @@ license: Apache-2.0
 
 ### 1. Creating a New Workbook (`create_xlsx`)
 
+Separate raw inputs, calculations, and results when useful; label units, periods, source and assumptions. Use testable formulas on known numeric inputs. Preserve omitted values as blanks rather than zero. `create_xlsx` treats a string starting with `=` as a formula: do not let untrusted source text become active formula input; use a supported literal-text path or disclose that the exact value could not be included safely. Spot-check representative cells/ranges against the inputs.
+
 Use `create_xlsx` for new `.xlsx` workbooks from structured sheet definitions:
 - **Sheets**: Provide `name` (max 31 chars) and `rows` (arrays of `string | number | null`).
 - **Formulas, not hardcoded totals**: Pass strings starting with `=` (e.g. `"=SUM(B2:B10)"`) for calculated cells, and pass numeric values as numbers (not formatted strings) so Excel can sort and sum them.
@@ -50,3 +52,7 @@ Follow this verify-and-edit loop (at most 3 validation/fix rounds):
 
 - If `edit_xlsx` refuses an operation due to charts, pivot tables, `dataValidations`, or external links, report the exact constraint to the user instead of working around it with scripts.
 - If `validate_document` reports `valid: false`, inspect the `errors` array for the failing sheet/cell or OOXML part and fix via `edit_xlsx` (or do not deliver the broken file).
+
+## Delivery check
+
+Confirm the exact output path reported by the tool, then reopen that output with `read_document` (and `read_structure` where applicable) and check representative content. Structural validation is not visual rendering or Excel formula execution. State what was verified and what still needs Word/Excel recalculation or a visual review; never claim you created or checked a file if the required local tool was unavailable.

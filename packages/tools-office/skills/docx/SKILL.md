@@ -21,6 +21,8 @@ license: Apache-2.0
 
 ### 1. Creating a New Document (`create_docx`)
 
+Choose the reader, purpose and deliverable before writing. Lead with the main decision or recommendation, then use a consistent heading hierarchy and short sections. Use real lists and tables rather than tab/space alignment. Label table units and headers; place supporting material in an appendix. Keep sourced claims traceable and unknowns explicit.
+
 Use `create_docx` for new `.docx` files from structured blocks:
 - **Structure**: Use `title`, optional `subtitle`, `heading` (`level` 1–6), `paragraph` (supports inline `**bold**`, `*italic*`, `` `code` ``), `bullets`, `numbered`, `table` (`rows`, `header: true`), `code`, and `pagebreak`.
 - **Navigation & polish**: Set `toc: true` for long documents (headings 1–3), `pageNumbers: true` (default) for `Page X of Y` footers, and `header` for a running header.
@@ -46,3 +48,7 @@ Follow this 3-step loop for every edit:
 
 - If `edit_docx` reports `text not found`, re-read the document with `read_document` to check exact spelling, smart quotes, or whitespace.
 - If `validate_document` reports `valid: false`, inspect the `errors` array for the failing OOXML part and do not deliver the broken file.
+
+## Delivery check
+
+Confirm the exact output path reported by the tool, then reopen that output with `read_document` (and `read_structure` where applicable) and check representative content. Structural validation is not visual rendering or Excel formula execution. State what was verified and what still needs Word/Excel recalculation or a visual review; never claim you created or checked a file if the required local tool was unavailable.
