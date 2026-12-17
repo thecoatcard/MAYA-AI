@@ -11,6 +11,8 @@ type UpdateStatus = {
   percent?: number;
   size?: number | null;
   message?: string | null;
+  phase?: "check" | "download";
+  previous?: { latest?: string; checkedAt?: number; releaseDate?: string; size?: number; notes?: string };
 };
 export type UpdatesApi = {
   get(): Promise<UpdateStatus>;
@@ -56,7 +58,7 @@ export function UpdatesSection() {
     loading: "Loading update status…", idle: "Ready to check", checking: "Checking for updates…", downloading: "Downloading update",
     installing: "Restart requested. Installing update.",
     ready: "Update ready to install", uptodate: "Maya AI is up to date",
-    error: "Could not check for updates", unavailable: "Updates are available in the installed Windows app",
+    error: status?.phase === "download" ? "Update download failed" : "Could not check for updates", unavailable: "Updates are available in the installed Windows app",
   };
   return <>
     <Group title="Software update" hint="Maya AI checks at startup and daily, downloads updates in the background, and installs them when you quit.">
@@ -78,6 +80,7 @@ export function UpdatesSection() {
       <dl className="set-update-details">
         <div><dt>Installed version</dt><dd>{status?.version ?? "Unavailable"}</dd></div>
         <div><dt>Latest version</dt><dd>{status?.latest ?? "Not checked"}</dd></div>
+        {!status?.latest && status?.previous?.latest && <div><dt>Last confirmed version</dt><dd>{status.previous.latest}</dd></div>}
         <div><dt>Last checked</dt><dd>{status?.checkedAt ? new Date(status.checkedAt).toLocaleString() : "Not yet"}</dd></div>
         {status?.releaseDate && <div><dt>Released</dt><dd>{new Date(status.releaseDate).toLocaleDateString()}</dd></div>}
         {status?.size != null && <div><dt>Download size</dt><dd>{(status.size / 1048576).toFixed(1)} MB</dd></div>}

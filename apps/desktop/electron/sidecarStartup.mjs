@@ -1,5 +1,5 @@
 // Supervise a process generation until its main-only configuration RPC is acknowledged.
-export function superviseSidecar({ spawn, attach, initialize, retire, publish, reconnected, schedule = setTimeout }) {
+export function superviseSidecar({ spawn, attach, initialize, retire, publish, reconnected, schedule = setTimeout, now = Date.now, healthyMs = 60_000 }) {
   let current, retries = 0, stopped = false;
   let snapshot = { phase: "starting", failures: 0, lastFailure: null };
   const status = (phase, message = null) => {
@@ -17,6 +17,7 @@ export function superviseSidecar({ spawn, attach, initialize, retire, publish, r
       current = undefined;
       settle(false);
       if (entry.child) retire(entry.child);
+      if (entry.readyAt !== undefined && now() - entry.readyAt >= healthyMs) retries = 0;
       const failed = ++retries;
       status(failed <= 3 ? "retrying" : "failed", message);
       if (failed <= 3) schedule(() => { if (retries === failed) start(); }, 500);
@@ -33,6 +34,7 @@ export function superviseSidecar({ spawn, attach, initialize, retire, publish, r
           return;
         }
         entry.ready = true;
+        entry.readyAt = now();
         settle(true);
         status("ready");
         if (retries) reconnected();
@@ -42,6 +44,27 @@ export function superviseSidecar({ spawn, attach, initialize, retire, publish, r
     }
   }
   return { start, stop: () => { stopped = true; current?.settle(false); }, waitReady: () => current?.settled ?? Promise.resolve(false), get: () => snapshot };
+}
+
+// An accepted write that returned false is already in Node's buffer. Never replay it.
+export function writeSidecarLine(process, line, maxBuffered) {
+  const input = process?.stdin;
+  if (!input?.writable) throw new Error("Desktop service disconnected.");
+  if (input.writableNeedDrain || (input.writableLength ?? 0) + Buffer.byteLength(line) > maxBuffered)
+    throw new Error("Desktop service is busy. Try again shortly.");
+  input.write(line);
+}
+
+export function shouldRecoverLoad(code, isMainFrame) {
+  return isMainFrame === true && code !== -3;
+}
+
+export function forwardCurrentLine(owner, current, emit, line) {
+  if (owner === current()) emit(line);
+}
+
+export function rejectOwnedCalls(calls, owner) {
+  for (const call of calls.values()) if (call.owner === owner) call.reject();
 }
 
 // Uses the native shell rather than IPC because the renderer itself may be gone.

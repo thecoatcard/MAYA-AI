@@ -4,10 +4,10 @@ import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { createInterface } from "node:readline";
 import { startUpdates } from "./updates.mjs";
-import { superviseSidecar, createWindowRecovery } from "./sidecarStartup.mjs";
+import { superviseSidecar, createWindowRecovery, writeSidecarLine, shouldRecoverLoad, forwardCurrentLine, rejectOwnedCalls } from "./sidecarStartup.mjs";
 import { resolveAppFile } from "./appPath.mjs";
 import { classifyOpen, classifyExternalUrl, MAX_PATH } from "./openPolicy.mjs";
-import { loadState, saveState, exceedsWorkArea, MIN_WIDTH, MIN_HEIGHT } from "./windowState.mjs";
+import { loadState, saveState, fitNormalBounds, exceedsWorkArea, MIN_WIDTH, MIN_HEIGHT } from "./windowState.mjs";
 import { applyPayload, createSecretStore } from "./secretStore.mjs";
 import { registerTerminalIpc } from "./terminal.mjs";
 import { registerInstagramIpc } from "./instagram.mjs";
@@ -50,6 +50,7 @@ let child = null;
 let win = null;
 let quitting = false;
 const lineListeners = new Set(); // main-process listeners (smoke test)
+const pendingCalls = new Map();
 
 // Requests the main process makes itself use string ids "m:<n>"; their responses never reach the renderer.
 const MAIN_ID = /^\{"id":"m:/;
@@ -63,17 +64,20 @@ let mainCallSeq = 0;
 function sidecarCall(method, params = {}, timeoutMs = 5000) {
   return new Promise((resolve, reject) => {
     if (!child || !child.stdin.writable) return reject(new Error("sidecar not running"));
+    const owner = child;
     const id = `m:${++mainCallSeq}`;
-    const done = (fn, v) => { clearTimeout(t); lineListeners.delete(h); fn(v); };
+    const done = (fn, v) => { clearTimeout(t); lineListeners.delete(h); pendingCalls.delete(id); fn(v); };
     const t = setTimeout(() => done(reject, new Error("sidecar timeout")), timeoutMs);
     const h = (line) => {
-      if (!MAIN_ID.test(line)) return;
+      if (child !== owner || !MAIN_ID.test(line)) return;
       let m; try { m = JSON.parse(line); } catch { return; }
       if (m.id !== id) return;
       if (m.error) done(reject, new Error(String(m.error))); else done(resolve, m.result);
     };
     lineListeners.add(h);
-    sidecarWrite({ id, method, params });
+    pendingCalls.set(id, { owner, reject: () => done(reject, new Error("Desktop service disconnected.")) });
+    try { writeSidecarLine(owner, JSON.stringify({ id, method, params }) + "\n", MAX_LINE + 1); }
+    catch (error) { done(reject, error); }
   });
 }
 function emitError(message) {
@@ -81,7 +85,10 @@ function emitError(message) {
 }
 
 function sidecarWrite(obj) {
-  try { if (child && child.stdin.writable) child.stdin.write(JSON.stringify(obj) + "\n"); } catch { /* ignore */ }
+  const owner = child;
+  if (!owner) return;
+  try { writeSidecarLine(owner, JSON.stringify(obj) + "\n", MAX_LINE + 1); }
+  catch { if (obj.method === "client.gone") try { owner.kill(); } catch { /* already closed */ } }
 }
 
 function sendToWindow(channel, data) {
@@ -107,9 +114,7 @@ const startup = superviseSidecar({
   attach(c) {
     child = c;
     c.stdin.on("error", () => {});
-    createInterface({ input: c.stdout }).on("line", (line) => {
-      if (child === c) emitLine(line);
-    });
+    createInterface({ input: c.stdout }).on("line", (line) => forwardCurrentLine(c, () => child, emitLine, line));
   },
   initialize(c) {
     const env = applyPayload(store());
@@ -120,6 +125,7 @@ const startup = superviseSidecar({
   },
   retire(c) {
     if (child === c) child = null;
+    rejectOwnedCalls(pendingCalls, c);
     try { c.kill(); } catch { /* it already exited or never launched */ }
     if (isDurablePilotLaunch) emitLine(JSON.stringify({ event: "sidecar.disconnected", data: {} }));
   },
@@ -152,7 +158,7 @@ ipcMain.handle("rpc_send", async (e, line) => {
   if (!(await startup.waitReady()) || child !== launched || quitting || !child?.stdin.writable) throw new Error("Desktop service is not ready. Try again once it reconnects.");
   if (!trustedSender(e)) throw new Error("forbidden");
   if (authSidecarSyncPending || authRevision !== authSidecarRevision) throw new Error("AiMagic connection changed. Try again once it syncs.");
-  child.stdin.write(line.replace(/[\r\n]+/g, " ") + "\n");
+  writeSidecarLine(launched, line.replace(/[\r\n]+/g, " ") + "\n", MAX_LINE + 1);
 });
 
 // ---- window controls, folder picker, open-path (all sender-validated, inputs capped) ----
@@ -309,9 +315,10 @@ function fitMaximizedToWorkArea(w) {
 }
 
 function createWindow() {
-  const st = loadState(stateFile(), screen.getAllDisplays().map((d) => d.workArea));
+  const primary = screen.getPrimaryDisplay();
+  const st = loadState(stateFile(), [primary.workArea, ...screen.getAllDisplays().filter(d => d.id !== primary.id).map(d => d.workArea)]);
   win = new BrowserWindow({
-    width: st.width, height: st.height, x: st.x, y: st.y, minWidth: MIN_WIDTH, minHeight: MIN_HEIGHT,
+    width: st.width, height: st.height, x: st.x, y: st.y, minWidth: Math.min(MIN_WIDTH, st.width), minHeight: Math.min(MIN_HEIGHT, st.height),
     // Single custom title bar drawn by the renderer: no native caption, no duplicate caption buttons, no menu bar.
     // (Not resizable:false / thickFrame:false, so edge-resize and Windows snap keep working.)
     frame: false, autoHideMenuBar: true, backgroundColor: "#0a0e1b" /* = coatcard-dark surface.base (src/themes/coatcard-dark.json) */,
@@ -343,9 +350,22 @@ function createWindow() {
   // re-check after every resize while maximised, after the window is shown, and when the display layout changes.
   w.on("resize", () => fitMaximizedToWorkArea(w));
   w.once("show", () => fitMaximizedToWorkArea(w));
-  const onMetrics = () => fitMaximizedToWorkArea(w);
-  screen.on("display-metrics-changed", onMetrics);
-  w.on("closed", () => screen.removeListener("display-metrics-changed", onMetrics));
+  let topologyPending = false;
+  const onMetrics = () => {
+    if (w.isDestroyed() || w.isFullScreen()) return;
+    if (w.isMinimized()) { topologyPending = true; return; }
+    topologyPending = false;
+    if (w.isMaximized()) { fitMaximizedToWorkArea(w); return; }
+    const bounds = w.getBounds();
+    const area = screen.getDisplayMatching(bounds).workArea;
+    w.setMinimumSize(Math.min(MIN_WIDTH, area.width), Math.min(MIN_HEIGHT, area.height));
+    // Existing snapped windows that already fit are not resized on topology changes.
+    const fit = fitNormalBounds(bounds, area);
+    if (fit) w.setBounds(fit);
+  };
+  for (const event of ["display-metrics-changed", "display-removed", "display-added"]) screen.on(event, onMetrics);
+  w.on("restore", () => { if (topologyPending) onMetrics(); });
+  w.on("closed", () => { for (const event of ["display-metrics-changed", "display-removed", "display-added"]) screen.removeListener(event, onMetrics); });
   w.on("close", () => { clearTimeout(timer); persist(); });
   const wc = win.webContents;
   if (!app.isPackaged) {
@@ -372,7 +392,7 @@ function createWindow() {
   wc.on("render-process-gone", () => { terminals.closeAll(); sidecarWrite({ method: "client.gone" }); void recover(); });
   wc.on("will-attach-webview", (e) => e.preventDefault());
   wc.on("did-fail-load", (_e, code, desc, _url, isMainFrame) => {
-    if (isMainFrame && code !== -3) { emitError("The Maya AI window could not load."); void recover(); }
+    if (shouldRecoverLoad(code, isMainFrame)) { emitError("The Maya AI window could not load."); void recover(); }
   });
   void w.loadURL(url).catch(() => {});
   win.on("closed", () => { terminals.closeAll(); win = null; instagram.close(); sidecarWrite({ method: "client.gone" }); }); // pending permission cards => deny

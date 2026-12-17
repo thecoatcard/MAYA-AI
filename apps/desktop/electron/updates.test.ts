@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import { describe, expect, it, vi } from "vitest";
-import { startUpdates } from "./updates.mjs";
+import { startUpdates, releaseNotesText } from "./updates.mjs";
 
 describe("Windows update controls", () => {
   it("checks, reports progress, and installs only a downloaded update", async () => {
@@ -20,7 +20,7 @@ describe("Windows update controls", () => {
     update.emit("download-progress", { percent: 42.4 });
     expect(handlers.get("update_get")!({ trusted: true })).toMatchObject({ state: "downloading", percent: 42, size: 123 });
     update.emit("update-downloaded", { version: "0.3.0" });
-    expect(handlers.get("update_get")!({ trusted: true })).toMatchObject({ state: "ready", size: 123, notes: " New " });
+    expect(handlers.get("update_get")!({ trusted: true })).toMatchObject({ state: "ready", size: 123, notes: "New" });
     handlers.get("update_install")!({ trusted: true });
     expect(update.quitAndInstall).toHaveBeenCalledOnce();
     update.emit("update-downloaded", { version: "0.3.0" }); // late duplicate notification must not release the lock
