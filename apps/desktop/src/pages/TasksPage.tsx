@@ -304,13 +304,13 @@ export function TaskDetail({ t, store, inbox, mode, onClose, inspector = false }
   const out = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   useEffect(() => { const el = out.current; if (el && stick.current) el.scrollTop = el.scrollHeight; }, [d?.output]);
-  const perms = inbox.perms.filter((p) => p.taskId === t.id);
-  const planHistory = inbox.plans.filter((p) => p.req.taskId === t.id);
+  const active = isActive(t.status);
+  const perms = active ? inbox.perms.filter((p) => p.taskId === t.id) : [];
+  const planHistory = inbox.plans.filter((p) => p.req.taskId === t.id && (active || p.status !== "pending"));
   const plans = planHistory.filter((p) => p.status === "pending");
-  const qs = inbox.questions.filter((q) => q.req.taskId === t.id && q.status === "pending");
+  const qs = active ? inbox.questions.filter((q) => q.req.taskId === t.id && q.status === "pending") : [];
   const waiting = perms.length + plans.length + qs.length;
   const blurb = modeBlurb(t.mode ?? mode);
-  const active = isActive(t.status);
   return (
     <aside className="card task-detail" aria-label={`Task details: ${t.title}`}>
       <header className="td-head">
@@ -331,7 +331,7 @@ export function TaskDetail({ t, store, inbox, mode, onClose, inspector = false }
           {qs.map((e) => <QuestionCard key={e.req.id} entry={e} onAnswer={inbox.answerQuestion} />)}
         </section>
       )}
-      {inbox.error && <p className="inline-err" role="alert"><AlertIcon size={14} /> {inbox.error}</p>}
+      {active && inbox.error && <p className="inline-err" role="alert"><AlertIcon size={14} /> {inbox.error}</p>}
 
       {inspector && blurb.auto && (active || isFinished(t.status)) && <p className="pn-dim"><strong>{blurb.label} policy.</strong> {blurb.text}</p>}
       {!inspector && blurb.auto && (active || isFinished(t.status)) && <p className="td-auto"><span className="status-chip tone-ok"><CheckIcon size={14} />auto-approved</span> <span className="muted small">{blurb.label} mode approved allowed actions without asking. {blurb.text}</span></p>}
@@ -342,7 +342,7 @@ export function TaskDetail({ t, store, inbox, mode, onClose, inspector = false }
       {t.todos.length > 0 && <section className={inspector ? "inspector-card" : undefined} aria-label={inspector ? "Task plan progress" : undefined}>
         <h4>{inspector ? "Task plan progress" : "Plan"}</h4>
         {inspector ? <InspectorChecklist todos={t.todos} terminal={isFinished(t.status)} label="Background task to-do progress" />
-          : <TodoList todos={taskTodosForDisplay(t.todos, isFinished(t.status))} />}
+          : <TodoList todos={t.todos} running={active} />}
       </section>}
       {inspector && <InspectorPlanTrace entries={planHistory} />}
 
@@ -357,7 +357,7 @@ export function TaskDetail({ t, store, inbox, mode, onClose, inspector = false }
       {(d?.output || active) && (
         <section>
           <h4>{active ? "Live output" : "Output"}</h4>
-          <span className="sr-only" role="status" aria-live="polite">{d?.output ? (active ? "Task output is available and may still be updating." : "Task output is complete.") : ""}</span>
+          <span className="sr-only" role="status" aria-live="polite">{d?.output ? (active ? "Task output is available and may still be updating." : "Recorded task output is available.") : ""}</span>
           <div ref={out} className="td-output" tabIndex={0} role="log" aria-live="off" aria-label="Task output"
             onScroll={(e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24; }}>
             {d?.output ? <Markdown text={d.output} streaming={active} /> : <p className="muted small">Nothing yet.</p>}
@@ -365,7 +365,7 @@ export function TaskDetail({ t, store, inbox, mode, onClose, inspector = false }
         </section>
       )}
 
-      {t.result ? <section><h4>Result</h4><div className="td-result"><Markdown text={t.result} /></div></section>
+      {t.result ? <section><h4>{t.status === "failed" ? "Failure details" : t.status === "cancelled" ? "Recorded result" : "Result"}</h4><div className="td-result"><Markdown text={t.result} /></div></section>
         : isFinished(t.status) ? <p className="muted small">{t.status === "done" ? "The task finished without a written result." : t.status === "failed" ? "The task failed. Check the recorded steps above." : "The task was cancelled."}</p> : null}
     </aside>
   );

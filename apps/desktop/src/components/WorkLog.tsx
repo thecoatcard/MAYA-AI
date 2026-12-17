@@ -1,14 +1,14 @@
 import { useId, useState, type ReactNode } from "react";
 import type { Turn } from "../hooks/useTurns.js";
 import { fmtDuration, plural } from "../lib/format.js";
-import { endedDuration, readTurnPhase, TURN_PHASE_LABEL, type TurnPhase } from "../lib/turnActivity.js";
+import { endedDuration, readTurnPhase, terminalTurnPhase, TURN_PHASE_LABEL, type TurnPhase } from "../lib/turnActivity.js";
 import { AlertIcon, ChevronRight } from "./Icons.js";
 import { StepRow } from "./StepRow.js";
 import "../styles/turnActivity.css";
 
 function PhaseContent({ phase, children }: { phase: TurnPhase; children?: ReactNode }) {
   return <>
-    <span className="turn-activity-mark" aria-hidden="true">{phase === "needs-input" ? <AlertIcon size={14} /> : <i />}</span>
+    <span className="turn-activity-mark" aria-hidden="true">{phase === "needs-input" || phase === "failed" || phase === "interrupted" ? <AlertIcon size={14} /> : <i />}</span>
     <span className="turn-activity-label">{TURN_PHASE_LABEL[phase]}</span>
     {children}
   </>;
@@ -29,17 +29,18 @@ export function WorkLog({ turn, waiting = false, streaming = false, announce = t
   }
 
   const { phase, activity } = readTurnPhase(turn, { waiting, streaming });
-  const state = phase === "ended" || phase === "needs-input" ? phase : "working";
+  const terminal = terminalTurnPhase(phase);
+  const state = terminal || phase === "needs-input" ? phase : "working";
   const issues = turn.steps.filter((step) => step.status === "error" || step.status === "denied").length;
   const n = turn.stats?.steps ?? turn.steps.length;
   const elapsed = endedDuration(turn);
   const hasTrace = turn.steps.length > 0;
   const label = TURN_PHASE_LABEL[phase];
-  const detail = phase === "ended"
+  const detail = terminal
     ? [elapsed === undefined ? "" : fmtDuration(elapsed), n > 0 ? plural(n, "step") : ""].filter(Boolean).join(" · ")
     : activity;
   const show = hasTrace && open;
-  const stats = phase === "ended" && turn.stats ? [
+  const stats = terminal && turn.stats ? [
     plural(turn.stats.turns, "turn"),
     turn.stats.tokensPerSec > 0 && turn.stats.tokensPerSec.toFixed(1) + " tok/s",
   ].filter(Boolean).join(" · ") : "";

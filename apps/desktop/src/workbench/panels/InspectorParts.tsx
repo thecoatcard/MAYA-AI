@@ -1,6 +1,6 @@
 import { useId, type ReactNode } from "react";
 import type { PlanEntry } from "../../hooks/usePlans.js";
-import { isActive, isDone, todoCounts } from "../../lib/todos.js";
+import { todoCounts, todoRowState } from "../../lib/todos.js";
 import type { Todo } from "../../lib/types.js";
 import { CheckCircleIcon, ListIcon, SpinnerIcon } from "../../components/Icons.js";
 import { fmtClock } from "../../lib/message.js";
@@ -31,11 +31,9 @@ export function InspectorChecklist({ todos, terminal = false, label }: { todos: 
     </div>
     <ol className="todos inspector-todos">
       {todos.map((todo, i) => {
-        const checked = isDone(todo.status);
-        const active = !terminal && isActive(todo.status);
-        const status = checked ? "Done" : active ? "In progress" : terminal ? "Not completed" : "Pending";
-        return <li key={i} data-state={checked ? "done" : active ? "active" : "pending"}>
-          <span aria-hidden="true">{checked ? <CheckCircleIcon size={15} /> : active ? <SpinnerIcon size={15} className="spin" /> : <span className="todo-dot" />}</span>
+        const { state, label: status } = todoRowState(todo.status, !terminal);
+        return <li key={i} data-state={state}>
+          <span aria-hidden="true">{state === "done" ? <CheckCircleIcon size={15} /> : state === "active" ? <SpinnerIcon size={15} className="spin" /> : <span className="todo-dot" />}</span>
           <span>{todo.content}</span><span className="inspector-row-state">{status}</span>
         </li>;
       })}

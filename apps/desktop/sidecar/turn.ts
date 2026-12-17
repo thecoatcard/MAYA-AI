@@ -1,7 +1,8 @@
 import { redactSecrets } from "@coatcard/tools-fs";
 import { summarizeArgs } from "./activity.js";
 
-export type StepStatus = "running" | "done" | "error" | "denied";
+export type StepStatus = "running" | "done" | "error" | "denied" | "unreported";
+export type TurnOutcome = "completed" | "failed" | "cancelled" | "interrupted";
 export interface Step {
   turnId: string;
   id: string;
@@ -48,13 +49,22 @@ export class TurnTracker {
   private cachedTokens: number | undefined;
   private ttftMs: number | undefined;
   private lastMark: number;
+  private ended = false;
+  private stopRequested = false;
+  private executionClosed = false;
 
-  constructor(readonly id: string, private emit: Emit, private now: () => number = Date.now) {
+  constructor(readonly id: string, private emit: Emit, private now: () => number = Date.now, private sessionId?: string) {
     this.startedAt = this.lastMark = now();
-    emit("turn.start", { turnId: id, startedAt: this.startedAt });
+    emit("turn.start", { turnId: id, startedAt: this.startedAt, ...(sessionId ? { sessionId } : {}) });
   }
 
+  closeExecution() { this.executionClosed = true; }
+  get canCancel() { return !this.executionClosed && !this.ended; }
+  markCancelled() { if (this.canCancel) this.stopRequested = true; }
+  get cancelled() { return this.stopRequested; }
+
   private put(s: Step) {
+    if (this.ended) return;
     this.steps.set(s.id, s);
     this.emit("step", { ...s });
   }
@@ -78,11 +88,11 @@ export class TurnTracker {
     this.put(s);
   }
 
-  private closeThinking() {
+  private closeThinking(status: "done" | "unreported" = "done") {
     const s = this.thinking;
     if (!s) return;
     this.thinking = undefined;
-    s.status = "done"; s.endedAt = this.now();
+    s.status = status; s.endedAt = this.now();
     this.put(s);
   }
 
@@ -124,18 +134,21 @@ export class TurnTracker {
     this.lastMark = this.now();
   }
 
-  /** Finalise dangling steps (abort/error) and emit turn.end. */
-  end() {
-    this.closeThinking();
+  /** Finish once; a missing step result is not evidence of success or failure. */
+  end(outcome: TurnOutcome = "completed") {
+    if (this.ended) return;
+    if (this.cancelled) outcome = "cancelled";
+    this.closeThinking(outcome === "completed" ? "done" : "unreported");
     for (const s of this.steps.values()) {
-      if (s.status === "running") { s.status = "error"; s.endedAt = this.now(); this.put(s); }
+      if (s.status === "running") { s.status = "unreported"; s.endedAt = this.now(); this.put(s); }
     }
+    this.ended = true;
     const endedAt = this.now();
     // text produced by a reply that never reported usage (aborted mid-stream) still counts as an estimate
     const outputTokens = this.outTokens + Math.ceil(this.replyChars / 4);
     const secs = this.modelMs / 1000;
     const tokensPerSec = secs > 0 && outputTokens > 0 ? Math.round((outputTokens / secs) * 10) / 10 : 0;
-    this.emit("turn.end", { turnId: this.id, endedAt, steps: this.steps.size, turns: this.turns, outputTokens, tokensPerSec, ...(this.ttftMs !== undefined ? { ttftMs: this.ttftMs } : {}), ...(this.cachedTokens !== undefined ? { cachedTokens: this.cachedTokens } : {}) });
+    this.emit("turn.end", { turnId: this.id, ...(this.sessionId ? { sessionId: this.sessionId } : {}), outcome, endedAt, steps: this.steps.size, turns: this.turns, outputTokens, tokensPerSec, ...(this.ttftMs !== undefined ? { ttftMs: this.ttftMs } : {}), ...(this.cachedTokens !== undefined ? { cachedTokens: this.cachedTokens } : {}) });
   }
 }
 

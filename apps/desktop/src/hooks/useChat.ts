@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useFilePilotRecovery } from "./useFilePilotRecovery.js";
 import type { Transport } from "../transport.js";
-import type { ChatItem, ChatMsg, FilePilotReceipt, ImageRef, Perm, Todo } from "../lib/types.js";
+import type { ChatItem, ChatMsg, FilePilotReceipt, ImageRef, Perm } from "../lib/types.js";
 import { MAX_IMAGES, toWire, type PendingImage } from "../lib/images.js";
 import { attachmentCache } from "../lib/attachmentCache.js";
 import type { DesignPatch, Feedback } from "../lib/emailRevise.js";
@@ -11,7 +11,7 @@ import { isPlanBlock, reduceOutputs, type OutputsState } from "./useToolOutput.j
 import { DECISION_LABEL, usePlans } from "./usePlans.js";
 import { firstPending, useQuestions } from "./useQuestions.js";
 import { toUiError } from "../lib/errors.js";
-import { reduceTodos } from "../lib/todos.js";
+import { emptyChecklist, reduceChecklist, reduceTodos } from "../lib/todos.js";
 import { createDeltaBatcher, type DeltaBatcher } from "../lib/streaming.js";
 import { regenerationNeedsContext, splitAttachments } from "../lib/message.js";
 
@@ -42,9 +42,11 @@ export function useChat(tp: Transport) {
   const [items, setItems] = useState<ChatItem[]>([]);
   const [perms, setPerms] = useState<Perm[]>([]);
   const [filePilotReceipt, setFilePilotReceipt] = useState<FilePilotReceipt | null>(null);
-  const [todos, setTodos] = useState<Todo[]>([]);
+  const [checklist, setChecklist] = useState(emptyChecklist);
   const [turns, setTurns] = useState<TurnsState>({});
   const known = useRef(new Set<string>());
+  const runningTurns = useRef(new Set<string>());
+  const endedTurns = useRef(new Set<string>());
   const voiceGroup = useRef(0);
   const conversationRevision = useRef(0);
   const [busy, setBusy] = useState(false);
@@ -54,6 +56,7 @@ export function useChat(tp: Transport) {
   const stoppingRef = useRef<symbol | null>(null);
   const submission = useRef<TextSubmission | null>(null);
   const replies = useRef(new Map<string, symbol>());
+  const permissionTurns = useRef(new Map<string, string | undefined>());
   const [permissionDelivery, setPermissionDelivery] = useState<Record<string, "sending" | "uncertain">>({});
   const questions = useQuestions(tp);
   const answerQuestion = questions.answer;
@@ -88,6 +91,22 @@ export function useChat(tp: Transport) {
 
   useEffect(() => tp.onEvent((ev, d0) => {
     let d = d0;
+    const turn = typeof d?.turnId === "string" && d.turnId ? d.turnId as string : undefined;
+    if (typeof d?.sessionId === "string" && sessionRef.current.id !== null && d.sessionId !== sessionRef.current.id &&
+        ["turn.start", "turn.end", "chat.done", "step", "tool", "text", "text.delta", "todos", "error"].includes(ev)) return;
+    if (turn && !isVoiceTurn(turn)) {
+      if (ev === "turn.start") {
+        if (endedTurns.current.has(turn)) return;
+        runningTurns.current.add(turn);
+      }
+      if (ev === "chat.done" || ev === "turn.end") {
+        if (!known.current.has(turn)) return; // late completion from a conversation no longer active
+        endedTurns.current.add(turn);
+        if (ev === "chat.done") runningTurns.current.delete(turn);
+      }
+      if (endedTurns.current.has(turn) && ["text.delta", "text", "todos"].includes(ev)) return;
+    }
+    if (["turn.start", "turn.end", "chat.done", "todos", "sidecar.disconnected"].includes(ev)) setChecklist((state) => reduceChecklist(state, ev, d));
     if (ev !== "text.delta") batcher.current?.flush(); // keep ordering: apply queued text before any other event
     if (ev === "step" && d?.turnId === "voice") {
       // Voice tool calls: group consecutive ones into one compact work item.
@@ -98,7 +117,7 @@ export function useChat(tp: Transport) {
       known.current.add(turnId);
       setItems((p) => [...p, { kind: "work", id: nid(), turnId }]);
     }
-    if (ev === "turn.start" || ev === "step" || ev === "agent.step" || ev === "turn.end" || ev === "chat.done") setTurns((t) => reduceTurns(t, ev, d));
+    if (ev === "turn.start" || ev === "step" || ev === "agent.step" || ev === "turn.end" || ev === "chat.done" || (ev === "error" && turn && !d?.taskId)) setTurns((t) => reduceTurns(t, ev, d));
     if (ev === "tool.output" && !d?.taskId) setOutputs((o) => reduceOutputs(o, ev, d));
     if ((ev === "tool" || ev === "step") && (isPlanBlock(d?.error) || isPlanBlock(d?.message) || isPlanBlock(d?.result) || isPlanBlock(d?.detail))) {
       const key = String(d?.turnId ?? "");
@@ -122,20 +141,26 @@ export function useChat(tp: Transport) {
       case "tool":
         setItems((p) => {
           const status = String(d?.status ?? "run");
+          if (turn && !isVoiceTurn(turn) && endedTurns.current.has(turn) && status === "run") return p;
           if (status !== "run") {
             for (let i = p.length - 1; i >= 0; i--) {
               const it = p[i]!;
-              if (it.kind === "tool" && it.name === d.name && it.status === "run") return [...p.slice(0, i), { ...it, status }, ...p.slice(i + 1)];
+              if (it.kind === "tool" && it.name === d.name && (it.turnId === d.turnId || !it.turnId && !d.turnId) && it.status === "run") return [...p.slice(0, i), { ...it, status }, ...p.slice(i + 1)];
             }
           }
           return [...p, { kind: "tool", id: nid(), name: String(d?.name ?? "tool"), status, args: d?.args, turnId: d?.turnId }];
         });
         break;
-      case "todos": setTodos((prev) => reduceTodos(prev, d)); break;
+
       case "chat.filePilot.receipt": if (d && typeof d.id === "string" && typeof d.path === "string") setFilePilotReceipt({ id: d.id, path: d.path }); break;
-      case "permission.request": if (d?.taskId) break; /* task approvals live on the Tasks page */ setPerms((p) => { const rest = p.filter((x) => !x.revised); return rest.some((x) => x.id === d.id) ? rest : [...rest, d]; }); break;
+      case "permission.request":
+        if (d?.taskId || typeof d?.id !== "string" || (turn && endedTurns.current.has(turn))) break;
+        permissionTurns.current.set(d.id, turn);
+        setPerms((p) => { const rest = p.filter((x) => !x.revised); return rest.some((x) => x.id === d.id) ? rest : [...rest, d]; });
+        break;
       case "permission.cancel":
         replies.current.delete(d.id);
+        permissionTurns.current.delete(d.id);
         setPermissionDelivery((p) => { const next = { ...p }; delete next[d.id]; return next; });
         setPerms((p) => p.filter((x) => x.id !== d.id || x.revised));
         break;
@@ -164,36 +189,65 @@ export function useChat(tp: Transport) {
         setItems((p) => [...p, { kind: "notice", id: nid(), text: String(d?.message ?? (d?.ok ? "Done." : "Command failed.")), tone: d?.ok ? "info" : undefined }]);
         break;
       }
-      case "session": setSessionId(d?.id ?? null); setSessionTitle(d?.title ?? null); break;
+      case "session":
+        sessionRef.current = { id: d?.id ?? null, title: d?.title ?? null };
+        setSessionId(sessionRef.current.id);
+        setSessionTitle(sessionRef.current.title);
+        break;
       case "sidecar.disconnected":
         batcher.current?.cancel();
         stoppingRef.current = null;
         setStopping(false);
         replies.current.clear();
+        permissionTurns.current.clear();
         setPermissionDelivery({});
         busyRef.current = false;
         setBusy(false);
         setPerms([]);
-        resetQuestions();
-        resetPlans();
+        questions.finish();
+        plans.finish();
+        runningTurns.current.clear();
         setTurns((t) => reduceTurns(t, "sidecar.disconnected", {}));
-        setItems((p) => p.map((i) => (i.kind === "msg" && i.streaming ? { ...i, streaming: false } : i)));
+        setItems((p) => p.map((i) => {
+          if (i.kind === "msg" && i.streaming) return { ...i, streaming: false };
+          if (i.kind === "tool" && i.status === "run") return { ...i, status: "unreported" };
+          return i;
+        }));
         break;
-      case "chat.done":
-        stoppingRef.current = null;
-        setStopping(false);
-        busyRef.current = false;
-        setBusy(false);
-        setPerms((p) => (p.some((x) => x.revised) ? p.filter((x) => !x.revised) : p));
-        setItems((p) => p.map((i) => (i.kind === "msg" && i.streaming ? { ...i, streaming: false } : i)));
+      case "chat.done": {
+        if (!turn && !d?.command) runningTurns.current.clear(); // legacy terminal event
+        const moreRunning = runningTurns.current.size > 0;
+        if (!moreRunning) {
+          stoppingRef.current = null;
+          setStopping(false);
+          busyRef.current = false;
+          setBusy(false);
+        }
+        if (d?.command) break;
+        const owns = (entryTurn?: string) => turn ? entryTurn === turn || (!entryTurn && !moreRunning) : !entryTurn || !isVoiceTurn(entryTurn);
+        questions.finish(turn, !moreRunning);
+        plans.finish(turn, !moreRunning);
+        const closed = new Set<string>();
+        for (const [id, permissionTurn] of permissionTurns.current) {
+          if (owns(permissionTurn)) { closed.add(id); replies.current.delete(id); permissionTurns.current.delete(id); }
+        }
+        if (closed.size) setPermissionDelivery((prev) => Object.fromEntries(Object.entries(prev).filter(([id]) => !closed.has(id))));
+        setPerms((p) => p.filter((permission) => !closed.has(permission.id) && !owns(permission.turnId)));
+        setItems((p) => p.map((i) => {
+          if (i.kind === "msg" && i.streaming && owns(i.turnId)) return { ...i, streaming: false };
+          if (i.kind === "tool" && i.status === "run" && owns(i.turnId)) return { ...i, status: "unreported" };
+          return i;
+        }));
         break;
+      }
       case "error": {
+        if (d?.taskId) break;
         const error = toUiError(d);
         setItems((p) => [...p, { kind: "notice", id: nid(), text: `${error.title}: ${error.message}`, error }]);
         break;
       }
     }
-  }), [tp, notice, resetQuestions, resetPlans]);
+  }), [tp, notice, questions.finish, plans.finish]);
 
   /**
    * A message typed while a question is pending is sent as the free-text answer to the FIRST pending question when that
@@ -312,6 +366,7 @@ export function useChat(tp: Transport) {
     void tp.request("permission.reply", params).then((receipt) => {
       if (replies.current.get(p.id) !== token) return;
       if (receipt?.ok !== true) throw new Error("The decision was not confirmed.");
+      permissionTurns.current.delete(p.id);
       setPerms((list) => list.filter((item) => item.id !== p.id));
       setPermissionDelivery((prev) => { const next = { ...prev }; delete next[p.id]; return next; });
     }).catch(() => {
@@ -347,9 +402,14 @@ export function useChat(tp: Transport) {
     setStopping(false);
     busyRef.current = false;
     replies.current.clear();
+    permissionTurns.current.clear();
     setPermissionDelivery({});
     setItems(messages.map((m) => restoreChatMessage(m, nid())));
-    setPerms([]); setFilePilotReceipt(null); resetQuestions(); resetPlans(); setOutputs({}); planNoticed.current.clear(); setTodos(reduceTodos([], { todos })); setTurns({}); known.current.clear(); setBusy(false); setSessionId(id); setSessionTitle(title);
+    setPerms([]); setFilePilotReceipt(null); resetQuestions(); resetPlans(); setOutputs({}); planNoticed.current.clear();
+    setChecklist({ ...emptyChecklist(), todos: reduceTodos([], { todos }) });
+    setTurns({}); known.current.clear(); endedTurns.current.clear(); runningTurns.current.clear();
+    sessionRef.current = { id, title };
+    setBusy(false); setSessionId(id); setSessionTitle(title);
   }, [resetQuestions, resetPlans]);
 
   resetRef.current = reset;
@@ -367,5 +427,5 @@ export function useChat(tp: Transport) {
 
   const firstUser = items.find((i) => i.kind === "msg" && i.role === "user");
   const title = sessionTitle || (firstUser?.kind === "msg" ? firstUser.text.replace(/\s+/g, " ").slice(0, 60) : "") || "New conversation";
-  return { items, turns, outputs, plans: plans.state, pendingPlan: plans.pending, replyPlan: plans.reply, perms, permissionDelivery, questions: questions.state, answerQuestion, pendingQuestion: pending, todos, busy, stopping, sessionId, title, send, regenerate, abort, reply, filePilotReceipt, filePilotRecovery, previewPerm, revisePerm, addTranscript, reset, notice, setBusy };
+  return { items, turns, outputs, plans: plans.state, pendingPlan: plans.pending, replyPlan: plans.reply, perms, permissionDelivery, questions: questions.state, answerQuestion, pendingQuestion: pending, todos: checklist.todos, todoActivity: checklist.activity, busy, stopping, sessionId, title, send, regenerate, abort, reply, filePilotReceipt, filePilotRecovery, previewPerm, revisePerm, addTranscript, reset, notice, setBusy };
 }

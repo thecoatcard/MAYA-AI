@@ -1,7 +1,7 @@
 import { useId, useState } from "react";
 import { Markdown } from "../../lib/markdown.js";
 import { DECISION_LABEL, MAX_FEEDBACK, canRevise, type PlanEntry } from "../../hooks/usePlans.js";
-import { isDone } from "../../lib/todos.js";
+import { isDone, todoActivityLabel } from "../../lib/todos.js";
 import { scrollToChatTarget } from "../../lib/workbench/bus.js";
 import { InspectorChecklist, InspectorEmpty, InspectorHeading, InspectorPlanTrace, planEntryLabel } from "./InspectorParts.js";
 import { useWorkbench } from "../useWorkbench.js";
@@ -13,7 +13,7 @@ export function usePlanBadge(): PanelBadge | null {
   const { chat } = useApp();
   if (chat.pendingPlan) return { count: 1, tone: "warn", label: "A plan needs your approval" };
   const left = chat.todos.filter((t) => !isDone(t.status)).length;
-  return left ? { count: left, tone: "accent", label: `${left} to-do${left === 1 ? "" : "s"} left` } : null;
+  return left && chat.todoActivity === "active" ? { count: left, tone: "accent", label: `${left} to-do${left === 1 ? "" : "s"} left` } : null;
 }
 
 function PendingPlan({ entry }: { entry: PlanEntry }) {
@@ -66,7 +66,9 @@ export function PlanPanel() {
       {pending && <PendingPlan key={pending.req.id} entry={pending} />}
       {chat.todos.length > 0 && <section className="inspector-card" aria-label="Conversation progress">
         <h4>Progress in this conversation</h4>
-        <InspectorChecklist todos={chat.todos} terminal={!chat.busy} label="Conversation to-do progress" />
+        {chat.todoActivity !== "active" && chat.todos.some((todo) => !isDone(todo.status)) &&
+          <p className="pn-dim" role="status">{todoActivityLabel[chat.todoActivity ?? "inactive"]}. Unfinished items were kept.</p>}
+        <InspectorChecklist todos={chat.todos} terminal={chat.todoActivity !== "active"} label="Conversation to-do progress" />
       </section>}
       {!pending && last && <section className="inspector-card pl-plan" aria-label="Latest plan">
         <h4>Latest proposal</h4>

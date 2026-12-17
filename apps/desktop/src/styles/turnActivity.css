@@ -29,7 +29,9 @@
   background: currentColor;
 }
 [data-turn-phase="needs-input"] :is(.turn-activity-mark, .turn-activity-label) { color: var(--warn); }
-[data-turn-phase="ended"] .turn-activity-mark { color: var(--dim); }
+:is([data-turn-phase="ended"], [data-turn-phase="completed"], [data-turn-phase="cancelled"]) .turn-activity-mark { color: var(--dim); }
+[data-turn-phase="failed"] :is(.turn-activity-mark, .turn-activity-label) { color: var(--bad); }
+[data-turn-phase="interrupted"] :is(.turn-activity-mark, .turn-activity-label) { color: var(--warn); }
 .turn-worklog > .wl-body[hidden] { display: none; }
 .thread .turn-worklog > .wl-body { padding-block: var(--s-1); }
 .turn-worklog .wl-chev { flex: none; margin-inline-start: var(--s-0h); }
@@ -38,9 +40,9 @@
   0%, 100% { opacity: .76; transform: scale(.85); }
   50% { opacity: 1; transform: scale(1.14); }
 }
-html[data-motion="full"] [data-turn-phase]:not([data-turn-phase="ended"]):not([data-turn-phase="needs-input"]) .turn-activity-mark i {
+html[data-motion="full"] :is([data-turn-phase="preparing"], [data-turn-phase="thinking"], [data-turn-phase="working"], [data-turn-phase="writing"]) .turn-activity-mark i {
   animation: turn-status-breathe calc(var(--dur-slow) * 4) ease-in-out infinite;
 }
 @media (prefers-reduced-motion: reduce) {
-  html[data-motion="full"] [data-turn-phase]:not([data-turn-phase="ended"]):not([data-turn-phase="needs-input"]) .turn-activity-mark i { animation: none; }
+  html[data-motion="full"] :is([data-turn-phase="preparing"], [data-turn-phase="thinking"], [data-turn-phase="working"], [data-turn-phase="writing"]) .turn-activity-mark i { animation: none; }
 }

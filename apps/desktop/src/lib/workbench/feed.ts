@@ -37,7 +37,7 @@ export function createFeed(opts: { /** notify listeners synchronously (tests); d
     },
     problem(a: ProblemAction) { const problems = reduceProblems(state.problems, a); if (problems !== state.problems) set({ ...state, problems }); },
     clearTerminal() { const term = clearFinished(state.term); if (term !== state.term) set({ ...state, term }); },
-    clearLog() { if (state.log.entries.length) set({ ...state, log: EMPTY_LOG }); },
+    clearLog() { if (state.log.entries.length) set({ ...state, log: { ...state.log, entries: [] } }); },
     reset() { set(EMPTY_FEED); },
     attach(tp: Transport) { return tp.onEvent((ev, d) => this.event(ev, d)); },
   };

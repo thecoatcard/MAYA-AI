@@ -42,7 +42,7 @@ function Lines({ text, query }: { text: string; query: string }) {
   ))}</>;
 }
 
-const STATUS_LABEL = { running: "running", done: "done", error: "failed" } as const;
+const STATUS_LABEL = { running: "running", done: "done", error: "failed", unreported: "outcome not reported" } as const;
 
 function Command({ c, now, closed, onToggle, query }: { c: TermCommand; now: number; closed: boolean; onToggle: () => void; query: string }) {
   const elapsed = fmtDuration((c.endedAt ?? now) - c.startedAt);
@@ -55,7 +55,7 @@ function Command({ c, now, closed, onToggle, query }: { c: TermCommand; now: num
         <button type="button" className="pn-cmd-toggle" aria-expanded={!closed} onClick={onToggle} title={closed ? "Show output" : "Hide output"}>
           <ChevronRight size={14} className="pn-chev" />
           <span className={`pn-status ${c.status}`} role="img" aria-label={STATUS_LABEL[c.status]}>
-            {c.status === "running" ? <ProgressGlyph /> : c.status === "error" ? <XCircleIcon size={14} /> : <CheckCircleIcon size={14} />}
+            {c.status === "running" ? <ProgressGlyph /> : c.status === "error" ? <XCircleIcon size={14} /> : c.status === "done" ? <CheckCircleIcon size={14} /> : <span aria-hidden="true">?</span>}
           </span>
           <code className="pn-cmd-text mono" title={c.command}><span className="pn-prompt" aria-hidden="true">$</span> {c.command || "(command)"}</code>
         </button>

@@ -30,7 +30,7 @@ import { settingsFromEnv } from "./env.js";
 import { memoryGet, memorySet, MEMORY_FILE, MEMORY_MAX_BYTES } from "./memory.js";
 import { autoTitle, memorySessionStore, type SessionStore } from "./sessions.js";
 import { TaskManager, TASK_LIMITS, type TaskAgentHandlers as TaskManagerHandlers, type TaskAgentLike, type TaskTodo } from "./tasks.js";
-import { TurnTracker, VoiceSteps } from "./turn.js";
+import { TurnTracker, VoiceSteps, type TurnOutcome } from "./turn.js";
 import { Workspace } from "./workspace.js";
 import { handleSkills, isSkillsMethod, skillSchemas } from "./skills.js";
 import { AgentManager, type ModelProvider, type ToolInfo } from "@coatcard/core";
@@ -488,7 +488,8 @@ export class Rpc {
   private askFor = (origin: Origin, taskId?: string): AskFn => (tool, args, preview, info) => {
     if (this.pending.size >= LIMITS.pendingPermissions) return Promise.resolve("deny" as Decision);
     const id = randomUUID();
-    this.emit("permission.request", { id, tool: tool.name, risk: info?.risk ?? tool.risk, args, ...(info?.prefix ? { prefix: info.prefix } : {}), ...approvalNoteField(tool, args, this.workspace.cwd), ...(tool.editable?.length && preview ? { editable: tool.editable } : {}), ...previewField(preview), ...(taskId ? { taskId } : {}) });
+    const turnId = origin === "voice" ? "voice" : origin === "text" ? this.turn?.id : undefined;
+    this.emit("permission.request", { id, ...(turnId ? { turnId } : {}), tool: tool.name, risk: info?.risk ?? tool.risk, args, ...(info?.prefix ? { prefix: info.prefix } : {}), ...approvalNoteField(tool, args, this.workspace.cwd), ...(tool.editable?.length && preview ? { editable: tool.editable } : {}), ...previewField(preview), ...(taskId ? { taskId } : {}) });
     return new Promise<Decision | DecisionDetail>((resolve) => { this.pending.set(id, { resolve, origin, taskId, tool, args, cwd: this.workspace.cwd, patch: {} }); this.refreshWaiting(taskId); });
   };
 
@@ -545,11 +546,11 @@ export class Rpc {
     if (this.chatsInFlight > 0) throw new Error(`Cannot ${what} while a chat is running. Stop it first.`);
     if (this.tasks.runningCount() > 0) throw new Error(`Cannot ${what} while a task is running. Cancel it first.`);
   }
-  private fail(err: unknown) {
+  private fail(err: unknown, owner?: { turnId: string; sessionId: string }) {
     const u = userError(err);
     const m = (u.kind === "unknown" ? u.message : `${u.title}: ${u.message}`).slice(0, 400);
     // `message` stays for older renderers; `error` is the structured, user-safe shape.
-    this.emit("error", { message: m, error: u });
+    this.emit("error", { message: m, error: u, ...owner });
     this.activity.push("error", m, "error");
   }
 
@@ -791,13 +792,14 @@ export class Rpc {
     this.thinkingOn = thinking;
     this.chatsInFlight++;
     let turn: TurnTracker | undefined;
+    let outcome: TurnOutcome = "interrupted";
     // Background + serialized: UI stays responsive while a permission card is open, and the agent is never re-entered.
     const run = this.chatQueue
       .then(async () => {
         if (voice?.signal.aborted || (voice && voice.gen !== this.voiceGen)) throw new Error("Voice cancelled");
         this.turnEmitted = false;
         this.deltaBuf = "";
-        turn = this.turn = new TurnTracker(randomUUID().slice(0, 12), this.emit);
+        turn = this.turn = new TurnTracker(randomUUID().slice(0, 12), this.emit, Date.now, sid);
         if (voice) {
           this.emit("voice.work", {});
           voice.signal.addEventListener("abort", abort, { once: true });
@@ -806,26 +808,35 @@ export class Rpc {
           const out = await agent.send(text, { thinking, ...(imageParts.length ? { images: imageParts } : {}) });
           this.flushText();
           if (!this.turnEmitted && out) this.emit("text", { text: out, turnId: turn?.id });
+          outcome = turn.cancelled || voice?.signal.aborted ? "cancelled" : "completed";
           return out;
         } finally {
           voice?.signal.removeEventListener("abort", abort);
           this.flushText(); // partial text of an aborted/failed reply still closes its bubble
+          turn.closeExecution();
         }
       })
       .catch((error) => {
-        if (!voice?.signal.aborted) this.fail(error);
+        outcome = turn?.cancelled || voice?.signal.aborted || (voice && voice.gen !== this.voiceGen) ||
+          (error instanceof Error && error.name === "AbortError") ? "cancelled" : "failed";
+        if (outcome === "failed") this.fail(error, turn ? { turnId: turn.id, sessionId: sid } : undefined);
         throw error;
       });
     // Live can speak the result while the serialized queue finishes saving.
     // Keep the next turn and chat.done behind that save.
     const saved = run.finally(async () => {
-      if (this.pending.size) this.denyPending("text");
-      if (turn) this.chatFilePilot?.cancelRun(turn.id);
-      await this.autosave(agent, sid, cwd);
-      this.chatsInFlight--;
-      this.turn = undefined;
-      turn?.end();
-      this.emit("chat.done", {}); // exactly once per chat.send: after the last reply, an error, or chat.abort
+      try {
+        if (this.pending.size) this.denyPending("text");
+        if (turn) this.chatFilePilot?.cancelRun(turn.id);
+        await this.autosave(agent, sid, cwd);
+      } finally {
+        this.chatsInFlight--;
+        if (this.turn === turn) this.turn = undefined;
+        if (turn?.cancelled) outcome = "cancelled";
+        turn?.end(outcome);
+        // Exactly once per queued send, with an additive owner and terminal result.
+        this.emit("chat.done", { sessionId: sid, outcome, ...(turn ? { turnId: turn.id } : {}) });
+      }
     });
     // Keep the queue usable after a failed turn. Live still receives the rejection.
     this.chatQueue = saved.catch(() => {});
@@ -833,7 +844,11 @@ export class Rpc {
   }
 
   private abortChat() {
-    if (this.turn) this.chatFilePilot?.cancelRun(this.turn.id);
+    if (this.turn && !this.turn.canCancel) return; // saving a settled result is not a running model turn
+    if (this.turn) {
+      this.turn.markCancelled();
+      this.chatFilePilot?.cancelRun(this.turn.id);
+    }
     try { this.agent?.abort?.(); } catch { /* already closed */ }
     this.denyPending("text");
   }
@@ -859,7 +874,7 @@ export class Rpc {
         const pasted = p.images?.length ? decodeImages(p.images) : [];
         const prep = await this.mentions.prepare(p.text, { imageSlots: IMAGE_LIMITS.count - pasted.length, imageBytes: IMAGE_LIMITS.totalBytes - pasted.reduce((n, d) => n + d.bytes.length, 0) });
         assertCurrent();
-        if (prep.command) { this.emit("command.result", prep.command); this.emit("chat.done", { command: true }); return { ok: true, command: prep.command }; }
+        if (prep.command) { this.emit("command.result", prep.command); this.emit("chat.done", { command: true, outcome: "completed" }); return { ok: true, command: prep.command }; }
         const imgs: DecodedImage[] = [...pasted, ...(prep.images ?? [])];
         const imageParts: ImagePart[] = imgs.map(imagePart);
         if (imgs.length) {

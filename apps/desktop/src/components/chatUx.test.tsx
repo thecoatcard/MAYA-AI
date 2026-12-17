@@ -171,6 +171,32 @@ it("CCUI-26 waits for actual chat.done instead of treating a stop acknowledgment
   expect(chat()).toMatchObject({ busy: false, stopping: false });
 });
 
+it("failed tracked turns stop their checklist and pending decisions without counting incomplete work", async () => {
+  state.request.mockResolvedValue({ ok: true });
+  await chat().send("fixture");
+  emit("turn.start", { turnId: "owned", sessionId: "session-one" });
+  emit("todos", { turnId: "owned", todos: [{ content: "Step one", status: "completed" }, { content: "Step two", status: "in_progress" }] });
+  emit("question.request", { ...threadQuestion, turnId: "owned" });
+  emit("plan.request", { id: "p", plan: "Ready?", turnId: "owned" });
+  emit("permission.request", { id: "perm", risk: "read", tool: "fixture", args: {}, turnId: "owned" });
+  expect(chat().todoActivity).toBe("active");
+  emit("chat.done", { turnId: "different", outcome: "cancelled", sessionId: "old-session" });
+  expect(chat()).toMatchObject({ busy: true, todoActivity: "active" });
+  emit("error", { turnId: "owned", kind: "tool", title: "Couldn't prepare a tool call", message: "The AI returned an invalid tool request." });
+  emit("turn.end", { turnId: "owned", outcome: "failed" });
+  emit("chat.done", { turnId: "owned", outcome: "failed", sessionId: "session-one" });
+  const after = chat();
+  expect(after).toMatchObject({ busy: false, todoActivity: "failed", perms: [] });
+  expect(after.todos.map((item) => item.status)).toEqual(["completed", "in_progress"]);
+  expect(after.pendingQuestion).toBeUndefined();
+  expect(after.pendingPlan).toBeUndefined();
+  expect(after.turns.owned).toMatchObject({ done: true, outcome: "failed" });
+  after.reset([], "session-one", "Reload", after.todos);
+  const reopened = chat();
+  expect(reopened.todoActivity).toBe("inactive");
+  expect(reopened.todos).toEqual(after.todos);
+});
+
 it("CCUI-27 keeps permission visible until receipt and never retries a failed decision automatically", async () => {
   const bad = lease();
   state.request.mockReturnValueOnce(bad.promise);

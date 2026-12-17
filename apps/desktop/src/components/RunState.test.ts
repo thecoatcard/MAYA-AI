@@ -1,10 +1,12 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { TodoPanel } from "./TodoPanel.js";
+import { emptyChecklist, reduceChecklist } from "../lib/todos.js";
 import { WorkLog } from "./WorkLog.js";
 import { StepRow } from "./StepRow.js";
 import { reduceTurns, type Step, type Turn } from "../hooks/useTurns.js";
-import { STATUS_LABEL, taskDisplayCounts, taskDisplayStatus, todoProgress, type Task } from "../lib/tasks.js";
+import { EMPTY_TASKS, reduceTasks, STATUS_LABEL, taskDisplayCounts, taskDisplayStatus, todoProgress, type Task } from "../lib/tasks.js";
 import { groupTasks } from "../lib/sidebar/tasksList.js";
 
 const tool: Step = { id: "step1", kind: "tool", tool: "bash", title: "Terminal", status: "running", startedAt: 200 };
@@ -56,6 +58,54 @@ describe("run state presentation", () => {
       ["approval", "input"], ["work"], ["queue"], ["complete"], ["fail", "stop"],
     ]);
     expect(Object.values(STATUS_LABEL)).toEqual(["Queued", "Working", "Needs input", "Done", "Failed", "Stopped"]);
+  });
+
+  it("keeps live reported checklist ownership, stops only its run, and never completes untouched items", () => {
+    const open = { content: "Open", status: "in_progress" };
+    const queued = { content: "Queued", status: "pending" };
+    const done = { content: "Checked", status: "completed" };
+    let state = reduceChecklist(emptyChecklist(), "turn.start", { turnId: "one" });
+    state = reduceChecklist(state, "todos", { turnId: "one", todos: [done, open, queued] });
+    expect(state.activity).toBe("active");
+    expect(renderToStaticMarkup(createElement(TodoPanel, { todos: state.todos, activity: state.activity, inPanel: true }))).toContain('class="spin"');
+    state = reduceChecklist(state, "turn.start", { turnId: "another" });
+    state = reduceChecklist(state, "chat.done", { turnId: "another", outcome: "completed" });
+    expect(state.activity).toBe("active");
+    state = reduceChecklist(state, "turn.end", { turnId: "one", outcome: "failed" });
+    const html = renderToStaticMarkup(createElement(TodoPanel, { todos: state.todos, activity: state.activity, inPanel: true }));
+    expect(html).toContain("Run failed");
+    expect(html).toContain("1/3");
+    expect(html).not.toContain('class="spin"');
+    expect(state.todos).toEqual([done, open, queued]);
+    expect(reduceChecklist(state, "todos", { turnId: "one", todos: [] })).toBe(state);
+    expect(reduceChecklist(state, "turn.start", { turnId: "new" }).activity).toBe("failed");
+  });
+
+  it("reports actual terminal outcomes and leaves unknown steps unreported", () => {
+    const cases = { failed: "Run failed", cancelled: "Run stopped", completed: "Reply finished", interrupted: "Run interrupted" };
+    for (const [outcome, label] of Object.entries(cases)) {
+      const s = reduceTurns({ t: { ...turn, id: "t" }, other: { ...turn, id: "other" } }, "chat.done", { turnId: "t", outcome });
+      const html = renderToStaticMarkup(createElement(WorkLog, { turn: s.t! }));
+      expect(html).toContain(label);
+      expect(s.t!.steps[0]!.status).toBe("unreported");
+      expect(s.other!.done).toBe(false);
+      expect(reduceTurns(s, "step", { turnId: "t", id: tool.id, status: "running" })).toBe(s);
+      expect(reduceTurns(s, "turn.start", { turnId: "t" })).toBe(s);
+    }
+    const interrupted = reduceTurns({ [turn.id]: turn }, "sidecar.disconnected", {})[turn.id]!;
+    expect(interrupted.outcome).toBe("interrupted");
+    expect(interrupted.steps[0]!.status).toBe("unreported");
+  });
+
+  it("keeps a failed background task terminal through stale summary and detail replies, but permits a newer run", () => {
+    const failed = { ...t("t1", "failed"), startedAt: 100, finishedAt: 200, todos: [{ content: "Kept", status: "completed" }] };
+    let state = reduceTasks(EMPTY_TASKS, { type: "update", task: failed });
+    const stale = { ...t("t1", "running"), startedAt: 100 };
+    state = reduceTasks(state, { type: "list", tasks: [stale] });
+    state = reduceTasks(state, { type: "detail", id: "t1", task: stale });
+    expect(state.tasks[0]).toMatchObject(failed);
+    state = reduceTasks(state, { type: "update", task: { ...stale, startedAt: 300 } });
+    expect(state.tasks[0]?.status).toBe("running");
   });
 
   it("does not treat unfinished or unknown checklist values as completed", () => {

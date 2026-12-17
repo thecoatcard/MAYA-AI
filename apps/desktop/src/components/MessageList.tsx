@@ -26,10 +26,12 @@ const MORE_ROWS = 40;
 function ToolChip({ name, status }: { name: string; status: string }) {
   const running = status === "run";
   const bad = status === "denied" || status === "error";
+  const unknown = status === "unreported";
+  const label = unknown ? "Outcome not reported" : status;
   return (
-    <Tag className="tool-row" tone={running ? "accent" : bad ? "bad" : "ok"} role="status" aria-label={`${name}: ${running ? "running" : status}`}
-      icon={running ? <SpinnerIcon size={12} className="spin" /> : bad ? <XCircleIcon size={12} /> : <CheckIcon size={12} />}>
-      <ToolIcon size={12} /> <span className="mono">{name}</span>{!running && <> {status}</>}
+    <Tag className="tool-row" tone={running ? "accent" : bad ? "bad" : unknown ? "neutral" : "ok"} role="status" aria-label={`${name}: ${running ? "running" : label}`}
+      icon={running ? <SpinnerIcon size={12} className="spin" /> : bad ? <XCircleIcon size={12} /> : unknown ? undefined : <CheckIcon size={12} />}>
+      <ToolIcon size={12} /> <span className="mono">{name}</span>{!running && <> {label}</>}
     </Tag>
   );
 }
@@ -211,19 +213,20 @@ export function MessageList({ items, turns = {}, busy = false, onRegenerate, que
   }).phase : streamingModel ? "writing" : provisional;
   const activeTurnId = activeTurn?.turn.id;
   const endedTurnId = latestTurn?.turn.done ? latestTurn.turn.id : undefined;
+  const endedPhase = latestTurn?.turn.done ? readTurnPhase(latestTurn.turn).phase : undefined;
   const announcedTurn = useRef<string | undefined>(undefined);
   const [announcement, setAnnouncement] = useState("");
   useEffect(() => {
     if (activePhase) {
       announcedTurn.current = activeTurnId;
       setAnnouncement(TURN_PHASE_LABEL[activePhase]);
-    } else if (endedTurnId && announcedTurn.current === endedTurnId) {
-      setAnnouncement(TURN_PHASE_LABEL.ended);
+    } else if (endedPhase && endedTurnId && announcedTurn.current === endedTurnId) {
+      setAnnouncement(TURN_PHASE_LABEL[endedPhase]);
       announcedTurn.current = undefined;
     } else {
       setAnnouncement("");
     }
-  }, [activePhase, activeTurnId, endedTurnId]);
+  }, [activePhase, activeTurnId, endedTurnId, endedPhase]);
 
   // New conversation / session switch: reset the window and re-pin to the bottom.
   const firstId = items[0]?.id;

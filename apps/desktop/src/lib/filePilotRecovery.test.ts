@@ -44,7 +44,7 @@ describe("opt-in file pilot recovery display", () => {
     let turns = reduceTurns({}, "turn.start", { turnId: "a" }, 1);
     turns = reduceTurns(turns, "step", { turnId: "a", id: "step-1", kind: "tool", tool: "edit_file", status: "running" }, 2);
     const stopped = reduceTurns(turns, "sidecar.disconnected", {}, 3);
-    expect(stopped.a).toMatchObject({ done: true, endedAt: 3, steps: [{ status: "error", detail: "Interrupted; outcome unknown." }] });
+    expect(stopped.a).toMatchObject({ done: true, outcome: "interrupted", endedAt: 3, steps: [{ id: "step-1", status: "unreported", detail: "Interrupted; outcome unknown." }] });
   });
 });
 

@@ -22,6 +22,7 @@ export type QAction =
   | { type: "sending"; id: string; answer: QAnswer }
   | { type: "failed"; id: string; message: string }
   | { type: "answered"; id: string; answer: QAnswer }
+  | { type: "finish"; turnId?: string; includeUnscoped?: boolean }
   | { type: "reset" };
 
 const str = (v: unknown) => (typeof v === "string" && v.trim() ? v : undefined);
@@ -100,6 +101,11 @@ export function reduceQuestions(s: QState, a: QAction): QState {
     case "failed": return patch(s, a.id, (e) => (e.status === "pending" ? { ...e, sending: false, error: a.message } : e));
     case "answered": return patch(s, a.id, (e) => (e.status !== "pending" ? e : {
       ...e, status: a.answer.cancelled ? "skipped" : "answered", answer: a.answer, summary: summarizeAnswer(e.req, a.answer), sending: false, error: undefined }));
+    case "finish": {
+      const entries = s.entries.map((entry) => entry.status === "pending" && (!a.turnId || entry.req.turnId === a.turnId || (a.includeUnscoped && !entry.req.turnId))
+        ? { ...entry, status: "cancelled" as const, sending: false, error: undefined } : entry);
+      return entries.some((entry, i) => entry !== s.entries[i]) ? { entries } : s;
+    }
     case "reset": return s.entries.length ? EMPTY_QUESTIONS : s;
   }
 }
@@ -115,7 +121,9 @@ export function visibleEntries(s: QState): QEntry[] {
 
 export function useQuestions(tp: Transport) {
   const [state, dispatch] = useReducer(reduceQuestions, EMPTY_QUESTIONS);
-  const inflight = useRef(new Map<string, symbol>());
+  const inflight = useRef(new Map<string, { token: symbol; turnId?: string }>());
+  const current = useRef(state);
+  current.current = state;
 
   useEffect(() => tp.onEvent((ev, d) => {
     if (ev === "question.request") { const req = normalizeRequest(d); if (req && !req.taskId) dispatch({ type: "request", req }); }
@@ -126,24 +134,29 @@ export function useQuestions(tp: Transport) {
   }), [tp]);
 
   const answer = useCallback((id: string, a: QAnswer) => {
-    if (inflight.current.has(id)) return Promise.resolve(false);
+    const entry = current.current.entries.find((entry) => entry.req.id === id && entry.status === "pending");
+    if (!entry || inflight.current.has(id)) return Promise.resolve(false);
     const token = Symbol(id);
-    inflight.current.set(id, token);
+    inflight.current.set(id, { token, turnId: entry.req.turnId });
     dispatch({ type: "sending", id, answer: a });
     return tp.request("question.reply", { id, answer: a })
       .then((reply) => {
-        if (inflight.current.get(id) !== token) return false;
+        if (inflight.current.get(id)?.token !== token) return false;
         if (reply?.ok !== true) throw new Error("The answer was not confirmed.");
         dispatch({ type: "answered", id, answer: a });
         return true;
       })
       .catch((e) => {
-        if (inflight.current.get(id) === token) dispatch({ type: "failed", id, message: String(e?.message ?? e ?? "request failed") });
+        if (inflight.current.get(id)?.token === token) dispatch({ type: "failed", id, message: String(e?.message ?? e ?? "request failed") });
         return false;
       })
-      .finally(() => { if (inflight.current.get(id) === token) inflight.current.delete(id); });
+      .finally(() => { if (inflight.current.get(id)?.token === token) inflight.current.delete(id); });
   }, [tp]);
 
   const reset = useCallback(() => { inflight.current.clear(); dispatch({ type: "reset" }); }, []);
-  return { state, answer, reset };
+  const finish = useCallback((turnId?: string, includeUnscoped = true) => {
+    for (const [id, request] of inflight.current) if (!turnId || request.turnId === turnId || (includeUnscoped && !request.turnId)) inflight.current.delete(id);
+    dispatch({ type: "finish", turnId, includeUnscoped });
+  }, []);
+  return { state, answer, reset, finish };
 }

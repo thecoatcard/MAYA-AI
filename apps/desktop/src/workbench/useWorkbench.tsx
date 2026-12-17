@@ -5,7 +5,7 @@ import type { Page } from "../lib/types.js";
 import { layoutStore } from "../lib/layout/store.js";
 import { useLayout } from "../lib/layout/useLayout.js";
 import { activityBadges, type ActivityBadges } from "../lib/layout/badges.js";
-import { needsInputCount, runningCount } from "../lib/tasks.js";
+import { runningCount, taskDisplayCounts } from "../lib/tasks.js";
 import type { PendingImage } from "../lib/images.js";
 import { toWire } from "../lib/images.js";
 import { useApp } from "./appContext.js";
@@ -246,7 +246,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
   }, [createTask, navigate]);
 
   const running = runningCount(taskStore.tasks);
-  const needs = Math.max(needsInputCount(taskStore.tasks), Object.keys(taskInbox.counts).length);
+  const needs = taskDisplayCounts(taskStore.tasks, taskInbox.counts)["waiting-input"];
   const badges = useMemo(() => activityBadges({ tasksRunning: running, tasksNeedInput: needs }), [running, needs]);
 
   const api: WorkbenchApi = {

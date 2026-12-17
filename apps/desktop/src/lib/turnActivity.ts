@@ -1,7 +1,8 @@
 import type { Turn } from "../hooks/useTurns.js";
 import { toolStepLabel } from "./toolLabels.js";
 
-export type TurnPhase = "preparing" | "thinking" | "working" | "writing" | "needs-input" | "ended";
+export type TurnPhase = "preparing" | "thinking" | "working" | "writing" | "needs-input" | "ended" | "failed" | "cancelled" | "interrupted" | "completed";
+export const terminalTurnPhase = (phase: TurnPhase) => phase === "ended" || phase === "failed" || phase === "cancelled" || phase === "interrupted" || phase === "completed";
 
 export const TURN_PHASE_LABEL: Record<TurnPhase, string> = {
   preparing: "Preparing",
@@ -10,11 +11,15 @@ export const TURN_PHASE_LABEL: Record<TurnPhase, string> = {
   writing: "Writing reply",
   "needs-input": "Needs input",
   ended: "Run ended",
+  failed: "Run failed",
+  cancelled: "Run stopped",
+  interrupted: "Run interrupted",
+  completed: "Reply finished",
 };
 
 /** Own waiting gates override work; an active tool overrides an earlier still-open text stream. */
 export function readTurnPhase(turn: Turn, { waiting = false, streaming = false } = {}): { phase: TurnPhase; activity?: string } {
-  if (turn.done) return { phase: "ended" };
+  if (turn.done) return { phase: turn.outcome ?? "ended" };
   if (waiting) return { phase: "needs-input" };
   const tool = turn.steps.findLast((step) => step.kind === "tool" && step.status === "running");
   if (tool) return { phase: "working", activity: toolStepLabel(tool.tool) };

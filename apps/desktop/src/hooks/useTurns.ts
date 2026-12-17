@@ -1,6 +1,10 @@
 import { appendChild, findSpawnParent, type ChildStep } from "../lib/extensions.js";
 
 /** Pure reducer folding `turn.start` / `step` / `turn.end` events into per-turn work logs. */
+export type TurnOutcome = "completed" | "failed" | "cancelled" | "interrupted";
+export const readOutcome = (value: unknown): TurnOutcome | undefined =>
+  value === "completed" || value === "failed" || value === "cancelled" || value === "interrupted" ? value : undefined;
+
 export type StepStatus = "running" | "done" | "error" | "denied" | "unreported";
 export interface Step {
   id: string; kind: "thinking" | "tool"; tool?: string; title: string; detail?: string;
@@ -14,13 +18,13 @@ export type ApprovedBy = "mode:auto-edit" | "mode:allow-all" | "rule" | "user";
 const APPROVED = ["mode:auto-edit", "mode:allow-all", "rule", "user"];
 export interface TurnStats { steps: number; turns: number; outputTokens: number; tokensPerSec: number }
 export interface Turn {
-  id: string; startedAt: number; endedAt?: number; done: boolean; voice?: boolean;
+  id: string; startedAt: number; endedAt?: number; done: boolean; voice?: boolean; outcome?: TurnOutcome;
   steps: Step[]; stats?: TurnStats;
 }
 export type TurnsState = Record<string, Turn>;
 
 const num = (v: unknown, d: number) => (typeof v === "number" && Number.isFinite(v) ? v : d);
-const STATUSES = ["running", "done", "error", "denied"];
+const STATUSES = ["running", "done", "error", "denied", "unreported"];
 export const isVoiceTurn = (id: string) => id === "voice" || id.startsWith("voice:");
 
 export function reduceTurns(state: TurnsState, ev: string, d: any, now = Date.now()): TurnsState {
@@ -32,20 +36,23 @@ export function reduceTurns(state: TurnsState, ev: string, d: any, now = Date.no
       if (!unfinished) { next[id] = turn; continue; }
       changed = true;
       next[id] = {
-        ...turn, done: true, endedAt: turn.endedAt ?? now,
+        ...turn, done: true, outcome: turn.outcome ?? "interrupted", endedAt: turn.endedAt ?? now,
         steps: turn.steps.map((step) => step.status === "running"
-          ? { ...step, status: "error", endedAt: step.endedAt ?? now, detail: "Interrupted; outcome unknown." } : step),
+          ? { ...step, status: "unreported", endedAt: step.endedAt ?? now, detail: "Interrupted; outcome unknown." } : step),
       };
     }
     return changed ? next : state;
   }
   if (ev === "chat.done") {
+    if (d?.command) return state;
+    const ownedId = typeof d?.turnId === "string" ? d.turnId : undefined;
+    const outcome = readOutcome(d?.outcome);
     let changed = false;
     const next: TurnsState = {};
     for (const [k, t] of Object.entries(state)) {
-      if (t.done || t.voice) { next[k] = t; continue; }
+      if (t.voice || (ownedId && k !== ownedId) || (t.done && (!outcome || t.outcome))) { next[k] = t; continue; }
       changed = true;
-      next[k] = { ...t, done: true, endedAt: t.endedAt ?? now, steps: t.steps.map((s) => (s.status === "running" ? { ...s, status: "unreported", endedAt: s.endedAt ?? now } : s)) };
+      next[k] = { ...t, done: true, outcome: t.outcome ?? outcome, endedAt: t.endedAt ?? num(d?.endedAt, now), steps: t.steps.map((s) => (s.status === "running" ? { ...s, status: "unreported", endedAt: s.endedAt ?? now } : s)) };
     }
     return changed ? next : state;
   }
@@ -54,10 +61,10 @@ export function reduceTurns(state: TurnsState, ev: string, d: any, now = Date.no
   const cur = state[id];
   switch (ev) {
     case "turn.start":
-      if (cur && !cur.done) return state;
+      if (cur) return state;
       return { ...state, [id]: { id, startedAt: num(d.startedAt, now), done: false, steps: [] } };
     case "step": {
-      if (typeof d.id !== "string") return state;
+      if (typeof d.id !== "string" || (cur?.done && !cur.voice && (d.status === "running" || !cur.steps.some((step) => step.id === d.id)))) return state;
       const voice = isVoiceTurn(id);
       const t: Turn = cur ?? { id, startedAt: num(d.startedAt, now), done: voice, voice: voice || undefined, steps: [] };
       const prev = t.steps.find((s) => s.id === d.id);
@@ -72,21 +79,24 @@ export function reduceTurns(state: TurnsState, ev: string, d: any, now = Date.no
         approvedBy: APPROVED.includes(d.approvedBy) ? d.approvedBy : prev?.approvedBy,
         ...(prev?.children ? { children: prev.children } : {}),
       };
+      if (cur?.done && !cur.voice && prev?.status !== "unreported") return state;
       const steps = prev ? t.steps.map((s) => (s.id === step.id ? step : s)) : [...t.steps, step];
       return { ...state, [id]: { ...t, steps } };
     }
     case "agent.step": {
-      if (!cur) return state;
+      if (!cur || (cur.done && !cur.voice)) return state;
       const pi = findSpawnParent(cur.steps);
       if (pi < 0) return state;
       const kids = appendChild(cur.steps[pi]!.children, d);
       if (!kids) return state;
       return { ...state, [id]: { ...cur, steps: cur.steps.map((s, k) => (k === pi ? { ...s, children: kids } : s)) } };
     }
+    case "error":
+      return cur && !cur.done && !cur.voice ? { ...state, [id]: { ...cur, outcome: "failed" } } : state;
     case "turn.end": {
       if (!cur) return state;
       const steps = cur.steps.map((s) => (s.status === "running" ? { ...s, status: "unreported" as const, endedAt: s.endedAt ?? num(d.endedAt, now) } : s));
-      return { ...state, [id]: { ...cur, steps, done: true, endedAt: num(d.endedAt, now), stats: {
+      return { ...state, [id]: { ...cur, steps, done: true, outcome: cur.outcome ?? readOutcome(d.outcome), endedAt: cur.endedAt ?? num(d.endedAt, now), stats: {
         steps: num(d.steps, steps.length), turns: num(d.turns, 1), outputTokens: num(d.outputTokens, 0), tokensPerSec: num(d.tokensPerSec, 0) } } };
     }
   }

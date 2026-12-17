@@ -98,7 +98,7 @@ export function ChatView({ chat, mode, jobs, workspaceName, onManage, onNewConve
           {voiceLive && voiceCaption && <div className="dock-blocks" aria-label="Live caption, not yet final">
             <p className="hint"><strong>{voiceCaption.role === "user" ? "You, live: " : "Assistant, live: "}</strong>{voiceCaption.text}</p>
           </div>}
-          <TodoPanel todos={chat.todos} inPanel={planInPanel} />
+          <TodoPanel todos={chat.todos} inPanel={planInPanel} activity={chat.todoActivity} />
           <Composer draftScope={draftScope} submissionBlocked={conversationSwitching} value={draft} onChange={setDraft} workspaceName={workspaceName} onManage={onManage}
             busy={chat.busy} waitingForAnswer={!!chat.pendingQuestion || !!plan} answering={!!chat.pendingQuestion?.req.allowFreeText} voiceOn={voiceOn} voiceLive={voiceLive} voiceMicActive={voiceMicActive} voiceStatus={voiceStatus} onToggleVoice={onToggleVoice} muted={muted} onToggleMute={onToggleMute}
             history={history} toolbar={toolbar} stopping={chat.stopping}

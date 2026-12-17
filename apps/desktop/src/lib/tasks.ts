@@ -102,11 +102,21 @@ const upsert = (list: Task[], t: Task): Task[] => {
   return list.map((x, k) => (k === i ? { ...x, ...t, prompt: t.prompt ?? x.prompt } : x));
 };
 
+/** A late list or detail receipt cannot restart a finished task without a newer run timestamp. */
+const staleTaskRun = (previous: Task | undefined, incoming: Task) => {
+  if (!previous) return false;
+  if (previous.startedAt !== undefined && incoming.startedAt !== undefined && incoming.startedAt < previous.startedAt) return true;
+  return isFinished(previous.status) && incoming.status !== previous.status &&
+    (incoming.startedAt === undefined || previous.startedAt === undefined || incoming.startedAt <= previous.startedAt);
+};
+
 export function reduceTasks(s: TasksState, a: TasksAction): TasksState {
   switch (a.type) {
     case "list": {
       if (!Array.isArray(a.tasks)) return { ...s, loaded: true };
-      const tasks = (a.tasks as unknown[]).map(normalizeTask).filter((t): t is Task => !!t);
+      const current = new Map(s.tasks.map((task) => [task.id, task]));
+      const tasks = (a.tasks as unknown[]).map(normalizeTask).filter((t): t is Task => !!t)
+        .map((task) => staleTaskRun(current.get(task.id), task) ? current.get(task.id)! : task);
       return { ...s, tasks, loaded: true, available: true };
     }
     case "unavailable": return { ...s, loaded: true, available: false };
@@ -114,6 +124,7 @@ export function reduceTasks(s: TasksState, a: TasksAction): TasksState {
       const t = normalizeTask(a.task);
       if (!t) return s;
       const prev = s.tasks.find((x) => x.id === t.id);
+      if (staleTaskRun(prev, t)) return s;
       // A re-run resets the log: drop the stale detail so the new run starts clean.
       const reran = !!prev && isFinished(prev.status) && t.status === "running" && t.startedAt !== prev.startedAt;
       const detail = reran ? { ...s.detail, [t.id]: { steps: [], output: "", loaded: true } } : s.detail;
@@ -121,7 +132,7 @@ export function reduceTasks(s: TasksState, a: TasksAction): TasksState {
     }
     case "detail": {
       const t = normalizeTask(a.task);
-      if (!t) return s;
+      if (!t || t.id !== a.id || staleTaskRun(s.tasks.find((task) => task.id === a.id), t)) return s;
       const steps = (Array.isArray(a.task?.steps) ? a.task.steps : []).map(normalizeStep).filter((x: TaskStep | null): x is TaskStep => !!x).slice(-MAX_STEPS);
       const output = clipOutput(typeof a.task?.output === "string" ? a.task.output : "");
       return { ...s, tasks: upsert(s.tasks, t), detail: { ...s.detail, [a.id]: { steps, output, loaded: true } } };
