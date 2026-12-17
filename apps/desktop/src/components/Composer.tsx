@@ -26,14 +26,14 @@ interface Props {
   value: string; onChange: (v: string) => void;
   /** Kept for callers; the working folder line now lives in the empty state and the status bar. */
   workspaceName?: string; onManage?: () => void;
-  busy: boolean; /** a question is pending */ waitingForAnswer?: boolean; /** ...and accepts a typed answer */ answering?: boolean; voiceOn: boolean; voiceLive: boolean; voiceMicActive: boolean; voiceStatus: string; onToggleVoice: () => void; muted: boolean; onToggleMute: () => void;
+  busy: boolean; stopping?: boolean; /** a question is pending */ waitingForAnswer?: boolean; /** ...and accepts a typed answer */ answering?: boolean; voiceOn: boolean; voiceLive: boolean; voiceMicActive: boolean; voiceStatus: string; onToggleVoice: () => void; muted: boolean; onToggleMute: () => void;
   onSend: (text: string, thinking: boolean, images: PendingImage[]) => void | Promise<boolean>; onRunTask: (text: string, images: PendingImage[]) => void; onAbort: () => void;
   /** Why pictures cannot be attached right now (voice mode): the attach button is disabled with this tooltip. */
   imagesBlocked?: string | null;
   onNotice: (text: string) => void;
   /** Earlier messages the user typed, oldest first: Up arrow in an empty box recalls them. */
   history?: string[];
-  /** Mode / jobs group, rendered inside the composer toolbar. */ toolbar?: ReactNode; /** Shift+Tab inside the box */ onCycleMode?: () => void;
+  /** Mode / jobs group, rendered inside the composer toolbar. */ toolbar?: ReactNode;
 }
 
 export function Composer(p: Props) {
@@ -138,9 +138,13 @@ export function Composer(p: Props) {
     return true;
   };
   const send = () => {
-    if (pendingVoiceSend.current || p.submissionBlocked || staging || tray.isBusy() || retireCommand()) return;
+    if (pendingVoiceSend.current || p.submissionBlocked || p.stopping || staging || tray.isBusy() || retireCommand()) return;
     const t = compose();
     if (t === null || (p.busy && !p.answering)) return;
+    if (p.answering && (files.length || okImages(tray.items).length)) {
+      p.onNotice("That question accepts a text answer only. Remove the attachments before answering; your draft was kept.");
+      return;
+    }
     const clear = () => { hist.current = HIST_START; p.onChange(""); clearFiles(); tray.clear(true); };
     const result = p.onSend(t, thinking, okImages(tray.items));
     if (!result) { clear(); return; }
@@ -213,10 +217,10 @@ export function Composer(p: Props) {
             <textarea ref={ta} rows={1} value={p.value} placeholder="Write a message. @ adds a file, / runs a command." aria-label="Write a message" aria-describedby={keysId} {...sg.aria}
               onChange={(e) => p.onChange(e.target.value)} onPaste={tray.onPaste} onSelect={sg.sync} onBlur={sg.onBlur} onFocus={sg.onFocus}
               onKeyDown={(e) => {
+                if (e.key === "Tab" && e.shiftKey) return; // native backward navigation, even if suggestions are open
                 if (sg.onKeyDown(e)) return;
                 if (e.key === "ArrowUp" && !e.shiftKey && recall("up", e)) return;
                 if (e.key === "ArrowDown" && !e.shiftKey && recall("down", e)) return;
-                if (e.key === "Tab" && e.shiftKey && p.onCycleMode && !e.nativeEvent.isComposing) { e.preventDefault(); p.onCycleMode(); return; }
                 if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send(); }
               }} />
             {sg.ghost}
@@ -226,12 +230,12 @@ export function Composer(p: Props) {
             {showMeter ? <ComposerVoiceMeter /> : <WaveformIcon size={16} />}
           </button>
           <button className={`send${stopping ? " stop" : ""}`} aria-label={stopping ? "Stop generating" : "Send message"}
-            title={stopping ? "Stop generating" : "Send (Enter)"} disabled={p.submissionBlocked || (!stopping && (!canSend || staging))} onClick={stopping ? p.onAbort : send}>
+            title={stopping ? "Stop generating" : "Send (Enter)"} disabled={p.submissionBlocked || p.stopping || (!stopping && (!canSend || staging))} onClick={stopping ? p.onAbort : send}>
             {stopping ? <StopIcon size={14} /> : <ArrowUpIcon size={16} />}
           </button>
         </div>
         {sg.menu}
-        <span id={keysId} className="sr-only">Enter to send. Shift+Enter for a new line.{p.onCycleMode ? " Shift+Tab changes the permission mode." : ""}</span>
+        <span id={keysId} className="sr-only">Enter to send. Shift+Enter for a new line.</span>
         <div className="composer-bar">
           <div className="composer-tools">
             {p.toolbar}
@@ -242,6 +246,7 @@ export function Composer(p: Props) {
         </div>
       </div>
       {staging && <p role="status" className="hint">Preparing attachments.</p>}
+      {p.stopping && <p role="status" className="hint">Waiting for the current reply to stop…</p>}
       {p.submissionBlocked && <p role="status" className="hint">Send is paused until the active conversation is verified.</p>}
       <p className="hint" id={voiceStateId} data-voice-state={voiceView.state} role="status" aria-atomic="true">{voiceView.label}</p>
       {hint && <p className={`hint${p.waitingForAnswer ? " waiting" : ""}`} role={p.waitingForAnswer ? "status" : undefined}>{hint}</p>}

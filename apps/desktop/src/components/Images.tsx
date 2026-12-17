@@ -43,7 +43,7 @@ export function useAttachmentUrl(img: ImageRef, enabled = true): UrlState {
   const tp = useTransport();
   const [st, setSt] = useState<UrlState>(() => {
     const hit = img.id ? attachmentCache.peek(img.id) : undefined;
-    return hit ? { url: hit.url, loading: false } : img.localUrl ? { url: img.localUrl, loading: false } : { loading: !!img.id };
+    return hit ? { url: hit.url, loading: false } : img.localUrl ? { url: img.localUrl, loading: false } : img.id ? { loading: true } : { loading: false, error: "This image is no longer available." };
   });
   useEffect(() => {
     if (!enabled || !img.id) return;
@@ -76,6 +76,7 @@ export async function saveImageToFolder(tp: { request: <T = any>(m: string, p?: 
   if (!img.id) return;
   try {
     const r = await tp.request<{ ok: boolean; path: string; mention: string; bytes: number }>("attachments.saveToFolder", { id: img.id, name: img.name });
+    if (r?.ok !== true || typeof r.path !== "string" || !r.path.trim()) throw new Error("The save was not confirmed.");
     notify.push({
       text: `Saved ${r.path} in the working folder.`, tone: "ok", key: `img-save:${img.id}`,
       action: r.mention ? { label: `Insert ${r.mention}`, run: () => { if (!insertIntoComposer(r.mention)) notify.push({ text: `Type ${r.mention} to mention it.`, tone: "info" }); } } : undefined,
@@ -95,8 +96,8 @@ const Thumb = memo(function Thumb({ img, onOpen }: { img: ImageRef; onOpen: (i: 
   return (
     <li ref={ref} className="sent-img" onContextMenu={(e) => menu.openFromEvent(e, items)}>
       <Tooltip label={`${img.name} (${formatBytes(img.bytes)})`}>
-        <button type="button" className="sent-img-open" aria-label={`Open ${img.name}`} onClick={() => onOpen(img)}>
-          {u.url ? <img src={u.url} alt={img.name} draggable={false} /> : u.error ? <span className="sent-img-ph err" title={u.error}><AlertIcon size={18} /></span> : <span className="sent-img-ph"><SpinnerIcon size={16} className="spin" /></span>}
+        <button type="button" className="sent-img-open" aria-label={u.url ? `Open ${img.name}` : u.error || !u.loading ? `Preview unavailable for ${img.name}` : `Preview not loaded yet for ${img.name}`} onClick={() => onOpen(img)}>
+          {u.url ? <img src={u.url} alt="" draggable={false} /> : u.error ? <span className="sent-img-ph err" title={u.error}><AlertIcon size={18} /></span> : <span className="sent-img-ph"><SpinnerIcon size={16} className="spin" /></span>}
         </button>
       </Tooltip>
       <Tooltip label="Save to working folder"><button type="button" className="sent-img-save" aria-label={`Save ${img.name} to the working folder`} disabled={!img.id} onClick={() => void saveImageToFolder(tp, img)}><FolderIcon size={13} /></button></Tooltip>

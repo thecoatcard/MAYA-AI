@@ -117,7 +117,7 @@ export class Agent {
     this.revisions = 0;
     // Attached images are untrusted content.
     if (opts.images?.length) this.o.permissions.markTainted("image");
-    this.history.push({ role: "user", parts: [{ type: "text", text }, ...(opts.images ?? [])] });
+    this.history.push({ role: "user", parts: [{ type: "text", text }, ...(opts.images ?? [])], createdAt: Date.now() });
     try {
       return await this.loop(ctx, signal, check, opts.thinking, text);
     } finally {
@@ -145,8 +145,9 @@ export class Agent {
     while (start > 0 && !(h[start].role === "user" && h[start].parts.some((p) => p.type === "text"))) start--;
     // Only the most recent images are re-sent (older ones become a text placeholder); the framing note marks them as untrusted.
     return forModel(h.map((m, i) => {
-      if (i >= start || m.raw === undefined) return m;
-      const { raw: _raw, ...rest } = m;
+      const { createdAt: _createdAt, ...providerMessage } = m;
+      if (i >= start || m.raw === undefined) return providerMessage;
+      const { raw: _raw, ...rest } = providerMessage;
       return rest;
     }));
   }
@@ -211,7 +212,7 @@ export class Agent {
         if (++empties <= 1) { step--; continue; } // one free retry
         throw new Error(`Model returned an empty reply${reply.finishReason ? ` (${reply.finishReason})` : ""}.`);
       }
-      this.history.push(reply);
+      this.history.push({ ...reply, createdAt: Date.now() });
 
       let out = reply.parts.filter((p) => p.type === "text").map((p) => (p as any).text).join("");
       const calls = reply.parts.filter((p): p is Call => p.type === "call");

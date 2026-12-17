@@ -79,6 +79,17 @@ describe("parallel read tools", () => {
 });
 
 describe("history size", () => {
+  it("stamps new display messages, preserves legacy unknown time and omits timestamps from model input", async () => {
+    const seen: GenerateRequest[] = [];
+    const a = mk(script([done], seen), []);
+    a.history.push({ role: "user", parts: [{ type: "text", text: "legacy" }] });
+    const earliest = Date.now();
+    await a.send("new fixture");
+    expect(a.history[0]).not.toHaveProperty("createdAt");
+    expect(a.history[1].createdAt).toBeGreaterThanOrEqual(earliest);
+    expect(a.history[2].createdAt).toBeGreaterThanOrEqual(a.history[1].createdAt!);
+    expect(seen[0].messages.every((m) => !("createdAt" in m))).toBe(true);
+  });
   it("truncates huge tool output (head+tail) once, but the same call repeated returns more", async () => {
     const big = "A".repeat(10_000) + "MIDDLE" + "B".repeat(30_000);
     const r = tool("read", "read", async () => big);

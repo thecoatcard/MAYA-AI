@@ -18,7 +18,8 @@ import { WorkspaceRunLedger } from "./workspace-run-ledger.js";
 import { guardedWorkerStatus } from "./guarded-workers.js";
 import type { AgentOptions } from "@coatcard/core";
 import { RagManager, type RagApi } from "./rag.js";
-import { redactSecrets, jobOutput, killJob, listJobsFor, onJobEvent, shutdownJobs } from "@coatcard/tools-fs";
+import { redactSecrets, jobOutput, killJob, listJobsFor, onJobEvent, shutdownJobs, stripAttachments } from "@coatcard/tools-fs";
+import { splitAttachments } from "../shared/inlineAttachments.js";
 import { ActivityLog, summarizeArgs } from "./activity.js";
 import { listArtifacts } from "./artifacts.js";
 import { deleteArtifact, previewArtifact, renameArtifact, revealArtifact } from "./artifactOps.js";
@@ -188,7 +189,7 @@ const imagesInput = z.array(imageInput).max(IMAGE_LIMITS.count);
 const modeEnum = z.enum(PERMISSION_MODES as unknown as [PermissionMode, ...PermissionMode[]]);
 const taskScope = (id: string) => `task-${id}`;
 const schemas = {
-  "chat.send": z.object({ text: z.string().max(LIMITS.chatText), thinking: z.boolean().optional(), images: imagesInput.optional() }).refine((v) => v.text.length >= 1 || (v.images?.length ?? 0) > 0, { message: "text must not be empty" }),
+  "chat.send": z.object({ text: z.string().max(LIMITS.chatText), thinking: z.boolean().optional(), images: imagesInput.optional(), submissionId: z.string().regex(/^[a-z0-9-]{1,64}$/i).optional() }).refine((v) => v.text.length >= 1 || (v.images?.length ?? 0) > 0, { message: "text must not be empty" }),
   "chat.abort": empty,
   "workspace.get": empty,
   "workspace.set": z.object({ path: z.string().min(1).max(LIMITS.path) }),
@@ -800,7 +801,7 @@ export class Rpc {
             assertCurrent();
           }
         }
-        this.emit("chat.user", { text: prep.display, mentions: prep.mentions, ...(imageParts.length ? { images: imageRefs({ role: "user", parts: imageParts }) } : {}) });
+        this.emit("chat.user", { text: prep.display, mentions: prep.mentions, ...(p.submissionId ? { submissionId: p.submissionId } : {}), ...(imageParts.length ? { images: imageRefs({ role: "user", parts: imageParts }) } : {}) });
         for (const w of prep.warnings) this.emit("notice", { level: "warn", message: redactSecrets(w).slice(0, 300) });
         this.refreshAgentIfStale();
         const agent = this.getAgent();
@@ -902,8 +903,16 @@ export class Rpc {
         this.sTitle = s.renamed ? s.title : s.title.trim().slice(0, 60);
         this.emitSession();
         const messages = s.history
-          .map((m) => { const images = imageRefs(m); return { role: m.role, text: m.parts.filter((x) => x.type === "text").map((x) => (x as { text: string }).text).join(""), ...(m.via === "voice" ? { via: m.via } : {}), ...(images.length ? { images } : {}) }; })
-          .filter((m) => m.text.trim() || m.images);
+          .map((m) => {
+            const images = imageRefs(m);
+            const raw = m.parts.filter((part) => part.type === "text").map((part) => (part as { text: string }).text).join("");
+            const fromUser = m.role === "user" && m.via !== "voice";
+            const display = fromUser ? splitAttachments(raw) : { files: [], body: raw };
+            return { role: m.role, text: fromUser ? stripAttachments(display.body) : display.body, ...(display.files.length ? { attachmentNames: display.files } : {}),
+              ...(typeof m.createdAt === "number" && Number.isFinite(m.createdAt) && m.createdAt > 0 ? { createdAt: m.createdAt } : {}),
+              ...(m.via === "voice" ? { via: m.via } : {}), ...(images.length ? { images } : {}) };
+          })
+          .filter((m) => m.text.trim() || m.images || m.attachmentNames);
         return { id: s.id, title: this.sTitle, messages };
       }
       case "sessions.delete": {

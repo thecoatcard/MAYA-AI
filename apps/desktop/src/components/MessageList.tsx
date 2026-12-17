@@ -76,7 +76,8 @@ const cls = (base: string, f: Flags) => `${base}${f.enter ? " enter" : ""}${f.cv
 const UserRow = memo(function UserRow({ msg, enter, cv }: { msg: ChatMsg } & Flags) {
   const ref = useRef<HTMLElement>(null);
   useEnter(ref, "userBubble", !!enter);
-  const { files, body } = useMemo(() => splitAttachments(msg.text), [msg.text]);
+  const { files: oldFiles, body } = useMemo(() => splitAttachments(msg.text), [msg.text]);
+  const files = msg.attachmentNames ?? oldFiles;
   return (
     <article ref={ref} className={cls("msg user", { enter, cv })} data-row>
       {files.length > 0 && <ul className="msg-files" aria-label="Attachments">{files.map((f, i) => <li key={i}><Tag icon={<PaperclipIcon size={12} />}>{f}</Tag></li>)}</ul>}
@@ -89,16 +90,17 @@ const UserRow = memo(function UserRow({ msg, enter, cv }: { msg: ChatMsg } & Fla
         </div>
       )}
       <div className="msg-meta">
-        <time title={fmtFull(msg.ts)}>{fmtClock(msg.ts)}</time>
-        <CopyAction label="Copy message" text={() => body} icon="copy" />
+        {msg.pending ? <span role="status">Sending…</span>
+          : msg.ts ? <time title={fmtFull(msg.ts)}>{fmtClock(msg.ts)}</time> : <span className="sr-only">Time unavailable</span>}
+        {!msg.pending && <CopyAction label="Copy message" text={() => body} icon="copy" />}
       </div>
     </article>
   );
 });
 
 interface BlockProps extends Flags {
-  text: string; streaming: boolean; ts?: number; prevUser?: string; busyDone: boolean;
-  onRegenerate: (text: string) => void; children?: ReactNode; label?: string; waiting?: boolean; /** turn id, so Problems can scroll here */ turnId?: string;
+  text: string; streaming: boolean; ts?: number; prevUser?: ChatMsg; busyDone: boolean;
+  onRegenerate: (message: ChatMsg) => void; children?: ReactNode; label?: string; waiting?: boolean; /** turn id, so Problems can scroll here */ turnId?: string;
 }
 
 /** Assistant answer: header (name + actions), rendered markdown, then the work log (children). */
@@ -114,7 +116,7 @@ function AssistantBlock({ text, streaming, ts, prevUser, busyDone, onRegenerate,
           {busyDone && text && <SpeakButton text={text} />}
           {text && <CopyAction label="Copy message" text={() => toPlainText(text)} icon="copy" />}
           {text && <CopyAction label="Copy as markdown" text={() => text} icon="md" />}
-          {busyDone && prevUser && (
+          {busyDone && prevUser && !prevUser.pending && (
             <button type="button" className="act-btn" title="Regenerate" aria-label="Regenerate" onClick={() => onRegenerate(prevUser)}><RefreshIcon size={15} /></button>
           )}
         </span>
@@ -135,7 +137,7 @@ function Questions({ qs, onAnswer, queued }: { qs: QEntry[]; onAnswer: AnswerFn;
   return <div className="q-stack">{qs.map((e) => <QuestionCard key={e.req.id} entry={e} more={e.status === "pending" ? queued : 0} onAnswer={onAnswer} />)}</div>;
 }
 
-const TurnRow = memo(function TurnRow({ turn, msgs, prevUser, onRegenerate, enter, cv, qs, queued, onAnswer }: { turn: Turn; msgs: ChatMsg[]; prevUser?: string; onRegenerate: (t: string) => void; qs: QEntry[]; queued: number; onAnswer: AnswerFn } & Flags) {
+const TurnRow = memo(function TurnRow({ turn, msgs, prevUser, onRegenerate, enter, cv, qs, queued, onAnswer }: { turn: Turn; msgs: ChatMsg[]; prevUser?: ChatMsg; onRegenerate: (message: ChatMsg) => void; qs: QEntry[]; queued: number; onAnswer: AnswerFn } & Flags) {
   const text = msgs.map((m) => m.text).join("\n\n");
   const streaming = msgs.some((m) => m.streaming);
   return (
@@ -148,7 +150,7 @@ const TurnRow = memo(function TurnRow({ turn, msgs, prevUser, onRegenerate, ente
   );
 }, (a, b) => a.turn === b.turn && sameMsgs(a.msgs, b.msgs) && a.prevUser === b.prevUser && a.onRegenerate === b.onRegenerate && a.enter === b.enter && a.cv === b.cv && sameQs(a.qs, b.qs) && a.queued === b.queued && a.onAnswer === b.onAnswer);
 
-const ModelRow = memo(function ModelRow({ msg, prevUser, onRegenerate, enter, cv }: { msg: ChatMsg; prevUser?: string; onRegenerate: (t: string) => void } & Flags) {
+const ModelRow = memo(function ModelRow({ msg, prevUser, onRegenerate, enter, cv }: { msg: ChatMsg; prevUser?: ChatMsg; onRegenerate: (message: ChatMsg) => void } & Flags) {
   return (
     <AssistantBlock text={msg.text} streaming={!!msg.streaming} ts={msg.ts} prevUser={prevUser} busyDone={!msg.streaming} onRegenerate={onRegenerate} enter={enter} cv={cv}>
       {msg.via === "voice" && <span className="via"><MicIcon size={12} /> spoken</span>}
@@ -172,7 +174,7 @@ function JumpButton({ show, onClick }: { show: boolean; onClick: () => void }) {
   return <Button ref={ref} variant="secondary" size="sm" className="jump-latest" iconLeading={<ArrowDownIcon size={14} />} onClick={onClick}>Jump to latest</Button>;
 }
 
-export function MessageList({ items, turns = {}, busy = false, onRegenerate, questions, onAnswerQuestion }: { items: ChatItem[]; turns?: TurnsState; busy?: boolean; onRegenerate?: (text: string) => void; questions?: QState; onAnswerQuestion?: AnswerFn }) {
+export function MessageList({ items, turns = {}, busy = false, onRegenerate, questions, onAnswerQuestion }: { items: ChatItem[]; turns?: TurnsState; busy?: boolean; onRegenerate?: (message: ChatMsg) => void; questions?: QState; onAnswerQuestion?: AnswerFn }) {
   const box = useRef<HTMLDivElement>(null);
   const inner = useRef<HTMLDivElement>(null);
   const top = useRef<HTMLDivElement>(null);
@@ -181,7 +183,7 @@ export function MessageList({ items, turns = {}, busy = false, onRegenerate, que
   const [limit, setLimit] = useState(INITIAL_ROWS);
   const seen = useRef(new Set<string>());
   const mounted = useRef(false);
-  const regen = useCallback((t: string) => onRegenerate?.(t), [onRegenerate]);
+  const regen = useCallback((message: ChatMsg) => onRegenerate?.(message), [onRegenerate]);
 
   const all = useMemo(() => groupRows(items, turns), [items, turns]);
   const { rows, hidden } = useMemo(() => windowRows(all, limit), [all, limit]);

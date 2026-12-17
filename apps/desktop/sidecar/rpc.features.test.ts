@@ -485,6 +485,24 @@ describe("artifacts", () => {
   });
 });
 
+it("projects stored text attachments as filenames and keeps only real message timestamps", async () => {
+  const stamp = 1780000000000;
+  const s = await setup({ agent: (_handlers, history) => async () => {
+    history.at(-1)!.createdAt = stamp;
+    return "Fixture reply";
+  } });
+  const text = "Attached file fixture.txt:\n```\nAttachment bytes must stay out of the reopened view\n```\n\nDescribe this";
+  await s.ok("chat.send", { text, submissionId: "fixture-echo" });
+  await until(() => evs(s, "chat.done").length === 1);
+  expect(evs(s, "chat.user")[0]).toMatchObject({ submissionId: "fixture-echo" });
+  const sessions = await s.ok("sessions.list");
+  const reopened = await s.ok("sessions.load", { id: sessions[0].id });
+  expect(reopened.messages[0]).toMatchObject({ role: "user", text: "Describe this", attachmentNames: ["fixture.txt"], createdAt: stamp });
+  expect(reopened.messages[1]).toMatchObject({ role: "model", text: "Fixture reply" });
+  expect(reopened.messages[1]).not.toHaveProperty("createdAt");
+  expect(JSON.stringify(reopened)).not.toContain("Attachment bytes must stay out");
+});
+
 describe("memory", () => {
   it("ties project-note saves to the reviewed workspace while retaining legacy requests", async () => {
     const s = await setup();

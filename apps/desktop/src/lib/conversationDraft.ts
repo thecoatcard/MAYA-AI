@@ -11,7 +11,11 @@ export function createConversationQueue() {
 export function composeAttachments(value: string, files: readonly { name: string; text: string }[], hasImage: boolean): string | null {
   const text = value.trim();
   if (!text && !files.length) return hasImage ? "" : null;
-  const parts = files.map(({ name, text }) => "Attached file " + name.replace(/[\r\n]/g, " ") + ":\n" + "\x60\x60\x60\n" + text + "\n\x60\x60\x60");
+  const parts = files.map(({ name, text }) => {
+    const longest = [...text.matchAll(/(?:^|\n)(`{3,})(?=\r?\n|$)/g)].reduce((len, match) => Math.max(len, match[1]!.length), 2);
+    const fence = "`".repeat(longest + 1);
+    return "Attached file " + name.replace(/[\r\n]/g, " ") + ":\n" + fence + "\n" + text + "\n" + fence;
+  });
   return [...parts, ...(text ? [text] : [])].join("\n\n");
 }
 

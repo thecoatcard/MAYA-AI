@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useFilePilotRecovery } from "./useFilePilotRecovery.js";
 import type { Transport } from "../transport.js";
-import type { ChatItem, FilePilotReceipt, ImageRef, Perm, Todo } from "../lib/types.js";
-import { toWire, type PendingImage } from "../lib/images.js";
+import type { ChatItem, ChatMsg, FilePilotReceipt, ImageRef, Perm, Todo } from "../lib/types.js";
+import { MAX_IMAGES, toWire, type PendingImage } from "../lib/images.js";
 import { attachmentCache } from "../lib/attachmentCache.js";
 import type { DesignPatch, Feedback } from "../lib/emailRevise.js";
 import { stopSpeaking } from "../lib/speech.js";
@@ -13,6 +13,21 @@ import { firstPending, useQuestions } from "./useQuestions.js";
 import { toUiError } from "../lib/errors.js";
 import { reduceTodos } from "../lib/todos.js";
 import { createDeltaBatcher, type DeltaBatcher } from "../lib/streaming.js";
+import { regenerationNeedsContext, splitAttachments } from "../lib/message.js";
+
+type TextSubmission = { id: string; revision: number; text: string; echo?: { mentions: ChatMsg["mentions"]; images: ImageRef[] } };
+type RestoredMsg = { role: "user" | "model"; text: string; images?: unknown; via?: "voice"; createdAt?: unknown; attachmentNames?: unknown };
+export function restoreChatMessage(m: RestoredMsg, id: string): ChatMsg {
+  const images = normalizeImages(m.images);
+  const raw = String(m.text);
+  const fromUser = m.role === "user" && m.via !== "voice";
+  const split = fromUser ? splitAttachments(raw) : { files: [], body: raw };
+  const names = Array.isArray(m.attachmentNames) ? m.attachmentNames.filter((n): n is string => typeof n === "string" && !!n && n.length <= 512 && !/[\u0000-\u001f\u007f/\\]/.test(n)).slice(0, 100) : [];
+  const attachmentNames = [...new Set([...names, ...split.files])];
+  const ts = typeof m.createdAt === "number" && Number.isFinite(m.createdAt) && m.createdAt > 0 ? m.createdAt : undefined;
+  return { kind: "msg", id, role: m.role, text: fromUser ? stripAttachments(split.body) : split.body, ...(m.via ? { via: m.via } : {}), ...(images.length ? { images } : {}),
+    ...(attachmentNames.length ? { attachmentNames } : {}), ...(ts !== undefined ? { ts } : {}) };
+}
 import { isDesktopCommand, isRetiredDesktopCommand, stripAttachments, RETIRED_FILE_UNDO_NOTICE } from "../lib/mentions.js";
 
 /** Backend image references ({id,name,mime,bytes}) -> UI refs; anything malformed is dropped. */
@@ -33,6 +48,13 @@ export function useChat(tp: Transport) {
   const voiceGroup = useRef(0);
   const conversationRevision = useRef(0);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  busyRef.current = busy;
+  const [stopping, setStopping] = useState(false);
+  const stoppingRef = useRef<symbol | null>(null);
+  const submission = useRef<TextSubmission | null>(null);
+  const replies = useRef(new Map<string, symbol>());
+  const [permissionDelivery, setPermissionDelivery] = useState<Record<string, "sending" | "uncertain">>({});
   const questions = useQuestions(tp);
   const answerQuestion = questions.answer;
   const resetQuestions = questions.reset;
@@ -40,7 +62,7 @@ export function useChat(tp: Transport) {
   const [sessionTitle, setSessionTitle] = useState<string | null>(null);
   const sessionRef = useRef<{ id: string | null; title: string | null }>({ id: null, title: null });
   sessionRef.current = { id: sessionId, title: sessionTitle };
-  const resetRef = useRef<(m?: { role: "user" | "model"; text: string; images?: unknown; via?: "voice" }[], id?: string | null, title?: string | null) => void>(() => {});
+  const resetRef = useRef<(m?: RestoredMsg[], id?: string | null, title?: string | null) => void>(() => {});
   const counter = useRef(0);
   const nid = () => `i${++counter.current}`;
 
@@ -112,30 +134,17 @@ export function useChat(tp: Transport) {
       case "todos": setTodos((prev) => reduceTodos(prev, d)); break;
       case "chat.filePilot.receipt": if (d && typeof d.id === "string" && typeof d.path === "string") setFilePilotReceipt({ id: d.id, path: d.path }); break;
       case "permission.request": if (d?.taskId) break; /* task approvals live on the Tasks page */ setPerms((p) => { const rest = p.filter((x) => !x.revised); return rest.some((x) => x.id === d.id) ? rest : [...rest, d]; }); break;
-      case "permission.cancel": setPerms((p) => p.filter((x) => x.id !== d.id || x.revised)); break;
+      case "permission.cancel":
+        replies.current.delete(d.id);
+        setPermissionDelivery((p) => { const next = { ...p }; delete next[d.id]; return next; });
+        setPerms((p) => p.filter((x) => x.id !== d.id || x.revised));
+        break;
       case "chat.user": {
-        // The backend echoes what was typed plus what each @ mention resolved to (attached, refused, missing...).
-        const mentions = Array.isArray(d?.mentions) ? d.mentions : [];
-        const images = normalizeImages(d?.images);
-        if (!mentions.length && !images.length) break;
-        setItems((p) => {
-          for (let i = p.length - 1; i >= 0; i--) {
-            const it = p[i]!;
-            if (it.kind === "msg" && it.role === "user") {
-              // the picture just sent is already in memory: hand its bytes to the thumbnail cache under the stored id (no fetch back) and drop the local URL
-              const merged = images.length ? images.map((im, k) => {
-                const local = it.images?.[k];
-                if (local?.localBlob) attachmentCache.seed(im.id!, local.localBlob);
-                else if (local?.localUrl) return { ...im, localUrl: local.localUrl };
-                if (local?.localUrl) URL.revokeObjectURL(local.localUrl);
-                return im;
-              }) : it.images;
-              const next = { ...it, ...(mentions.length && !it.mentions ? { mentions } : {}), ...(images.length ? { images: merged } : {}) };
-              return next.mentions === it.mentions && next.images === it.images ? p : [...p.slice(0, i), next, ...p.slice(i + 1)];
-            }
-          }
-          return [...p, { kind: "msg", id: nid(), role: "user", text: String(d?.text ?? ""), via: "text", ts: Date.now(), ...(mentions.length ? { mentions } : {}), ...(images.length ? { images } : {}) }];
-        });
+        // The sidecar echoes previews before its receipt. Buffer them against the exact pending turn.
+        const owned = submission.current;
+        if (!owned || owned.revision !== conversationRevision.current) break;
+        if (d?.submissionId !== undefined ? d.submissionId !== owned.id : d?.text !== owned.text) break; // compatible with older sidecars
+        owned.echo = { mentions: Array.isArray(d?.mentions) ? d.mentions : [], images: normalizeImages(d?.images).slice(0, MAX_IMAGES) };
         break;
       }
       case "notice":
@@ -157,6 +166,11 @@ export function useChat(tp: Transport) {
       case "session": setSessionId(d?.id ?? null); setSessionTitle(d?.title ?? null); break;
       case "sidecar.disconnected":
         batcher.current?.cancel();
+        stoppingRef.current = null;
+        setStopping(false);
+        replies.current.clear();
+        setPermissionDelivery({});
+        busyRef.current = false;
         setBusy(false);
         setPerms([]);
         resetQuestions();
@@ -165,6 +179,9 @@ export function useChat(tp: Transport) {
         setItems((p) => p.map((i) => (i.kind === "msg" && i.streaming ? { ...i, streaming: false } : i)));
         break;
       case "chat.done":
+        stoppingRef.current = null;
+        setStopping(false);
+        busyRef.current = false;
         setBusy(false);
         setPerms((p) => (p.some((x) => x.revised) ? p.filter((x) => !x.revised) : p));
         setItems((p) => p.map((i) => (i.kind === "msg" && i.streaming ? { ...i, streaming: false } : i)));
@@ -186,14 +203,23 @@ export function useChat(tp: Transport) {
   const pendingRef = useRef(pending);
   pendingRef.current = pending;
   const send = useCallback((text: string, opts: { thinking?: boolean; voice?: boolean; images?: PendingImage[] } = {}) => {
-    if (isRetiredDesktopCommand(text)) { notice(RETIRED_FILE_UNDO_NOTICE, "info"); return; }
+    if (isRetiredDesktopCommand(text)) { notice(RETIRED_FILE_UNDO_NOTICE, "info"); return Promise.resolve(false); }
     const q = pendingRef.current;
-    const pics = opts.voice ? [] : (opts.images ?? []);
-    if (q && q.req.allowFreeText && !q.sending && text.trim() && !pics.length) {
-      setItems((p) => [...p, { kind: "msg", id: nid(), role: "user", text, via: "text", ts: Date.now() }]);
-      answerQuestion(q.req.id, { text: text.trim() });
-      return;
+    const pics = opts.images ?? [];
+    if (q) {
+      if (q.sending) return Promise.resolve(false);
+      if (!q.req.allowFreeText) { notice("Use the question card to answer. Your draft was kept."); return Promise.resolve(false); }
+      if (pics.length || splitAttachments(text).files.length) { notice("That question accepts text only. Remove attachments before answering; your draft was kept."); return Promise.resolve(false); }
+      if (!text.trim()) return Promise.resolve(false);
+      const revision = conversationRevision.current;
+      return answerQuestion(q.req.id, { text: text.trim() }).then((confirmed) => {
+        if (!confirmed || revision !== conversationRevision.current) return false;
+        setItems((p) => [...p, { kind: "msg", id: nid(), role: "user", text, via: "text", isClarification: true, ts: Date.now() }]);
+        return true;
+      });
     }
+    if (opts.voice && pics.length) { notice("Pictures cannot be sent in Live Voice. Turn voice off or remove them first."); return Promise.resolve(false); }
+    if (submission.current || busyRef.current) return Promise.resolve(false);
     stopSpeaking();
     voiceGroup.current++;
     const builtin = isDesktopCommand(text); // /mode /clear /new: handled by the sidecar, no user bubble, no model turn
@@ -213,25 +239,79 @@ export function useChat(tp: Transport) {
         return false;
       });
     }
-    if (!builtin) setItems((p) => [...p, { kind: "msg", id: nid(), role: "user", text, via: "text", ts: Date.now(), ...(refs.length ? { images: refs } : {}) }]);
     setBusy(true);
-    const params: Record<string, unknown> = { text };
+    busyRef.current = true;
+    const id = nid();
+    const owned: TextSubmission = { id, revision: conversationRevision.current, text };
+    submission.current = owned;
+    const presented = splitAttachments(text);
+    if (!builtin) setItems((p) => [...p, {
+      kind: "msg", id, role: "user", text: presented.body, via: "text", pending: true, thinking: opts.thinking,
+      ...(presented.files.length ? { attachmentNames: presented.files } : {}), ...(refs.length ? { images: refs } : {}),
+    }]);
+    const params: Record<string, unknown> = { text, submissionId: id };
     if (opts.thinking) params.thinking = true;
     if (pics.length) params.images = toWire(pics);
-    tp.request("chat.send", params).catch((e) => { setBusy(false); notice(`Could not send: ${e?.message ?? e}`); });
+    const stillOurs = () => conversationRevision.current === owned.revision && submission.current === owned;
+    return tp.request("chat.send", params).then((receipt) => {
+      if (!stillOurs()) return false;
+      if (receipt?.ok !== true || receipt.command?.ok === false) throw new Error("The send was not confirmed.");
+      const echo = owned.echo;
+      const merged = echo?.images.length ? echo.images.map((image, index) => {
+        const local = refs[index];
+        if (local?.localBlob) attachmentCache.seed(image.id!, local.localBlob);
+        else if (local?.localUrl) return { ...image, localUrl: local.localUrl };
+        if (local?.localUrl) URL.revokeObjectURL(local.localUrl);
+        return image;
+      }) : refs;
+      const ts = Date.now();
+      setItems((p) => p.map((m) => m.kind === "msg" && m.id === id ? { ...m, pending: false, ts, replayable: true,
+        ...(echo?.mentions?.length ? { mentions: echo.mentions } : {}), ...(merged.length ? { images: merged } : {}) } : m));
+      return true;
+    }).catch((e) => {
+      if (stillOurs()) {
+        busyRef.current = false;
+        setBusy(false);
+        setItems((p) => p.filter((m) => m.id !== id));
+        notice(`Could not confirm the send: ${e?.message ?? e}. Your draft was kept. Check the conversation before retrying.`);
+      }
+      return false;
+    }).finally(() => { if (submission.current === owned) submission.current = null; });
   }, [tp, notice, answerQuestion]);
 
   const abort = useCallback(() => {
+    if (!busyRef.current || stoppingRef.current) return;
+    if (submission.current) { notice("The send is still being confirmed. Stop the reply once it starts."); return; }
     batcher.current?.flush();
-    tp.call("chat.abort");
-    setBusy(false);
-    setPerms((p) => p.filter((x) => !x.revised));
-    setItems((p) => p.map((i) => (i.kind === "msg" && i.streaming ? { ...i, streaming: false } : i)));
-  }, [tp]);
+    const token = Symbol();
+    stoppingRef.current = token;
+    setStopping(true);
+    void tp.request("chat.abort").then((r) => {
+      if (r?.ok !== true) throw new Error("The stop request was not confirmed.");
+      // Acknowledgment is not completion. Only chat.done/disconnect owns the terminal state.
+    }).catch(() => {
+      if (stoppingRef.current === token) {
+        stoppingRef.current = null;
+        setStopping(false);
+        notice("Could not confirm the stop request. The reply may still be running.");
+      }
+    });
+  }, [tp, notice]);
 
   const reply = useCallback((p: Perm, decision: string) => {
-    tp.call("permission.reply", decision === "allow-prefix" && p.prefix ? { id: p.id, decision, prefix: p.prefix } : { id: p.id, decision });
-    setPerms((x) => x.filter((y) => y.id !== p.id));
+    if (replies.current.has(p.id)) return;
+    const token = Symbol();
+    replies.current.set(p.id, token);
+    setPermissionDelivery((prev) => ({ ...prev, [p.id]: "sending" }));
+    const params = decision === "allow-prefix" && p.prefix ? { id: p.id, decision, prefix: p.prefix } : { id: p.id, decision };
+    void tp.request("permission.reply", params).then((receipt) => {
+      if (replies.current.get(p.id) !== token) return;
+      if (receipt?.ok !== true) throw new Error("The decision was not confirmed.");
+      setPerms((list) => list.filter((item) => item.id !== p.id));
+      setPermissionDelivery((prev) => { const next = { ...prev }; delete next[p.id]; return next; });
+    }).catch(() => {
+      if (replies.current.get(p.id) === token) setPermissionDelivery((prev) => ({ ...prev, [p.id]: "uncertain" }));
+    }).finally(() => { if (replies.current.get(p.id) === token) replies.current.delete(p.id); });
   }, [tp]);
 
   /** Instant, deterministic design preview. Resolves the new preview; rejects with the backend message. */
@@ -254,19 +334,33 @@ export function useChat(tp: Transport) {
     });
   }, []);
 
-  const reset = useCallback((messages: { role: "user" | "model"; text: string; images?: unknown; via?: "voice" }[] = [], id: string | null = null, title: string | null = null) => {
+  const reset = useCallback((messages: RestoredMsg[] = [], id: string | null = null, title: string | null = null) => {
     conversationRevision.current++;
     batcher.current?.cancel();
-    setItems(messages.map((m) => { const images = normalizeImages(m.images); return { kind: "msg", id: nid(), role: m.role === "user" ? "user" : "model", text: m.role === "user" && m.via !== "voice" ? stripAttachments(String(m.text)) : String(m.text), ...(m.via === "voice" ? { via: m.via } : {}), ...(images.length ? { images } : {}) }; }));
+    submission.current = null;
+    stoppingRef.current = null;
+    setStopping(false);
+    busyRef.current = false;
+    replies.current.clear();
+    setPermissionDelivery({});
+    setItems(messages.map((m) => restoreChatMessage(m, nid())));
     setPerms([]); setFilePilotReceipt(null); resetQuestions(); resetPlans(); setOutputs({}); planNoticed.current.clear(); setTodos([]); setTurns({}); known.current.clear(); setBusy(false); setSessionId(id); setSessionTitle(title);
   }, [resetQuestions, resetPlans]);
 
   resetRef.current = reset;
 
   /** Resend an earlier user message as a fresh turn. */
-  const regenerate = useCallback((text: string) => { if (text.trim()) send(text); }, [send]);
+  const regenerate = useCallback((message: ChatMsg) => {
+    if (busyRef.current || submission.current) { notice("Wait for the current reply before regenerating."); return; }
+    if (!message.replayable || message.pending || regenerationNeedsContext(message)) {
+      notice("The original context is not safe to replay automatically. Reattach any files or images and send the prompt again.");
+      return;
+    }
+    if (pendingRef.current) { notice("Answer the pending question before regenerating."); return; }
+    void send(message.text, { thinking: message.thinking });
+  }, [send, notice]);
 
   const firstUser = items.find((i) => i.kind === "msg" && i.role === "user");
   const title = sessionTitle || (firstUser?.kind === "msg" ? firstUser.text.replace(/\s+/g, " ").slice(0, 60) : "") || "New conversation";
-  return { items, turns, outputs, plans: plans.state, pendingPlan: plans.pending, replyPlan: plans.reply, perms, questions: questions.state, answerQuestion, pendingQuestion: pending, todos, busy, sessionId, title, send, regenerate, abort, reply, filePilotReceipt, filePilotRecovery, previewPerm, revisePerm, addTranscript, reset, notice, setBusy };
+  return { items, turns, outputs, plans: plans.state, pendingPlan: plans.pending, replyPlan: plans.reply, perms, permissionDelivery, questions: questions.state, answerQuestion, pendingQuestion: pending, todos, busy, stopping, sessionId, title, send, regenerate, abort, reply, filePilotReceipt, filePilotRecovery, previewPerm, revisePerm, addTranscript, reset, notice, setBusy };
 }

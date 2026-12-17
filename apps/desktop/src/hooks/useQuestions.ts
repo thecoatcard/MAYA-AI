@@ -115,21 +115,33 @@ export function visibleEntries(s: QState): QEntry[] {
 
 export function useQuestions(tp: Transport) {
   const [state, dispatch] = useReducer(reduceQuestions, EMPTY_QUESTIONS);
-  const inflight = useRef(new Set<string>());
+  const inflight = useRef(new Map<string, symbol>());
 
   useEffect(() => tp.onEvent((ev, d) => {
     if (ev === "question.request") { const req = normalizeRequest(d); if (req && !req.taskId) dispatch({ type: "request", req }); }
-    else if (ev === "question.cancel" && typeof d?.id === "string") dispatch({ type: "cancel", id: d.id });
+    else if (ev === "question.cancel" && typeof d?.id === "string") {
+      inflight.current.delete(d.id);
+      dispatch({ type: "cancel", id: d.id });
+    }
   }), [tp]);
 
   const answer = useCallback((id: string, a: QAnswer) => {
-    if (inflight.current.has(id)) return;
-    inflight.current.add(id);
+    if (inflight.current.has(id)) return Promise.resolve(false);
+    const token = Symbol(id);
+    inflight.current.set(id, token);
     dispatch({ type: "sending", id, answer: a });
-    tp.request("question.reply", { id, answer: a })
-      .then(() => dispatch({ type: "answered", id, answer: a }))
-      .catch((e) => dispatch({ type: "failed", id, message: String(e?.message ?? e ?? "request failed") }))
-      .finally(() => inflight.current.delete(id));
+    return tp.request("question.reply", { id, answer: a })
+      .then((reply) => {
+        if (inflight.current.get(id) !== token) return false;
+        if (reply?.ok !== true) throw new Error("The answer was not confirmed.");
+        dispatch({ type: "answered", id, answer: a });
+        return true;
+      })
+      .catch((e) => {
+        if (inflight.current.get(id) === token) dispatch({ type: "failed", id, message: String(e?.message ?? e ?? "request failed") });
+        return false;
+      })
+      .finally(() => { if (inflight.current.get(id) === token) inflight.current.delete(id); });
   }, [tp]);
 
   const reset = useCallback(() => { inflight.current.clear(); dispatch({ type: "reset" }); }, []);
