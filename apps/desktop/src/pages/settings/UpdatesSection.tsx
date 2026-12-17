@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Group } from "./ui.js";
 
 type UpdateStatus = {
@@ -22,18 +22,38 @@ export type UpdatesApi = {
 export function UpdatesSection() {
   const api = window.coatcard?.updates;
   const [status, setStatus] = useState<UpdateStatus | null>(null);
+  const statusGeneration = useRef(0);
+  const checkPending = useRef(false);
+  const [checking, setChecking] = useState(false);
+  const [checkError, setCheckError] = useState("");
   useEffect(() => {
     if (!api) return;
     let active = true;
     let receivedEvent = false;
-    const unsubscribeEvent = api.onStatus((next) => { receivedEvent = true; if (active) setStatus(next); });
+    const unsubscribeEvent = api.onStatus((next) => { receivedEvent = true; if (active) { statusGeneration.current++; setStatus(next); } });
     void api.get().then((next) => { if (active && !receivedEvent) setStatus(next); }).catch(() => { if (active && !receivedEvent) setStatus({ state: "error", version: "unknown", message: "Could not load update status." }); });
     return () => { active = false; unsubscribeEvent(); };
   }, [api]);
   const [installError, setInstallError] = useState("");
-  const state = status?.state ?? "unavailable";
+  const state = status?.state ?? (api ? "loading" : "unavailable");
+  const check = async () => {
+    if (!api || checkPending.current) return;
+    checkPending.current = true;
+    setChecking(true);
+    setCheckError("");
+    const generation = statusGeneration.current;
+    try {
+      const next = await api.check();
+      if (statusGeneration.current === generation) setStatus(next);
+    } catch {
+      if (statusGeneration.current === generation) setCheckError("Could not check for updates. Try again.");
+    } finally {
+      checkPending.current = false;
+      setChecking(false);
+    }
+  };
   const labels = {
-    idle: "Ready to check", checking: "Checking for updates…", downloading: "Downloading update",
+    loading: "Loading update status…", idle: "Ready to check", checking: "Checking for updates…", downloading: "Downloading update",
     installing: "Restart requested. Installing update.",
     ready: "Update ready to install", uptodate: "Maya AI is up to date",
     error: "Could not check for updates", unavailable: "Updates are available in the installed Windows app",
@@ -44,11 +64,12 @@ export function UpdatesSection() {
         <strong>{labels[state]}</strong>
         <p className="set-hint">Installed version {status?.version ?? "unavailable"}{status?.latest ? ` · Latest ${status.latest}` : ""}</p>
         {status?.checkedAt && <p className="set-hint">Last checked {new Date(status.checkedAt).toLocaleString()}</p>}
-        {state === "downloading" && <progress max={100} value={status?.percent ?? 0} aria-label="Update download progress" />}
+        {state === "downloading" && <progress max={100} value={typeof status?.percent === 'number' && Number.isFinite(status.percent) ? Math.max(0, Math.min(100, status.percent)) : undefined} aria-label="Update download progress" />}
         {status?.message && (state === "error" || state === "ready") && <p className="set-hint">{status.message}</p>}
+        {checkError && <p className="set-hint" role="alert">{checkError}</p>}
         {installError && <p className="set-hint" role="alert">{installError}</p>}
         <div className="set-actions">
-          <button className="btn small" disabled={!api || ["unavailable", "checking", "downloading", "ready", "installing"].includes(state)} onClick={() => void api?.check()}>Check for updates</button>
+          <button className="btn small" disabled={!api || checking || ["loading", "unavailable", "checking", "downloading", "ready", "installing"].includes(state)} onClick={() => void check()}>Check for updates</button>
           {state === "ready" && <button className="btn primary small" onClick={() => { setInstallError(""); void api?.install().catch(() => setInstallError("Could not request a restart. Save your work and try again.")); }}>Restart and install</button>}
         </div>
       </div>

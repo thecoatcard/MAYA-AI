@@ -7,7 +7,7 @@ import { Select } from "../ui/index.js";
 import { UpdatesSection } from "./settings/UpdatesSection.js";
 import { GeneralSection } from "./settings/GeneralSection.js";
 import { AppearanceSection } from "./settings/AppearanceSection.js";
-import { ConnectionsSection } from "./settings/ConnectionsSection.js";
+import { ConnectionsSection, type ModelDraft } from "./settings/ConnectionsSection.js";
 import { AboutSection, AgentsSection, DataSection, FilesSection, PrivacySection, ShortcutsSection } from "./settings/OtherSections.js";
 
 const BODY: Record<SettingsSectionId, () => React.ReactNode> = {
@@ -24,6 +24,7 @@ export function SettingsPage() {
   const wb = useWorkbench();
   const place = navPlace({ narrow: wb.narrow, sideBarShown: wb.sideBarShown });
   const body = useRef<HTMLDivElement>(null);
+  const modelDraft = useRef<ModelDraft>({});
   const first = useRef(true);
   // a different section starts at the top
   useEffect(() => { if (first.current) { first.current = false; return; } body.current?.closest<HTMLElement>(".page-body")?.scrollTo({ top: 0 }); }, [section]);
@@ -56,7 +57,7 @@ export function SettingsPage() {
         )}
         <div className="set-content" ref={body}>
           <header className="set-head"><h2 id="set-title">{sectionLabel(section)}</h2><p className="muted">{meta.blurb}</p></header>
-          <div className="set-body" role="region" aria-labelledby="set-title" data-section-body={section} key={section}>{BODY[section]()}</div>
+          <div className="set-body" role="region" aria-labelledby="set-title" data-section-body={section} key={section}>{section === 'connections' ? <ConnectionsSection modelDraft={modelDraft} /> : BODY[section]()}</div>
         </div>
        </div>
       </div>

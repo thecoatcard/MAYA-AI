@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import { useMotionPref } from "../../hooks/useMotion.js";
 import { MOTION_OPTIONS, setMotionPref } from "../../lib/motion.js";
 import { prefsStore, usePrefs } from "../../lib/workbench/prefs.js";
@@ -13,7 +14,16 @@ export function GeneralSection() {
   const { ws } = useApp();
   const wb = useWorkbench();
   const openGuide = useOpenStartupGuide();
-  const osReduced = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const getReducedMotion = () => typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const [osReduced, setOsReduced] = useState(getReducedMotion);
+  useEffect(() => {
+    if (typeof matchMedia !== "function") return;
+    const media = matchMedia("(prefers-reduced-motion: reduce)");
+    const update = () => setOsReduced(media.matches);
+    update();
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, []);
   return (
     <>
       <Group title="Startup">

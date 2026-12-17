@@ -108,7 +108,10 @@ const Feedback = ({ s, dirty }: { s: { err: string | null; ok: string | null }; 
 );
 
 /** A secret input: write-only. Typed text is held in memory only until it is saved. */
-function AiMagicCard({ d }: { d: Data }) {
+export type ModelDraft = { models?: string; decision?: string };
+export type ModelDraftSlot = { current: ModelDraft };
+
+function AiMagicCard({ d, modelDraft }: { d: Data; modelDraft?: ModelDraftSlot }) {
   const conn = d.conns.data?.find((c) => c.id === "aimagic");
   const stored = d.sec?.services.aimagic;
   const auth = useMemo(() => getAuthApi(), []);
@@ -123,7 +126,7 @@ function AiMagicCard({ d }: { d: Data }) {
   const [authBusy, setAuthBusy] = useState(false);
   const [authMsg, setAuthMsg] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
 
-  const [models, setModels] = useState(""), [live, setLive] = useState(""), [decision, setDecision] = useState("");
+  const [models, setModels] = useState(() => modelDraft?.current.models ?? ""), [live, setLive] = useState(""), [decision, setDecision] = useState(() => modelDraft?.current.decision ?? "");
   const modelBaseline = useRef({ models: "", live: "", decision: "" });
   const loaded = useRef(false);
   const [voiceSetup, setVoiceSetup] = useState<{ available: boolean; enrolled: boolean } | null>(null);
@@ -177,8 +180,10 @@ function AiMagicCard({ d }: { d: Data }) {
     loaded.current = true;
     const initial = { models: stored.models.join(", "), live: stored.liveModels.join(", "), decision: stored.decisionModel ?? "" };
     modelBaseline.current = initial;
-    setModels(initial.models); setLive(initial.live); setDecision(initial.decision);
-  }, [stored]);
+    setModels(modelDraft?.current.models ?? initial.models);
+    setLive(initial.live);
+    setDecision(modelDraft?.current.decision ?? initial.decision);
+  }, [stored, modelDraft]);
 
   const sendOtp = async (e: FormEvent) => {
     e.preventDefault();
@@ -238,6 +243,8 @@ function AiMagicCard({ d }: { d: Data }) {
     if (bad && !bad.ok) { saver.setErr(bad.error); return; }
     if (await saver.run((a) => a.set({ service: "aimagic", fields: { models: m.ok ? m.fields.list : null, liveModels: l.ok ? l.fields.list : null, decisionModel: dm.ok ? dm.fields.value : null } }), "Model settings saved.")) {
       modelBaseline.current = { models, live, decision };
+      if (modelDraft?.current.models === models) delete modelDraft.current.models;
+      if (modelDraft?.current.decision === decision) delete modelDraft.current.decision;
     }
   };
 
@@ -325,8 +332,8 @@ function AiMagicCard({ d }: { d: Data }) {
           <div className="set-conn-disclosure-body">
             <p className="set-hint">Leave blank to let AiMagic Backend pick the healthiest model automatically.</p>
             <form className="set-form" onSubmit={(e) => void saveModels(e)} aria-label="AiMagic models">
-              <Row label="Models" htmlFor="am-models" hint={`Optional comma-separated model names. Default: backend auto-routing${envModels?.models?.length ? ` (${envModels.models.join(", ")})` : ""}.`}><Input id="am-models" className="field" value={models} onChange={(e) => { saver.setErr(null); saver.setOk(null); setModels(e.target.value); }} placeholder="Leave empty for auto" /></Row>
-              <Row label="Decision model" htmlFor="am-dec" hint="Optional fast model for decision tool calls."><Input id="am-dec" className="field" value={decision} onChange={(e) => { saver.setErr(null); saver.setOk(null); setDecision(e.target.value); }} placeholder="Leave empty for auto" /></Row>
+              <Row label="Models" htmlFor="am-models" hint={`Optional comma-separated model names. Default: backend auto-routing${envModels?.models?.length ? ` (${envModels.models.join(", ")})` : ""}.`}><Input id="am-models" className="field" value={models} onChange={(e) => { saver.setErr(null); saver.setOk(null); if (modelDraft) modelDraft.current.models = e.target.value; setModels(e.target.value); }} placeholder="Leave empty for auto" /></Row>
+              <Row label="Decision model" htmlFor="am-dec" hint="Optional fast model for decision tool calls."><Input id="am-dec" className="field" value={decision} onChange={(e) => { saver.setErr(null); saver.setOk(null); if (modelDraft) modelDraft.current.decision = e.target.value; setDecision(e.target.value); }} placeholder="Leave empty for auto" /></Row>
               <div className="set-actions"><button type="submit" className="btn small" disabled={saver.busy}>Save models</button></div>
             </form>
             <Feedback s={saver} dirty={modelsDirty} />
@@ -339,11 +346,11 @@ function AiMagicCard({ d }: { d: Data }) {
 
 /* ---------------- Mail ---------------- */
 
-export function ConnectionsSection() {
+export function ConnectionsSection({ modelDraft }: { modelDraft?: ModelDraftSlot } = {}) {
   const d = useConnectionsData();
   return <>
     <ComposioSection />
     <RequestStatus r={d.conns} what="AiMagic account" />
-    {d.conns.data && <AiMagicCard d={d} />}
+    {d.conns.data && <AiMagicCard d={d} modelDraft={modelDraft} />}
   </>;
 }
