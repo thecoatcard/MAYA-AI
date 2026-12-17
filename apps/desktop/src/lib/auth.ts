@@ -19,12 +19,14 @@ export interface AuthSession {
   offline?: boolean;
 }
 
+export type LiveSetupReason = "sign-in" | "storage" | "unavailable" | "renewal-unknown" | "revoked" | "gateway-unavailable" | "check-failed";
+
 export interface LiveSetupStatus {
   enrollment?: "not_enrolled" | "enrolled" | "revoked" | "unavailable";
   available: boolean;
   enrolled: boolean;
   canReenroll?: boolean;
-  reason?: "sign-in" | "storage" | "unavailable" | "renewal-unknown" | "revoked";
+  reason?: LiveSetupReason;
   error?: string;
 }
 
@@ -36,7 +38,7 @@ export interface AuthApi {
   quota(): Promise<{ ok: boolean; quota?: AiMagicQuota; error?: string; code?: string }>;
   liveStatus?(): Promise<LiveSetupStatus>;
   liveEnroll?(): Promise<{ ok: boolean; error?: string; cancelled?: boolean }>;
-  livePrepare?(): Promise<{ ok: boolean; error?: string }>;
+  livePrepare?(): Promise<{ ok: boolean; reason?: LiveSetupReason | "not-enrolled"; error?: string }>;
   liveCancel?(): Promise<void>;
   onSessionChanged(cb: (session: AuthSession) => void): () => void;
 }

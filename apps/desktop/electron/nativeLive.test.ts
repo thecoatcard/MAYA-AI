@@ -297,3 +297,31 @@ it("does not treat generic auth rejection or temporary outages as revocation", a
   expect(s.vault.save).not.toHaveBeenCalled();
   expect(s.vault.clear).not.toHaveBeenCalled();
 });
+
+describe("missing local Live enrollment explains the actual prerequisite", () => {
+  const cases = [
+    [200, {available:true}, "not-enrolled"],
+    [200, {available:false}, "gateway-unavailable"],
+    [401, {}, "sign-in"],
+    [503, {}, "check-failed"],
+    [200, {}, "check-failed"],
+  ] as const;
+  it.each(cases)("distinguishes preflight %i %j before opening any voice session", async (code, body, reason) => {
+    const s = setup();
+    s.fetch.mockResolvedValueOnce(response({email})).mockResolvedValueOnce(response(body, code));
+    expect(await s.live.prepare()).toMatchObject({ok:false,reason});
+    expect(s.fetch.mock.calls.map(([url])=>url)).toEqual([origin+"/auth/me",origin+"/auth/v2/coatcard/live/availability"]);
+    expect(s.confirm).not.toHaveBeenCalled();
+    expect(s.vault.save).not.toHaveBeenCalled();
+    expect(s.deliver).not.toHaveBeenCalled();
+  });
+  it("does not treat a different account's installed device as ready or alter its saved record", async () => {
+    const other = {...saved,account:"other-fixture@example.test"};
+    const s = setup(other);
+    s.fetch.mockResolvedValueOnce(response({email})).mockResolvedValueOnce(response({available:true}));
+    expect(await s.live.prepare()).toMatchObject({ok:false,reason:"not-enrolled"});
+    expect(s.vault.load()).toEqual(other);
+    expect(s.vault.clear).not.toHaveBeenCalled();
+    expect(s.vault.save).not.toHaveBeenCalled();
+  });
+});

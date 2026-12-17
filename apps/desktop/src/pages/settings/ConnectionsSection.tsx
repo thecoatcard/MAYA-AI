@@ -338,6 +338,9 @@ function AiMagicCard({ d, modelDraft }: { d: Data; modelDraft?: ModelDraftSlot }
               </button>
             )}
           </div>
+          {auth?.liveStatus && <section aria-label="Live Voice setup" style={{ display: "grid", gap: 8, justifyItems: "start" }}>
+          <strong>Live Voice setup</strong>
+          {!voiceSetup && <span role="status" className="small muted">Checking this account and device for Live Voice.</span>}
           {canEnableVoice && voiceSetup && (
             <button type="button" className="btn small" disabled={authBusy || voicePending === voiceScope} onClick={() => void enableLive()}>{(voiceSetup.reason === "revoked" || voiceSetup.enrollment === "revoked") ? "Review and re-enroll Live Voice" : "Enable Live Voice"}</button>
           )}
@@ -346,12 +349,15 @@ function AiMagicCard({ d, modelDraft }: { d: Data; modelDraft?: ModelDraftSlot }
             : voiceSetup.reason === "storage" ? "Restore your system's secure credential storage, then check Live Voice again."
             : voiceSetup.reason === "renewal-unknown" ? "Live Voice renewal was not confirmed. Check your AiMagic devices before trying again."
             : (voiceSetup.reason === "revoked" || voiceSetup.enrollment === "revoked") ? "This device was revoked. Text Chat is still available."
+            : voiceSetup.reason === "gateway-unavailable" ? "AiMagic Backend is not allowing Live Voice for this account right now. If you manage the backend, check both Live and Coatcard Live settings, gateway readiness and a Live-capable provider credential."
+            : voiceSetup.reason === "check-failed" ? "Could not check availability with AiMagic Backend. Check your connection and try again."
             : !voiceSetup.available ? "Live Voice is unavailable. Text Chat is still available."
-            : voiceSetup.enrolled ? "Live Voice is enrolled on this device." : "Live Voice requires one-time device enrollment."}</span>}
+            : voiceSetup.enrolled ? "Live Voice is enrolled on this device." : "AiMagic Live is available. Enable it once for this account on this device; server settings alone do not enroll it."}</span>}
           {auth?.liveStatus && (!voiceSetup || !voiceSetup.available) && (
             <button type="button" className="btn small" disabled={authBusy || voicePending === voiceScope} onClick={() => void refreshVoiceSetup()}>Check Live Voice setup</button>
           )}
           {voiceMessage?.key === voiceScope && <Banner tone={voiceMessage.ok ? "info" : "error"}>{voiceMessage.text}</Banner>}
+          </section>}
           {quotaStale && <p role="status">{quota ? "Showing last known quota. Refresh quota to retry." : "Quota unavailable. Refresh quota to retry."}</p>}
           {quota && (
             <div style={{ display: "grid", gap: 5 }}>
@@ -421,8 +427,8 @@ function AiMagicCard({ d, modelDraft }: { d: Data; modelDraft?: ModelDraftSlot }
 export function ConnectionsSection({ modelDraft }: { modelDraft?: ModelDraftSlot } = {}) {
   const d = useConnectionsData();
   return <>
-    <ComposioSection />
     <RequestStatus r={d.conns} what="AiMagic account" />
-    {d.conns.data && <AiMagicCard d={d} modelDraft={modelDraft} />}
+    {(d.conns.data || getAuthApi()) && <AiMagicCard d={d} modelDraft={modelDraft} />}
+    <ComposioSection />
   </>;
 }

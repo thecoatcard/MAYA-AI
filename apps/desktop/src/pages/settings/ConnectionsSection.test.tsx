@@ -196,3 +196,14 @@ it("does not validate or write obsolete Live overrides when saving models", asyn
   await settle();
   expect(fixture.save).toHaveBeenCalledExactlyOnceWith({service:"aimagic",fields:{models:["fixture-model"],decisionModel:null}});
 });
+
+it("shows the hosted preflight blocker instead of enabling enrollment when the server says no", async () => {
+  fixture.status.mockResolvedValue(signedIn);
+  fixture.liveStatus.mockResolvedValue({available:false,enrolled:false,reason:"gateway-unavailable"});
+  await mount();
+  click("Check Live Voice setup");
+  await settle();
+  expect(render()).toContain("AiMagic Backend is not allowing Live Voice for this account");
+  expect(render()).not.toContain(">Enable Live Voice<");
+  expect(fixture.liveEnroll).not.toHaveBeenCalled();
+});

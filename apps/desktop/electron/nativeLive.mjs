@@ -5,7 +5,9 @@ import { gatewayFetch, normalizeBaseUrl } from "@coatcard/models/gateway-policy"
 
 export const LIVE_DISCLOSURE = "Enabling voice on this device may sign out another Coatcard installation.";
 const UNAVAILABLE = "AiMagic Live is not available for this account right now. Text Chat is still available.";
-const NEEDS_SETUP = "Enable AiMagic Live in Settings before using the microphone.";
+const NEEDS_SETUP = "AiMagic Live is available, but this device is not enrolled for the signed-in account. Open Settings and select Enable Live Voice.";
+const GATEWAY_BLOCKED = "AiMagic Backend is not allowing Live Voice for this account right now. Check Live Voice setup in Settings.";
+const CHECK_FAILED = "Could not check Live Voice availability. Check your connection and try again.";
 const SIGN_IN = "Sign in to AiMagic in Settings first.";
 const SECURE = "Secure credential storage is required to enable AiMagic Live.";
 const REVOKED = "This device was revoked. Review and re-enroll to use AiMagic Live again.";
@@ -98,9 +100,18 @@ export function nativeLiveController({ auth, vault, confirm, deliver, platform, 
     const session = { origin, token: env.AIMAGIC_TOKEN, account, epoch: sessionEpoch };
     return account && same(session) ? session : null;
   }
-  async function available(s) {
-    const response = await request(s.origin, "/auth/v2/coatcard/live/availability", s.token);
-    return response.ok && (await response.json()).available === true && same(s);
+  async function availability(s) {
+    try {
+      const response = await request(s.origin, "/auth/v2/coatcard/live/availability", s.token);
+      if (!same(s) || response.status === 401) return { ok: false, reason: "sign-in", error: SIGN_IN };
+      if (response.status === 403) return { ok: false, reason: "gateway-unavailable", error: GATEWAY_BLOCKED };
+      if (!response.ok) return { ok: false, reason: "check-failed", error: CHECK_FAILED };
+      const body = await response.json();
+      if (!same(s)) return { ok: false, reason: "sign-in", error: SIGN_IN };
+      if (body?.available === true) return { ok: true };
+      if (body?.available === false) return { ok: false, reason: "gateway-unavailable", error: GATEWAY_BLOCKED };
+      return { ok: false, reason: "check-failed", error: CHECK_FAILED };
+    } catch { return { ok: false, reason: "check-failed", error: CHECK_FAILED }; }
   }
   function nativeSession(body, account, installationId) {
     const id = body?.installation_id ?? installationId;
@@ -127,7 +138,8 @@ export function nativeLiveController({ auth, vault, confirm, deliver, platform, 
         if (!vault.available()) return { available: false, enrolled: false, reason: "storage", error: SECURE };
         const existing = vault.load();
         const own = existing?.account === session.account;
-        if (!(await available(session))) return { available: false, enrolled: false, enrollment: "unavailable", reason: "unavailable", error: UNAVAILABLE };
+        const eligible = await availability(session);
+        if (!eligible.ok) return { available: false, enrolled: false, enrollment: "unavailable", reason: eligible.reason, error: eligible.error };
         if (own && existing.rotationPending) return { available: false, enrolled: false, reason: "renewal-unknown", error: ROTATION_UNCONFIRMED };
         const liveStatus = own && existing.expiresAt > now() ? await nativeStatus(session, existing) : null;
         if (!same(session)) return { available: false, enrolled: false, reason: "sign-in", error: SIGN_IN };
@@ -142,9 +154,10 @@ export function nativeLiveController({ auth, vault, confirm, deliver, platform, 
     enroll: () => serial(async () => {
       try {
         const session = await context();
-        if (!session) return { ok: false, error: SIGN_IN };
-        if (!vault.available()) return { ok: false, error: SECURE };
-        if (!(await available(session))) return { ok: false, error: UNAVAILABLE };
+        if (!session) return { ok: false, reason: "sign-in", error: SIGN_IN };
+        if (!vault.available()) return { ok: false, reason: "storage", error: SECURE };
+        const eligible = await availability(session);
+        if (!eligible.ok) return eligible;
         const existing = vault.load();
         if (existing?.account === session.account) {
           if (existing.rotationPending) return { ok: false, error: ROTATION_UNCONFIRMED };
@@ -177,16 +190,20 @@ export function nativeLiveController({ auth, vault, confirm, deliver, platform, 
     prepare: () => serial(async () => {
       try {
         const session = await context();
-        if (!session) return { ok: false, error: SIGN_IN };
-        if (!vault.available()) return { ok: false, error: SECURE };
+        if (!session) return { ok: false, reason: "sign-in", error: SIGN_IN };
+        if (!vault.available()) return { ok: false, reason: "storage", error: SECURE };
         let device = vault.load();
-        if (device?.account !== session.account) return { ok: false, error: NEEDS_SETUP };
-        if (device.rotationPending) return { ok: false, error: ROTATION_UNCONFIRMED };
+        if (device?.account !== session.account) {
+          const eligible = await availability(session);
+          return eligible.ok ? { ok: false, reason: "not-enrolled", error: NEEDS_SETUP } : eligible;
+        }
+        if (device.rotationPending) return { ok: false, reason: "renewal-unknown", error: ROTATION_UNCONFIRMED };
         // Cover the ten-minute call plus setup using the 15-minute native token.
         const initialStatus = device.expiresAt <= now() + 11 * 60_000 ? "expired" : await nativeStatus(session, device);
-        if (initialStatus === "revoked" || revokedDevice === deviceKey(session, device)) return { ok: false, error: REVOKED };
+        if (initialStatus === "revoked" || revokedDevice === deviceKey(session, device)) return { ok: false, reason: "revoked", error: REVOKED };
         if (initialStatus === "expired") {
-          if (!(await available(session))) return { ok: false, error: UNAVAILABLE };
+          const eligible = await availability(session);
+          if (!eligible.ok) return eligible;
           try { vault.ensureWritable(); } catch { return { ok: false, error: SECURE }; }
           if (!same(session)) return { ok: false, error: SIGN_IN };
           // Keep the previous encrypted record but make it unusable before a request
@@ -203,7 +220,7 @@ export function nativeLiveController({ auth, vault, confirm, deliver, platform, 
               if (res.status === 401 && body?.error === "installation_revoked") {
                 vault.clear();
                 revokedAccount = accountKey(session);
-                return { ok: false, error: REVOKED };
+                return { ok: false, reason: "revoked", error: REVOKED };
               }
               return { ok: false, error: ROTATION_UNCONFIRMED };
             }
