@@ -50,7 +50,7 @@ it("clears previous Marketplace action scope on a failed new search and exposes 
   vi.stubGlobal("document", { visibilityState: "visible", addEventListener: vi.fn(), removeEventListener: vi.fn() });
   h.request.mockImplementation(async (method, fields) => {
     if (method === "composio.toolkits" && fields.search) throw new Error("offline fixture");
-    if (method === "composio.toolkits") return { items: [{slug:"fake-tool",name:"Fixture App",connected:false,isNoAuth:false}], cursor:"old-page" };
+    if (method === "composio.toolkits") return { items: [{slug:"fake-tool",name:"Fixture App",connected:false,isNoAuth:false,connectionState:"disconnected"}], cursor:"old-page" };
     if (method === "composio.connect") return { redirectUrl:"https://example.test/authorize" };
     return [];
   });
@@ -68,6 +68,27 @@ it("clears previous Marketplace action scope on a failed new search and exposes 
   expect(view).toContain("offline fixture");
   expect(view).not.toContain("Connect Fixture App");
   expect(view).not.toContain("Load more");
+});
+
+it("renders pending, unknown and no-auth without offering authorization or disconnect", async () => {
+  vi.stubGlobal("window", { setInterval: vi.fn(), clearInterval: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn() });
+  vi.stubGlobal("document", { visibilityState: "visible", addEventListener: vi.fn(), removeEventListener: vi.fn() });
+  h.request.mockImplementation(async (method) => method === "composio.toolkits" ? { items:[
+    {slug:"gmail",name:"Gmail",connected:false,isNoAuth:false,connectionState:"pending"},
+    {slug:"notion",name:"Notion",connected:false,isNoAuth:false},
+    {slug:"news",name:"News",connected:false,isNoAuth:true,connectionState:"no-auth"},
+    {slug:"github",name:"GitHub",connected:false,isNoAuth:false,connectionState:"disconnected"},
+  ] } : []);
+  tree(ComposioSection); h.effects.forEach(fn => fn()); await settle();
+  const view = text(ComposioSection);
+  expect(view).toContain("Authorization pending");
+  expect(view).toContain("Connection status unavailable");
+  expect(view).toContain("No account required");
+  expect(view).toContain('aria-label="Connect GitHub"');
+  expect(view).not.toMatch(/aria-label="(?:Connect|Disconnect) (?:Gmail|Notion|News)"/);
+  const group = find(tree(ComposioSection), n => n.props.items?.some((app: {slug: string}) => app.slug === "gmail"));
+  group.props.onConnect("gmail"); await settle();
+  expect(h.request.mock.calls.some(([method]) => method === "composio.connect" || method === "composio.disconnect")).toBe(false);
 });
 
 it("distinguishes pending installed updates, rejected check and indeterminate progress", async () => {

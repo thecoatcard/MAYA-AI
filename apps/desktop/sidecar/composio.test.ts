@@ -5,16 +5,21 @@ import { ModeController, Permissions } from "@coatcard/core";
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 
 describe("Composio sidecar", () => {
-  it("accepts only an exact authenticated toolkit row with explicit connection and auth flags", async () => {
+  it("requires explicit disconnected evidence for an exact toolkit; supports old known-connected rows", async () => {
     vi.stubEnv("AIMAGIC_TOKEN", "fixture-account-token");
     vi.stubEnv("AIMAGIC_BASE_URL", "");
     const fetcher = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(Response.json({ items: [{ slug: "gmail_other", connected: false, isNoAuth: false }] }))
       .mockResolvedValueOnce(Response.json({ items: [{ slug: "gmail", connected: false, isNoAuth: true }] }))
       .mockResolvedValueOnce(Response.json({ items: [{ slug: "gmail", connected: false, isNoAuth: false }] }))
-      .mockResolvedValueOnce(Response.json({ items: [{ slug: "gmail", connected: true, isNoAuth: false }] }));
+      .mockResolvedValueOnce(Response.json({ items: [{ slug: "gmail", connected: true, isNoAuth: false }] }))
+      .mockResolvedValueOnce(Response.json({ items: [{ slug: "gmail", connected: false, isNoAuth: false, connectionState: "pending" }] }))
+      .mockResolvedValueOnce(Response.json({ items: [{ slug: "gmail", connected: true, isNoAuth: false, connectionState: "unknown" }] }))
+      .mockResolvedValueOnce(Response.json({ items: [{ slug: "gmail", connectionState: "no-auth" }] }))
+      .mockResolvedValueOnce(Response.json({ items: [{ slug: "gmail", connectionState: "disconnected" }] }))
+      .mockResolvedValueOnce(Response.json({ items: [{ slug: "gmail", connectionState: "connected" }] }));
     vi.stubGlobal("fetch", fetcher);
-    for (const want of ["unknown", "unknown", "disconnected", "connected"]) {
+    for (const want of ["unknown", "unknown", "unknown", "connected", "unknown", "unknown", "unknown", "disconnected", "connected"]) {
       await expect(getComposioToolkitStatus("gmail")).resolves.toBe(want);
     }
     expect(fetcher.mock.calls.every(([url, init]) => String(url).endsWith("/v1/composio/toolkits?search=gmail") &&

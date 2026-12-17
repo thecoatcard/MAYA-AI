@@ -5,6 +5,21 @@ import { registerAuthIpc } from "./authIpc.mjs";
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 
 const origin = "https://aimagicbackend.onrender.com";
+const legacyCapabilities = () => Response.json({ statusCode: 404, error: "Not Found", message: "Route GET:/auth/capabilities not found" }, { status: 404 });
+const scopedCapabilities = () => Response.json({ otp: { coatcardScoped: true } });
+const codeSent = () => Response.json({ message: "Synthetic code delivered" });
+type Call = (name: string, data?: unknown) => unknown;
+/** Existing auth/session fixtures retain their original transport queues after a genuine simulated legacy issue call. */
+async function issueLegacy(call: Call, email = "fixture@example.test") {
+  const previous = globalThis.fetch;
+  const issue = vi.fn().mockResolvedValueOnce(legacyCapabilities()).mockResolvedValueOnce(codeSent());
+  vi.stubGlobal("fetch", issue);
+  try { expect(await call("auth_request_otp", { email })).toMatchObject({ ok: true }); }
+  finally { vi.stubGlobal("fetch", previous); }
+}
+function mockLegacyPreflight(fetch: (...args: any[]) => unknown) {
+  vi.stubGlobal("fetch", (url: string, ...rest: unknown[]) => url === origin + "/auth/capabilities" ? Promise.resolve(legacyCapabilities()) : fetch(url, ...rest));
+}
 function setup(env: Record<string, string> = {}, packaged = false) {
   const callbacks = new Map<string, (...a: any[]) => unknown>();
   vi.stubEnv("AIMAGIC_EMAIL", "");
@@ -21,7 +36,7 @@ describe("Electron auth gateway policy", () => {
   it("onboards with only an OTP and the secure vault, ignoring inherited session and origin", async () => {
     vi.stubEnv("AIMAGIC_TOKEN", "inherited-fixture-token");
     vi.stubEnv("AIMAGIC_BASE_URL", "https://example.invalid");
-    const fetch = vi.fn().mockResolvedValueOnce(Response.json({ message: "Code sent" }))
+    const fetch = vi.fn().mockResolvedValueOnce(legacyCapabilities()).mockResolvedValueOnce(Response.json({ message: "Code sent" }))
       .mockResolvedValueOnce(Response.json({ token: "vault-verified-session" }))
       .mockResolvedValueOnce(Response.json({ email: "fixture@example.test" }))
       .mockResolvedValueOnce(Response.json({ plan: "free" }));
@@ -31,8 +46,8 @@ describe("Electron auth gateway policy", () => {
     expect(fetch).not.toHaveBeenCalled();
     expect(await call("auth_request_otp", { email: "fixture@example.test" })).toMatchObject({ ok: true });
     expect(await call("auth_verify_otp", { email: "fixture@example.test", otp: "123456" })).toMatchObject({ ok: true, session: { authenticated: true, email: "fixture@example.test" } });
-    expect(fetch.mock.calls.map(([url]) => url)).toEqual(["/auth/login", "/auth/verify", "/v1/users/me", "/v1/quota"].map(route => origin + route));
-    expect(fetch.mock.calls.map(([, options]) => new Headers(options.headers).get("authorization"))).toEqual([null, null, "Bearer vault-verified-session", "Bearer vault-verified-session"]);
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual(["/auth/capabilities", "/auth/login", "/auth/verify", "/v1/users/me", "/v1/quota"].map(route => origin + route));
+    expect(fetch.mock.calls.map(([, options]) => new Headers(options.headers).get("authorization"))).toEqual([null, null, null, "Bearer vault-verified-session", "Bearer vault-verified-session"]);
     expect(store.set).toHaveBeenCalledWith("aimagic", { token: "vault-verified-session", email: "fixture@example.test", baseUrl: origin });
   });
   it("does not send email or OTP to an unapproved origin", async () => {
@@ -56,6 +71,7 @@ describe("Electron auth gateway policy", () => {
     const fetch = vi.fn().mockResolvedValue(new Response(null, { status: 307, headers: { Location: "https://example.test" } }));
     vi.stubGlobal("fetch", fetch);
     const { call, store } = setup();
+    await issueLegacy(call);
     expect(await call("auth_verify_otp", { email: "fixture@example.test", otp: "123456", baseUrl: origin })).toMatchObject({ ok: false });
     expect(fetch).toHaveBeenCalledOnce();
     expect(fetch).toHaveBeenCalledWith(origin + "/auth/verify", expect.objectContaining({ redirect: "error" }));
@@ -78,6 +94,7 @@ describe("legacy AiMagic session contracts", () => {
     vi.stubGlobal("fetch", fetch);
     const { call, notifySession } = setup({ AIMAGIC_TOKEN: "old-fixture-token", AIMAGIC_EMAIL: "old@example.test" });
     const old = call("auth_status");
+    await issueLegacy(call, "new@example.test");
     expect(await call("auth_verify_otp", { email: "new@example.test", otp: "123456" })).toMatchObject({ ok: true });
     if (kind === "success") resolveProfile(Response.json({ email: "old@example.test" }));
     else rejectProfile(new Error("old profile failed"));
@@ -116,6 +133,7 @@ describe("legacy AiMagic session contracts", () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(Response.json({ token: "new-fixture-token" }))
       .mockResolvedValueOnce(Response.json({}, { status: 503 })).mockResolvedValueOnce(Response.json({}, { status: 503 })));
     const { call, store, notifySession } = setup();
+    await issueLegacy(call);
     expect(await call("auth_verify_otp", { email: "fixture@example.test", otp: "123456" }))
       .toMatchObject({ ok: false, code: "SESSION_UNAVAILABLE", session: { authenticated: false, offline: true } });
     expect(store.set).toHaveBeenCalledOnce();
@@ -150,6 +168,7 @@ describe("legacy AiMagic session contracts", () => {
     vi.stubGlobal("fetch", fetch);
     const { call, store, apply } = setup();
     apply.mockRejectedValueOnce(Error("sidecar fixture"));
+    await issueLegacy(call);
     expect(await call("auth_verify_otp", { email: "fixture@example.test", otp: "123456" }))
       .toMatchObject({ ok: true, session: { authenticated: true, verification: "verified", sidecarSync: "pending" } });
     expect(await call("auth_status")).toMatchObject({ authenticated: true, sidecarSync: "ready" });
@@ -178,6 +197,7 @@ describe("legacy AiMagic session contracts", () => {
       .mockRejectedValueOnce(new Error("fixture quota offline"));
     vi.stubGlobal("fetch", fetch);
     const { call, notifySession } = setup();
+    await issueLegacy(call);
     expect(await call("auth_verify_otp", { email: "fixture@example.test", otp: "123456" }))
       .toMatchObject({ ok: false, code: "UNAUTHORIZED" });
     expect(notifySession).toHaveBeenCalledTimes(2);
@@ -193,6 +213,7 @@ describe("legacy AiMagic session contracts", () => {
     vi.stubGlobal("fetch", fetch);
     const { call, store, notifySession } = setup({ AIMAGIC_TOKEN: "old-fixture-token" });
     const old = call("auth_quota");
+    await issueLegacy(call, "new@example.test");
     expect(await call("auth_verify_otp", { email: "new@example.test", otp: "123456" })).toMatchObject({ ok: true });
     finishOld(Response.json({ code: "UNAUTHORIZED" }, { status: 401 }));
     expect(await old).toMatchObject({ code: "STALE_SESSION" });
@@ -203,6 +224,7 @@ describe("legacy AiMagic session contracts", () => {
   it("surfaces an invalid OTP without clearing the current session", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ code: "OTP_INVALID", error: "Invalid verification code." }, { status: 401 })));
     const { call, store } = setup({ AIMAGIC_TOKEN: "fixture-token" });
+    await issueLegacy(call);
     expect(await call("auth_verify_otp", { email: "fixture@example.test", otp: "123456" }))
       .toMatchObject({ ok: false, code: "OTP_INVALID", error: "Invalid verification code." });
     expect(store.set).not.toHaveBeenCalled();
@@ -256,7 +278,7 @@ describe("5B auth status and code delivery", () => {
     const fetch = vi.fn().mockResolvedValueOnce(new Response("<html>fixture</html>"))
       .mockResolvedValueOnce(Response.json({ message: 32 }))
       .mockResolvedValueOnce(Response.json({ message: "Synthetic delivery confirmed" }));
-    vi.stubGlobal("fetch", fetch);
+    mockLegacyPreflight(fetch);
     const { call } = setup();
     expect(await call("auth_request_otp", form)).toMatchObject({ ok: false, code: "OTP_DELIVERY_UNCONFIRMED" });
     expect(await call("auth_request_otp", form)).toMatchObject({ ok: false, code: "OTP_DELIVERY_UNCONFIRMED" });
@@ -265,7 +287,7 @@ describe("5B auth status and code delivery", () => {
   it("exposes normalized delta/date retry timings and omits missing or invalid headers", async () => {
     const until = new Date(Math.ceil(Date.now() / 1000) * 1000 + 60000);
     const fake = (value?: string) => Response.json({}, {status: 429, headers: value ? {"Retry-After": value} : {}});
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(fake("30")).mockResolvedValueOnce(fake(until.toUTCString()))
+    mockLegacyPreflight(vi.fn().mockResolvedValueOnce(fake("30")).mockResolvedValueOnce(fake(until.toUTCString()))
       .mockResolvedValueOnce(fake()).mockResolvedValueOnce(fake("12h")));
     const { call } = setup();
     const before = Date.now();
@@ -277,5 +299,107 @@ describe("5B auth status and code delivery", () => {
     expect(await call("auth_request_otp", form)).toMatchObject({ ok: false, retryAt: until.valueOf() });
     expect(await call("auth_request_otp", form)).not.toHaveProperty("retryAt");
     expect(await call("auth_request_otp", form)).not.toHaveProperty("retryAt");
+  });
+});
+
+describe("LA12 negotiated OTP scope", () => {
+  const email = "Fixture@example.test";
+  const otp = "123456";
+  const ack = () => Response.json({ message: "Synthetic code delivered", session_client: "coatcard" });
+  const parseBody = (init: {body?: string}) => JSON.parse(init.body ?? "{}") as Record<string, unknown>;
+  it("checks the approved passive route and pins the dedicated scope through both receipts", async () => {
+    const fetch = vi.fn().mockResolvedValueOnce(scopedCapabilities()).mockResolvedValueOnce(ack())
+      .mockResolvedValueOnce(Response.json({ token: "new-fixture-token", session_client: "coatcard" }))
+      .mockResolvedValueOnce(Response.json({ email: email.toLowerCase() }))
+      .mockResolvedValueOnce(Response.json({ plan:"free", used_today:0, limit:5, remaining:5, reset_in_seconds:0 }));
+    vi.stubGlobal("fetch", fetch);
+    const {call, store} = setup();
+    expect(await call("auth_request_otp", {email})).toMatchObject({ok:true,email});
+    expect(await call("auth_verify_otp", {email:email.toLowerCase(),otp})).toMatchObject({ok:true,session:{authenticated:true}});
+    expect(fetch.mock.calls.map(([url])=>url)).toEqual(
+      ["/auth/capabilities","/auth/login","/auth/verify","/v1/users/me","/v1/quota"].map(path=>origin+path)
+    );
+    expect(fetch.mock.calls[0][1]).toMatchObject({method:"GET",redirect:"error"});
+    expect(parseBody(fetch.mock.calls[0][1])).toEqual({});
+    expect(parseBody(fetch.mock.calls[1][1])).toEqual({email,client:"coatcard"});
+    expect(parseBody(fetch.mock.calls[2][1])).toEqual({email,otp,client:"coatcard"});
+    expect(store.set).toHaveBeenCalledOnce();
+  });
+
+  it("uses the legacy protocol only on the exact legacy route signature", async () => {
+    const fetch = vi.fn().mockResolvedValueOnce(legacyCapabilities()).mockResolvedValueOnce(codeSent())
+      .mockResolvedValueOnce(Response.json({token:"legacy-fixture-token"}))
+      .mockResolvedValueOnce(Response.json({email}))
+      .mockResolvedValueOnce(Response.json({plan:"free"}));
+    vi.stubGlobal("fetch",fetch);
+    const {call}=setup();
+    expect(await call("auth_request_otp",{email})).toMatchObject({ok:true});
+    expect(await call("auth_verify_otp",{email,otp})).toMatchObject({ok:true});
+    expect(parseBody(fetch.mock.calls[1][1])).toEqual({email});
+    expect(parseBody(fetch.mock.calls[2][1])).toEqual({email,otp});
+  });
+
+  it.each([
+    () => Response.json({}, {status:503}),
+    () => new Response("<html>Router fixture</html>",{status:404}),
+    () => Response.json({statusCode:404,error:"Not Found",message:"Another route not found"},{status:404}),
+    () => Response.json({otp:{coatcardScoped:"true"}}),
+    () => { throw new Error("synthetic network failure"); },
+  ])("never sends an OTP when capability is ambiguous (case %#)",async fixture=>{
+    const fetch=vi.fn(async()=>fixture());vi.stubGlobal("fetch",fetch);
+    const {call}=setup();
+    expect(await call("auth_request_otp",{email})).toMatchObject({ok:false,code:"OTP_PROTOCOL_UNAVAILABLE"});
+    expect(await call("auth_verify_otp",{email,otp})).toMatchObject({ok:false,code:"OTP_REQUEST_REQUIRED"});
+    expect(fetch.mock.calls).toHaveLength(1);
+  });
+
+  it("rejects a missing dedicated login receipt without retrying legacy or allowing verify",async()=>{
+    const fetch=vi.fn().mockResolvedValueOnce(scopedCapabilities()).mockResolvedValueOnce(codeSent());
+    vi.stubGlobal("fetch",fetch);
+    const {call}=setup();
+    expect(await call("auth_request_otp",{email})).toMatchObject({ok:false,code:"OTP_DELIVERY_UNCONFIRMED"});
+    expect(await call("auth_verify_otp",{email,otp})).toMatchObject({ok:false,code:"OTP_REQUEST_REQUIRED"});
+    expect(fetch.mock.calls.map(([url])=>url)).toEqual([origin+"/auth/capabilities",origin+"/auth/login"]);
+  });
+
+  it("rejects a mismatched verify receipt and never saves or silently re-verifies", async () => {
+    const fetch=vi.fn().mockResolvedValueOnce(scopedCapabilities()).mockResolvedValueOnce(ack())
+      .mockResolvedValueOnce(Response.json({token:"fixture-wrong-scope",session_client:"flow"}));
+    vi.stubGlobal("fetch",fetch);
+    const {call,store}=setup();
+    expect(await call("auth_request_otp",{email})).toMatchObject({ok:true});
+    expect(await call("auth_verify_otp",{email,otp})).toMatchObject({ok:false,code:"OTP_VERIFY_UNCONFIRMED"});
+    expect(await call("auth_verify_otp",{email,otp})).toMatchObject({ok:false,code:"OTP_REQUEST_REQUIRED"});
+    expect(fetch.mock.calls.map(([url])=>url)).toEqual([origin+"/auth/capabilities",origin+"/auth/login",origin+"/auth/verify"]);
+    expect(store.set).not.toHaveBeenCalled();
+  });
+
+  it("fences a valid issue receipt to its email, origin and current signed-in identity",async()=>{
+    const env={AIMAGIC_TOKEN:"current-synthetic-session",AIMAGIC_EMAIL:"first@example.test"};
+    const fetch=vi.fn().mockResolvedValueOnce(scopedCapabilities()).mockResolvedValueOnce(ack());
+    vi.stubGlobal("fetch",fetch);
+    const {call}=setup(env);
+    expect(await call("auth_request_otp",{email})).toMatchObject({ok:true});
+    expect(await call("auth_verify_otp",{email:"other@example.test",otp})).toMatchObject({ok:false,code:"OTP_REQUEST_REQUIRED"});
+    expect(await call("auth_verify_otp",{email,otp,baseUrl:"https://other.example.test"})).toMatchObject({ok:false});
+    env.AIMAGIC_EMAIL="second@example.test";
+    expect(await call("auth_verify_otp",{email,otp})).toMatchObject({ok:false,code:"OTP_REQUEST_REQUIRED"});
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["send","verify"])("does not replay or switch protocol after a lost %s response",async stage=>{
+    const fetch=vi.fn().mockResolvedValueOnce(scopedCapabilities());
+    if(stage==="verify") fetch.mockResolvedValueOnce(ack());
+    fetch.mockRejectedValueOnce(new Error("lost synthetic response"));
+    vi.stubGlobal("fetch",fetch);
+    const {call,store}=setup();
+    if(stage==="send") expect(await call("auth_request_otp",{email})).toMatchObject({ok:false,code:"OTP_DELIVERY_UNCONFIRMED"});
+    else {
+      expect(await call("auth_request_otp",{email})).toMatchObject({ok:true});
+      expect(await call("auth_verify_otp",{email,otp})).toMatchObject({ok:false,code:"OTP_VERIFY_UNCONFIRMED"});
+    }
+    expect(await call("auth_verify_otp",{email,otp})).toMatchObject({ok:false,code:"OTP_REQUEST_REQUIRED"});
+    expect(fetch).toHaveBeenCalledTimes(stage==="send" ? 2 : 3);
+    expect(store.set).not.toHaveBeenCalled();
   });
 });

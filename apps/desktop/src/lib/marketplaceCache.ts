@@ -1,6 +1,16 @@
 import type { Transport } from "../transport.js";
 
-export interface Toolkit { slug: string; name: string; logo?: string; connected: boolean; isNoAuth: boolean }
+export type ToolkitConnectionState = "connected" | "disconnected" | "pending" | "unknown" | "no-auth";
+export interface Toolkit { slug: string; name: string; logo?: string; connected: boolean; isNoAuth: boolean; connectionState?: ToolkitConnectionState }
+
+/** Prefer explicit server state. Older false catalog values never prove disconnection. */
+export function toolkitConnectionState(item: Toolkit): ToolkitConnectionState {
+  switch (item.connectionState) {
+    case "connected": case "disconnected": case "pending": case "unknown": case "no-auth": return item.connectionState;
+    case undefined: return item.connected === true && item.isNoAuth === false ? "connected" : "unknown";
+    default: return "unknown";
+  }
+}
 interface Page { items: Toolkit[]; cursor: string | null }
 export interface ReviewedAction { tool: string; version: string; trusted: boolean }
 
@@ -13,8 +23,8 @@ export const MARKETPLACE_SYNC_MS = 120_000;
 const MAX_QUERIES = 8;
 
 export function groupToolkits(items: readonly Toolkit[]) {
-  const groups: [Toolkit[], Toolkit[], Toolkit[]] = [[], [], []];
-  for (const item of items) groups[item.connected ? 0 : item.isNoAuth ? 2 : 1].push(item);
+  const groups: Record<ToolkitConnectionState, Toolkit[]> = { connected: [], disconnected: [], pending: [], unknown: [], "no-auth": [] };
+  for (const item of items) groups[toolkitConnectionState(item)].push(item);
   return groups;
 }
 
@@ -83,7 +93,7 @@ export function createMarketplace(tp: Pick<Transport, "request">, now = Date.now
         next = response.cursor && !seen.has(response.cursor) ? response.cursor : null;
         if (!next) break;
       }
-      if (authorization && (now() >= authorization.expires || items.some((app) => app.slug === authorization?.slug && app.connected))) authorization = null;
+      if (authorization && (now() >= authorization.expires || items.some((app) => app.slug === authorization?.slug && toolkitConnectionState(app) === "connected"))) authorization = null;
       remember(key, { items, cursor: next, pages, attempted: now(), pending: false, error: "" });
     }).catch((e: unknown) => {
       if (epoch !== requestEpoch) return;
@@ -125,7 +135,7 @@ export function createMarketplace(tp: Pick<Transport, "request">, now = Date.now
       requests.clear();
       if (authorization?.slug === slug) authorization = null;
       for (const [key, entry] of cache) {
-        cache.set(key, { ...entry, attempted: null, pending: false, items: entry.items.map((item) => item.slug === slug ? { ...item, connected: false } : item) });
+        cache.set(key, { ...entry, attempted: null, pending: false, items: entry.items.map((item) => item.slug === slug ? { ...item, connected: false, connectionState: "disconnected" } : item) });
       }
       publish();
     },

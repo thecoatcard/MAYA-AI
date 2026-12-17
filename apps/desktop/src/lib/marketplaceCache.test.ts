@@ -22,7 +22,12 @@ function setup() {
 
 describe("Marketplace cache", () => {
   it("puts connected apps first and separates available apps from apps that need no account", () => {
-    expect(groupToolkits([news, github, slack])).toEqual([[slack], [github], [news]]);
+    const noAuth = { ...news, connectionState: "no-auth" as const };
+    const disconnected = { ...github, connectionState: "disconnected" as const };
+    const pending = { ...slack, connectionState: "pending" as const };
+    expect(groupToolkits([noAuth, github, slack, disconnected, pending, news])).toEqual({
+      "no-auth": [noAuth], unknown: [github, news], connected: [slack], disconnected: [disconnected], pending: [pending],
+    });
   });
 
   it("reuses search and its rows across unsubscribe/remount without refetching a fresh query", async () => {
@@ -107,7 +112,7 @@ describe("Marketplace cache", () => {
     store.disconnectResult(slack.slug);
     old.resolve(page([slack]));
     await refresh;
-    expect(store.getSnapshot().result.items).toEqual([{ ...slack, connected: false }]);
+    expect(store.getSnapshot().result.items).toEqual([{ ...slack, connected: false, connectionState: "disconnected" }]);
   });
 
   it("expires an unfinished OAuth reminder even when the background request fails", async () => {

@@ -1,6 +1,6 @@
 import { useContext, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useTransport } from "../../hooks/useTransport.js";
-import { createMarketplace, groupToolkits, type Marketplace, type Toolkit } from "../../lib/marketplaceCache.js";
+import { createMarketplace, groupToolkits, toolkitConnectionState, type Marketplace, type Toolkit } from "../../lib/marketplaceCache.js";
 import { MarketplaceContext } from "../../workbench/appContext.js";
 import { beginComposioAuthorization } from "./composioMigration.js";
 import { Group } from "./ui.js";
@@ -28,8 +28,8 @@ function ToolkitGroup({ title, items, label, empty, busy, remote, onConnect, onD
         <header className="set-conn-head">
           <ToolkitLogo slug={item.slug} name={item.name} remote={remote} />
           <div className="grow"><h5 className="set-conn-title">{item.name}</h5><span className="muted small">{label}</span></div>
-          {!item.connected && !item.isNoAuth && <button type="button" className="btn small" disabled={busy} aria-label={"Connect " + item.name} onClick={() => onConnect(item.slug)}>Connect</button>}
-          {item.connected && <button type="button" className="btn small" disabled={busy} aria-label={"Disconnect " + item.name} onClick={() => onDisconnect(item.slug)}>Disconnect</button>}
+          {toolkitConnectionState(item) === "disconnected" && <button type="button" className="btn small" disabled={busy} aria-label={"Connect " + item.name} onClick={() => onConnect(item.slug)}>Connect</button>}
+          {toolkitConnectionState(item) === "connected" && <button type="button" className="btn small" disabled={busy} aria-label={"Disconnect " + item.name} onClick={() => onDisconnect(item.slug)}>Disconnect</button>}
         </header>
       </article>)}
     </div>}
@@ -49,7 +49,7 @@ export function ComposioSection() {
   const activeHandoff = handoff?.owner === cache && handoff.version === version && authorization?.slug === handoff.slug ? handoff : null;
   const currentAction = action?.owner === cache && action.version === version ? action : null;
   const actionBusy = currentAction?.pending ?? false;
-  const [connected, available, noAccount] = groupToolkits(result.items);
+  const { connected, disconnected, pending, unknown, "no-auth": noAccount } = groupToolkits(result.items);
 
   useEffect(() => {
     const sync = (focus = false) => {
@@ -83,7 +83,9 @@ export function ComposioSection() {
     finally { if (isCurrent()) setAction({ owner: cache, version: start, pending: false, error }); }
   };
   const connect = (slug: string) => run(async (isCurrent) => {
-    const name = result.items.find(item => item.slug === slug)?.name ?? slug;
+    const target = cache.getSnapshot().result.items.find(item => item.slug === slug);
+    if (!target || toolkitConnectionState(target) !== "disconnected" || cache.getSnapshot().authorization?.slug === slug) return;
+    const name = target.name;
     await beginComposioAuthorization(transport, slug, async (url) => {
       if (!isCurrent()) return;
       cache.startAuthorization(slug);
@@ -93,7 +95,9 @@ export function ComposioSection() {
     });
   }, "Could not start connection.");
   const disconnect = (slug: string) => {
-    const name = result.items.find(item => item.slug === slug)?.name ?? slug;
+    const target = cache.getSnapshot().result.items.find(item => item.slug === slug);
+    if (!target || toolkitConnectionState(target) !== "connected") return;
+    const name = target.name;
     if (!window.confirm("Disconnect " + name + " from Composio?")) return;
     void run(async (isCurrent) => {
       await transport.request("composio.disconnect", { toolkit: slug });
@@ -120,7 +124,9 @@ export function ComposioSection() {
     {result.pending && !hasResults && <p role="status" className="set-hint">Loading apps.</p>}
     {hasResults && <>
       <ToolkitGroup title="Connected apps" items={connected} label="Connected" empty={query ? "No connected apps match this search." : "No connected apps in these results."} {...groupProps} />
-      {available.length > 0 && <ToolkitGroup title="Available apps" items={available} label="Not connected" {...groupProps} />}
+      {disconnected.length > 0 && <ToolkitGroup title="Available apps" items={disconnected} label="Not connected" {...groupProps} />}
+      {pending.length > 0 && <ToolkitGroup title="Authorization pending" items={pending} label="Waiting for connection confirmation" {...groupProps} />}
+      {unknown.length > 0 && <ToolkitGroup title="Connection status unavailable" items={unknown} label="Refresh connections to check again" {...groupProps} />}
       {noAccount.length > 0 && <ToolkitGroup title="No account required" items={noAccount} label="Ready to use" {...groupProps} />}
       {!result.items.length && <p className="set-hint">No apps found.</p>}
     </>}

@@ -72,8 +72,11 @@ export async function getComposioToolkitStatus(toolkit: ConnectorToolkit, signal
     const result = await composioRequest(`toolkits?search=${toolkit}`, undefined, signal);
     if (signal?.aborted || key !== account() || token !== process.env.AIMAGIC_TOKEN || !Array.isArray(result?.items)) return "unknown";
     const exact = result.items.filter((row: unknown) => !!row && typeof row === "object" && (row as { slug?: unknown }).slug === toolkit);
-    if (exact.length !== 1 || exact[0].isNoAuth !== false) return "unknown";
-    return exact[0].connected === true ? "connected" : exact[0].connected === false ? "disconnected" : "unknown";
+    if (exact.length !== 1) return "unknown";
+    const row = exact[0];
+    if (row.connectionState === "connected" || row.connectionState === "disconnected") return row.connectionState;
+    // No-auth, pending, unknown and malformed states never authorize a connection prompt.
+    return row.connectionState === undefined && row.connected === true && row.isNoAuth === false ? "connected" : "unknown";
   } catch { return "unknown"; }
 }
 

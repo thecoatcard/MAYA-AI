@@ -40,6 +40,24 @@ function safeRetryAt(value) {
   return Number.isFinite(at) && at > now && at - now <= 86_400_000 ? at : undefined;
 }
 
+const CAPABILITY_PATH = "/auth/capabilities";
+const COATCARD_CLIENT = "coatcard";
+function otpProtocol({ status, ok, data }) {
+  if (ok && data?.otp?.coatcardScoped === true) return "coatcard";
+  // Compatibility is limited to the known legacy router response, never a proxy error, malformed response, or timeout.
+  if (status === 404 && data?.statusCode === 404 && data.error === "Not Found" &&
+      data.message === "Route GET:/auth/capabilities not found") return "legacy";
+  return null;
+}
+
+function matchingOtpReceipt(data, protocol) {
+  return protocol === "coatcard" ? data?.session_client === COATCARD_CLIENT : !Object.hasOwn(data ?? {}, "session_client");
+}
+
+const otpUnavailable = () => ({ ok: false, code: "OTP_PROTOCOL_UNAVAILABLE", error: "Could not confirm AiMagic sign-in compatibility. Check your connection and try again." });
+const otpRequired = () => ({ ok: false, code: "OTP_REQUEST_REQUIRED", error: "Request a new verification code for this email before trying again." });
+const otpBusy = () => ({ ok: false, code: "OTP_IN_PROGRESS", error: "A sign-in request is already in progress." });
+
 const counter = z.number().int().nonnegative();
 const quotaSchema = z.object({
   plan: z.string().trim().min(1),
@@ -77,6 +95,8 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession, p
   };
   let clearedEnvironmentToken;
   let revision = 0;
+  let issuedOtp = null;
+  let otpInFlight = false;
   let sidecarSync = "ready";
   async function syncSidecar() {
     sidecarSync = "pending";
@@ -112,6 +132,7 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession, p
       await store.set("aimagic", expired ? { token: null } : { token: null, email: null });
       if (!packaged) clearedEnvironmentToken = (process.env.AIMAGIC_TOKEN || "").trim();
       revision++;
+      issuedOtp = null;
       const extra = expired ? { expired: true, email } : {};
       const sync = syncSidecar();
       notifySession?.(signedOut(start.baseUrl, extra));
@@ -177,40 +198,77 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession, p
     guard(e);
     const parsed = emailSchema.safeParse(req);
     if (!parsed.success) return { ok: false, error: "Enter a valid email address." };
+    if (otpInFlight) return otpBusy();
+    const start = readAuthEnv();
+    otpInFlight = true;
+    let sent = false;
     try {
-      const baseUrl = normalizeBaseUrl(packaged ? DEFAULT_AIMAGIC_BASE_URL : parsed.data.baseUrl || readAuthEnv().baseUrl);
+      const baseUrl = normalizeBaseUrl(packaged ? DEFAULT_AIMAGIC_BASE_URL : parsed.data.baseUrl || start.baseUrl);
       if (store.status().available !== true) return { ok: false, error: "Secure storage is unavailable. Restore it before requesting a code.", code: "STORAGE_UNAVAILABLE" };
+      const capabilities = await backendFetch(baseUrl, CAPABILITY_PATH, { timeoutMs: 5000 });
+      if (!isCurrent(start)) return changedSession();
+      const protocol = otpProtocol(capabilities);
+      if (!protocol) return otpUnavailable();
+      const email = parsed.data.email;
+      const prior = issuedOtp;
+      issuedOtp = null;
+      sent = true;
       const res = await backendFetch(baseUrl, "/auth/login", {
         method: "POST",
-        body: { email: parsed.data.email },
+        body: { email, ...(protocol === "coatcard" ? { client: COATCARD_CLIENT } : {}) },
       });
-      if (!res.ok) return { ok: false, error: friendlyError(res.status, res.data, "Could not send verification code."), code: res.data?.code, ...(res.retryAt ? { retryAt: res.retryAt } : {}) };
-      if (typeof res.data?.message !== "string" || !res.data.message.trim()) return { ok: false, error: "AiMagic did not confirm delivery. Check your inbox before requesting another code.", code: "OTP_DELIVERY_UNCONFIRMED" };
-      return { ok: true, email: parsed.data.email, message: res.data.message };
+      if (!isCurrent(start)) return changedSession();
+      if (!res.ok) {
+        if (res.status === 429 && prior?.email.toLowerCase() === email.toLowerCase() &&
+            prior.baseUrl === baseUrl && prior.protocol === protocol && prior.revision === start.revision &&
+            prior.account === start.email) issuedOtp = prior;
+        return { ok: false, error: friendlyError(res.status, res.data, "Could not send verification code."), code: res.data?.code, ...(res.retryAt ? { retryAt: res.retryAt } : {}) };
+      }
+      if (typeof res.data?.message !== "string" || !res.data.message.trim() || !matchingOtpReceipt(res.data, protocol)) {
+        return { ok: false, error: "AiMagic did not confirm delivery in the expected sign-in session. Check your inbox before requesting another code.", code: "OTP_DELIVERY_UNCONFIRMED" };
+      }
+      issuedOtp = { email, baseUrl, protocol, revision: start.revision, account: start.email };
+      return { ok: true, email, message: res.data.message };
     } catch (err) {
-      return { ok: false, error: err instanceof AiMagicOriginError ? err.message : "Could not reach AiMagic backend. Check your internet connection." };
-    }
+      if (sent) return { ok: false, code: "OTP_DELIVERY_UNCONFIRMED", error: "Could not confirm code delivery. Check your inbox before requesting another code." };
+      return err instanceof AiMagicOriginError ? { ok: false, error: err.message } : otpUnavailable();
+    } finally { otpInFlight = false; }
   });
 
   ipcMain.handle("auth_verify_otp", async (e, req) => {
     guard(e);
     const parsed = verifySchema.safeParse(req);
     if (!parsed.success) return { ok: false, error: "Enter a valid email and 6-digit code." };
+    if (otpInFlight) return otpBusy();
     const start = readAuthEnv();
+    otpInFlight = true;
+    let submitted = false;
     try {
-      const baseUrl = normalizeBaseUrl(packaged ? DEFAULT_AIMAGIC_BASE_URL : parsed.data.baseUrl || readAuthEnv().baseUrl);
+      const baseUrl = normalizeBaseUrl(packaged ? DEFAULT_AIMAGIC_BASE_URL : parsed.data.baseUrl || start.baseUrl);
       if (store.status().available !== true) return { ok: false, error: "Secure storage is unavailable. Restore it before verifying the code.", code: "STORAGE_UNAVAILABLE" };
-      const body = { email: parsed.data.email, otp: parsed.data.otp };
+      const challenge = issuedOtp;
+      if (!challenge || challenge.email.toLowerCase() !== parsed.data.email.toLowerCase() || challenge.baseUrl !== baseUrl ||
+          challenge.account !== start.email || challenge.revision !== start.revision) return otpRequired();
+      const body = { email: challenge.email, otp: parsed.data.otp, ...(challenge.protocol === "coatcard" ? { client: COATCARD_CLIENT } : {}) };
       if (parsed.data.referralCode) body.referralCode = parsed.data.referralCode;
+      issuedOtp = null;
+      submitted = true;
       const res = await backendFetch(baseUrl, "/auth/verify", { method: "POST", body });
-      if (!res.ok || !res.data?.token) {
+      if (!isCurrent(start)) return changedSession();
+      if (!res.ok) {
+        // Retain the same challenge only when a response explicitly confirms code rejection/rate limiting.
+        if ((res.status === 401 && res.data?.code === "OTP_INVALID") || res.status === 429) issuedOtp = challenge;
+        if (res.status >= 500) return { ok: false, code: "OTP_VERIFY_UNCONFIRMED", error: "Could not confirm sign-in. Request a new code before trying again." };
         return { ok: false, error: friendlyError(res.status, res.data, "Invalid or expired verification code."), code: res.data?.code };
+      }
+      if (typeof res.data?.token !== "string" || !res.data.token.trim() || !matchingOtpReceipt(res.data, challenge.protocol)) {
+        return { ok: false, code: "OTP_VERIFY_UNCONFIRMED", error: "AiMagic did not confirm the expected sign-in session. Request a new code before trying again." };
       }
       const written = await serialize(async () => {
         if (!isCurrent(start)) return null;
         await store.set("aimagic", {
           token: res.data.token,
-          email: parsed.data.email,
+          email: challenge.email,
           baseUrl,
         });
         revision++;
@@ -229,8 +287,11 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession, p
       const message = session.sidecarSync === "pending" ? "Account verified and saved. The local integration is unavailable; retry its connection." : res.data.message || "Signed in successfully.";
       return { ok: true, session, message };
     } catch (err) {
-      return { ok: false, error: err instanceof AiMagicOriginError || err?.name === "SecretError" ? err.message : "Could not complete sign-in. Try again." };
-    }
+      if (err instanceof AiMagicOriginError || err?.name === "SecretError") return { ok: false, error: err.message };
+      return submitted
+        ? { ok: false, code: "OTP_VERIFY_UNCONFIRMED", error: "Could not confirm sign-in. Request a new code before trying again." }
+        : { ok: false, error: "Could not complete sign-in. Try again." };
+    } finally { otpInFlight = false; }
   });
 
   ipcMain.handle("auth_logout", async (e) => {
