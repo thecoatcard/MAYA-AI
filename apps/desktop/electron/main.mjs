@@ -241,7 +241,7 @@ registerAuthIpc({
   ipcMain,
   guard,
   packaged: app.isPackaged,
-  store: { status: () => store().status(), env: () => store().env(), set: (s, f) => store().set(s, f), clear: (s) => store().clear(s) },
+  store: { status: () => store().status(), checkOtpWrite: () => store().checkOtpWrite(), env: () => store().env(), set: (s, f) => store().set(s, f), clear: (s) => store().clear(s) },
   apply: async () => {
     authSidecarRevision++;
     authSidecarSyncPending = true;
@@ -250,6 +250,7 @@ registerAuthIpc({
     authSidecarSyncPending = false;
   },
   notifySession: (s) => sendToWindow("auth-session-changed", s),
+  notifyRemoteLogout: (status) => sendToWindow("auth-remote-logout", status),
 });
 ipcMain.handle("win_minimize", (e) => { guard(e); win?.minimize(); });
 ipcMain.handle("win_toggle_maximize", (e) => { guard(e); if (!win) return; if (win.isMaximized()) win.unmaximize(); else win.maximize(); });

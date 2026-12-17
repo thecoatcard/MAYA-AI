@@ -26,6 +26,8 @@ export interface Task {
   finishedAt?: string;
   todos: TaskTodo[];
   result?: string;
+  /** Required context was unavailable before inference. */
+  preflight?: "images" | "mentions";
   /** Structured user-safe failure (set when status is failed). */
   error?: UserError;
   /** true exactly while status is "waiting-input" (kept for older UIs) */
@@ -48,6 +50,7 @@ export interface TaskAgentHandlers {
   onToolStart(name: string, args: unknown, callId: string): void;
   onToolEnd(name: string, args: unknown, info: { ok: boolean; ms: number; error?: string; denied?: boolean; approvedBy?: ApprovedBy }, callId?: string): void;
   onText(text: string): void;
+  onUsage(): void;
   onDelta(d: { type: "text"; text: string } | { type: "thought"; text: string } | { type: "reset" }): void;
   onTodos(todos: TaskTodo[]): void;
 }
@@ -87,7 +90,7 @@ export class TaskManager {
     cwd: string;
     makeAgent(h: TaskAgentHandlers): TaskAgentLike;
     /** Expand `@` mentions / `/` commands in the prompt right before it is sent (the stored prompt stays as typed). */
-    expandPrompt?(text: string, taskId: string): Promise<string | { text: string; images?: ImagePart[] }>;
+    expandPrompt?(text: string, taskId: string): Promise<string | { text: string; images?: ImagePart[]; contextUnavailable?: boolean }>;
     /** Images stored for the task, loaded (base64 attached) right before the prompt is sent. */
     loadImages?(task: Task): Promise<ImagePart[]>;
     /** Mode for tasks created without an explicit one (the current global mode). */
@@ -102,6 +105,8 @@ export class TaskManager {
     activity?(kind: "task", title: string, status: string): void;
     /** Called before a task's pending permission requests must be dropped (cancel / finish). */
     onSettled?(taskId: string): void;
+    /** Binds a settled generation notice to the account present when the task started. */
+    generationScope?(): (() => void) | undefined;
     max?: number;
   }) { this.cwd = o.cwd; }
 
@@ -155,7 +160,7 @@ export class TaskManager {
     if (this.live.has(id) || ACTIVE.has(task.status)) throw new Error("task is already running");
     this.guardCap();
     if (task.status !== "queued") { // re-run: fresh log
-      task.steps = []; task.output = ""; task.todos = []; delete task.result; delete task.error; delete task.finishedAt;
+      task.steps = []; task.output = ""; task.todos = []; delete task.result; delete task.preflight; delete task.error; delete task.finishedAt;
     }
     task.status = "running";
     task.startedAt = new Date().toISOString();
@@ -240,6 +245,8 @@ export class TaskManager {
     const state: TaskRun = { cancelled: false };
     this.live.set(task.id, state);
     const current = () => this.live.get(task.id) === state && !state.cancelled;
+    const notifyGeneration = this.o.generationScope?.();
+    let hasModelReply = false;
     this.changed(task);
     this.o.activity?.("task", `Task started: ${task.title}`, "running");
     const cwd = this.cwd;
@@ -273,6 +280,7 @@ export class TaskManager {
             this.persistSoon();
           },
           onText: (text) => this.appendOutput(task, state, text),
+          onUsage: () => { if (this.admitted.has(state)) hasModelReply = true; },
           onDelta: (d) => { if (d.type === "text") this.appendOutput(task, state, d.text); },
           onTodos: (todos) => {
             if (!current()) return;
@@ -280,12 +288,24 @@ export class TaskManager {
             this.changed(task);
           },
         });
-        const images: ImagePart[] = this.o.loadImages && task.images?.length ? await this.o.loadImages(task) : [];
-        if (!current()) return;
+        let images: ImagePart[] = [];
+        if (task.images?.length) {
+          try { images = await this.o.loadImages?.(task) ?? []; } catch { /* unavailable context is handled below */ }
+          if (!current()) return;
+          if (!task.images.every(ref => images.some(image => image.ref === ref.id && Boolean(image.data)))) {
+            return this.blockForContext(task, state, "images");
+          }
+        }
         let text = task.prompt;
         if (this.o.expandPrompt && /(^|[\s([{,;=])@|^\s*\//.test(task.prompt)) { // plain prompts skip the async hop
           const ex = await this.o.expandPrompt(task.prompt, task.id);
-          if (typeof ex === "string") text = ex; else { text = ex.text; images.push(...(ex.images ?? [])); }
+          if (!current()) return;
+          if (typeof ex === "string") text = ex;
+          else {
+            if (ex.contextUnavailable) return this.blockForContext(task, state, "mentions");
+            text = ex.text;
+            images.push(...(ex.images ?? []));
+          }
         }
         if (!current()) return;
         this.admitted.add(state);
@@ -294,6 +314,7 @@ export class TaskManager {
           out = await (images.length ? state.agent.send(text, { images }) : state.agent.send(text));
         } finally {
           this.admitted.delete(state);
+          if (hasModelReply) notifyGeneration?.();
         }
         if (!current()) return;
         task.result = redactSecrets(out || "(no output)").slice(0, TASK_LIMITS.result);
@@ -308,6 +329,14 @@ export class TaskManager {
         this.finish(task, state, "failed");
       }
     })();
+  }
+
+  private blockForContext(task: Task, state: TaskRun, issue: NonNullable<Task["preflight"]>) {
+    task.preflight = issue;
+    task.result = issue === "images"
+      ? "An attached image is missing or unreadable. Restore the original attachment and run again, or create a new task without it or with a replacement. No model request was sent."
+      : "The task’s referenced context could not be loaded in full. Restore it and run again, or create a new task with the affected reference removed or replaced. No model request was sent.";
+    this.finish(task, state, "failed");
   }
 
   private appendOutput(task: Task, state: TaskRun, text: string) {

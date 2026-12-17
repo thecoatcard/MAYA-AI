@@ -21,6 +21,15 @@ describe("describeError", () => {
     }
   });
   it("overloaded", () => expect(describeError(mu("overload", 20_000))).toMatchObject({ kind: "models_overloaded", retryable: true }));
+  it.each([["MAINTENANCE_MODE", "AiMagic maintenance"], ["GENERATION_DISABLED", "AiMagic generation is disabled"]])(
+    "identifies typed %s without echoing raw error details", (code, title) => {
+      const error = { status: 503, code, requestId: "req-fixture-safe", message: "network timeout, private fixture" };
+      const described = describeError(error);
+      expect(described).toMatchObject({ title, detail: code, hint: "Try again later.", requestId: error.requestId });
+      expect(JSON.stringify(described)).not.toContain(error.message);
+      expect(describeError({ ...error, retryAfterMs: 7_000 })).toMatchObject({ retryAfterMs: 7_000, hint: expect.stringContaining("7 sec") });
+    },
+  );
   it("all keys rejected", () => expect(describeError(mu("auth"))).toMatchObject({ kind: "models_auth", retryable: false }));
   it("network", () => expect(describeError(new Error("getaddrinfo ENOTFOUND generativelanguage.googleapis.com")).kind).toBe("network"));
   it("timeout", () => expect(describeError(new Error("request timed out")).kind).toBe("timeout"));

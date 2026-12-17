@@ -83,10 +83,11 @@ function friendlyError(status, data, fallback) {
  *   store: ReturnType<typeof import("./secretStore.mjs").createSecretStore>,
  *   apply: () => Promise<void>,
  *   notifySession?: (session: any) => void,
+ *   notifyRemoteLogout?: (status: "unconfirmed") => void,
  *   packaged?: boolean,
  * }} o
  */
-export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession, packaged = false }) {
+export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession, notifyRemoteLogout, packaged = false }) {
   let mutations = Promise.resolve();
   const serialize = (fn) => {
     const next = mutations.then(fn);
@@ -204,11 +205,14 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession, p
     let sent = false;
     try {
       const baseUrl = normalizeBaseUrl(packaged ? DEFAULT_AIMAGIC_BASE_URL : parsed.data.baseUrl || start.baseUrl);
-      if (store.status().available !== true) return { ok: false, error: "Secure storage is unavailable. Restore it before requesting a code.", code: "STORAGE_UNAVAILABLE" };
+      const storage = store.checkOtpWrite();
+      if (!storage.ok) return storage;
       const capabilities = await backendFetch(baseUrl, CAPABILITY_PATH, { timeoutMs: 5000 });
       if (!isCurrent(start)) return changedSession();
       const protocol = otpProtocol(capabilities);
       if (!protocol) return otpUnavailable();
+      const recheck = store.checkOtpWrite();
+      if (!recheck.ok) return recheck;
       const email = parsed.data.email;
       const prior = issuedOtp;
       issuedOtp = null;
@@ -245,7 +249,8 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession, p
     let submitted = false;
     try {
       const baseUrl = normalizeBaseUrl(packaged ? DEFAULT_AIMAGIC_BASE_URL : parsed.data.baseUrl || start.baseUrl);
-      if (store.status().available !== true) return { ok: false, error: "Secure storage is unavailable. Restore it before verifying the code.", code: "STORAGE_UNAVAILABLE" };
+      const storage = store.checkOtpWrite();
+      if (!storage.ok) return storage;
       const challenge = issuedOtp;
       if (!challenge || challenge.email.toLowerCase() !== parsed.data.email.toLowerCase() || challenge.baseUrl !== baseUrl ||
           challenge.account !== start.email || challenge.revision !== start.revision) return otpRequired();
@@ -296,25 +301,44 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession, p
 
   ipcMain.handle("auth_logout", async (e) => {
     guard(e);
+    // Snapshot only the existing session. Remote confirmation must never use a replacement token.
     const start = readAuthEnv();
-    const { token, baseUrl } = start;
-    let warning;
-    if (token) {
-      try {
-        const res = await backendFetch(baseUrl, "/auth/logout", { method: "POST", token, timeoutMs: 8000 });
-        if (!res.ok && res.status !== 401) warning = "Signed out locally; server sign-out could not be confirmed.";
-      } catch {
-        warning = "Signed out locally; server session could not be reached.";
-      }
-    }
+    let session;
     try {
-      const session = await clearSession(start, false);
+      session = await clearSession(start, false);
       if (!session) return { ok: false, error: "The session changed during sign-out. Try again if you still want to sign out." };
-      if (session.sidecarSync === "pending") warning = [warning, "Signed out on this device; local integration sync is pending."].filter(Boolean).join(" ");
-      return { ok: true, session, ...(warning ? { warning } : {}) };
     } catch {
       return { ok: false, error: "Could not finish signing out on this device. Try again." };
     }
+
+    const warnings = [];
+    let remoteWarning = false;
+    if (session.sidecarSync === "pending") warnings.push("Signed out on this device; local integration sync is pending.");
+    if (start.token) {
+      if (readAuthEnv().token === start.token) {
+        remoteWarning = true;
+        warnings.push("Signed out the previous local session; server sign-out could not be confirmed.");
+      } else {
+        try {
+          const res = await backendFetch(start.baseUrl, "/auth/logout", { method: "POST", token: start.token, timeoutMs: 8000 });
+          const confirmed = res.ok && res.data?.message === "Logged out successfully.";
+          const alreadyEnded = res.status === 401 && res.data?.code === "UNAUTHORIZED" &&
+            ["token_expired", "session_superseded", "invalid_token"].includes(res.data?.error);
+          if (!confirmed && !alreadyEnded) {
+            remoteWarning = true;
+            warnings.push("Signed out locally; server sign-out could not be confirmed.");
+          }
+        } catch {
+          remoteWarning = true;
+          warnings.push("Signed out locally; server session could not be reached.");
+        }
+      }
+    }
+    // A late remote receipt cannot overwrite a newer local session in any caller.
+    const stillSignedOut = revision === start.revision + 1 && !readAuthEnv().token;
+    if (stillSignedOut && remoteWarning) notifyRemoteLogout?.("unconfirmed");
+    return { ok: true, ...(stillSignedOut ? { session } : {}),
+      ...(warnings.length ? { warning: warnings.join(" ") } : {}) };
   });
 
   ipcMain.handle("auth_quota", async (e) => {

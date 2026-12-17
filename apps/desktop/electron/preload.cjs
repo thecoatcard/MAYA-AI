@@ -60,6 +60,11 @@ contextBridge.exposeInMainWorld("coatcard", {
     liveEnroll: () => ipcRenderer.invoke("auth_live_enroll"),
     livePrepare: () => ipcRenderer.invoke("auth_live_prepare"),
     liveCancel: () => ipcRenderer.invoke("auth_live_cancel"),
+    onRemoteLogoutWarning: (cb) => {
+      const h = (_e, status) => { if (status === "unconfirmed") cb(status); };
+      ipcRenderer.on("auth-remote-logout", h);
+      return () => ipcRenderer.removeListener("auth-remote-logout", h);
+    },
     onSessionChanged: (cb) => {
       const h = (_e, s) => cb(s);
       ipcRenderer.on("auth-session-changed", h);

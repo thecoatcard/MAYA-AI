@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { assertProviderCalls, isMalformedFunctionCall, redactError, registerSecret, supportRequestId, type GenerateRequest, type Message, type ModelProvider, type StreamDelta } from "@coatcard/core";
-import { aimagicModel, gatewayFetch, isAiMagicInputRejection, normalizeBaseUrl } from "./aimagic.js";
+import { AiMagicError, aimagicModel, gatewayFetch, isAiMagicInputRejection, normalizeBaseUrl } from "./aimagic.js";
 
 export interface Slot {
   /** Display id, e.g. "gemini-2.5-pro#2" (never contains the key). */
@@ -198,8 +198,47 @@ interface Attempt {
 }
 type Call = (slot: Slot, request: GenerateRequest, touch: () => void, att: { delta(d: StreamDelta): void }) => Promise<Message>;
 
+const ACCOUNT_RETRY_MAX_MS = 24 * 60 * 60 * 1000;
+const accountGateMessages = {
+  DAILY_LIMIT_EXCEEDED: "You have used your daily AiMagic request quota.",
+  RATE_LIMIT_EXCEEDED: "Too many AiMagic requests in a short window.",
+  MAINTENANCE_MODE: "AiMagic is temporarily under maintenance.",
+  GENERATION_DISABLED: "AiMagic generation is temporarily disabled.",
+} as const;
+
+type AccountGateCode = keyof typeof accountGateMessages;
+function aiMagicAccountGate(e: unknown): { code: AccountGateCode; retryAfterMs?: number } | undefined {
+  if (!(e instanceof AiMagicError)) return;
+  const code = e.code;
+  const daily = e.status === 429 && code === "DAILY_LIMIT_EXCEEDED";
+  const rate = e.status === 429 && code === "RATE_LIMIT_EXCEEDED";
+  if (!daily && !rate && !(e.status === 503 && (code === "MAINTENANCE_MODE" || code === "GENERATION_DISABLED"))) return;
+  const delay = e.retryAfterMs;
+  return {
+    code: code as AccountGateCode,
+    retryAfterMs: typeof delay === "number" && Number.isFinite(delay) && delay > 0
+      ? Math.min(delay, ACCOUNT_RETRY_MAX_MS)
+      : daily ? DAILY_QUOTA_MS : rate ? COOLDOWN_MS.quota : undefined,
+  };
+}
+
 export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
+  return createFallbackPool(slots, o, false);
+}
+
+function createFallbackPool(slots: Slot[], o: PoolOptions, gatewayAccount: boolean): PoolProvider {
   const now = o.now ?? Date.now;
+  // Every slot in an AiMagic pool already uses the same configured token and origin.
+  // No global account key or raw identity is needed to retain a bounded cooldown.
+  let accountGate: { code: AccountGateCode; status: number; until: number } | undefined;
+  const checkAccountGate = () => {
+    if (!accountGate) return;
+    const remaining = accountGate.until - now();
+    if (remaining > 0) throw new AiMagicError(accountGateMessages[accountGate.code], {
+      code: accountGate.code, status: accountGate.status, retryAfterMs: remaining,
+    });
+    accountGate = undefined;
+  };
   const clock = o.clock ?? (() => performance.now());
   const sleep = o.sleep ?? defaultSleep;
   const maxWait = o.maxWaitMs ?? 30_000;
@@ -282,6 +321,15 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
       if (sink) lastRequestId = supportRequestId((e as { requestId?: unknown } | null)?.requestId) ?? lastRequestId;
       // A malformed turn is terminal. A new inference could repeat actions already completed in this turn.
       if (isMalformedFunctionCall(e) || isAiMagicInputRejection(e)) throw e;
+      const gate = gatewayAccount ? aiMagicAccountGate(e) : undefined;
+      if (gate && e instanceof AiMagicError) {
+        if (gate.retryAfterMs !== undefined) accountGate = {
+          code: gate.code, status: e.status, until: now() + gate.retryAfterMs,
+        };
+        throw new AiMagicError(accountGateMessages[gate.code], {
+          ...gate, status: e.status, requestId: supportRequestId(e.requestId),
+        });
+      }
       const kind = classify(e);
       errors.push(`${slot.id}: ${kind}`);
       if (kind !== "fatal") reasons.set(slot.id, reasonOf(kind, e));
@@ -369,6 +417,9 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
           check(req.signal);
           if (ev === "hedge") {
             hedgeDone = true;
+            // Let an already-dispatched request finish, but don't launch a new
+            // same-account hedge after another request found the account limited.
+            if (accountGate && accountGate.until > now()) continue;
             const t = now();
             const next = ready.find((s) => !used.has(s) && !fatalSlots.has(s) && readyAt(s) <= t);
             if (next && !req.signal?.aborted) { st.hedgesStarted++; start(next, true); }
@@ -398,6 +449,7 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
       const used = new Set<Slot>();
       for (;;) {
         check(req.signal);
+        checkAccountGate();
         const eligible = ready.filter((slot) => !used.has(slot) && !fatalSlots.has(slot) && readyAt(slot) <= now());
         const slot = eligible[0];
         if (!slot) break;
@@ -477,7 +529,7 @@ export function aimagicPool(
     model,
     provider: aimagicModel({ token, baseUrl: opts.baseUrl, model: model === "auto" ? undefined : model, fetchImpl: opts.fetchImpl }),
   }));
-  return fallbackPool(slots, pool);
+  return createFallbackPool(slots, pool, true);
 }
 
 const pools = new Map<string, PoolProvider>();

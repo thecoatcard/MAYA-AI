@@ -41,6 +41,7 @@ export interface AuthApi {
   liveEnroll?(): Promise<{ ok: boolean; error?: string; cancelled?: boolean }>;
   livePrepare?(): Promise<{ ok: boolean; reason?: LiveSetupReason | "not-enrolled"; error?: string }>;
   liveCancel?(): Promise<void>;
+  onRemoteLogoutWarning?(cb: (status: "unconfirmed") => void): () => void;
   onSessionChanged(cb: (session: AuthSession) => void): () => void;
 }
 

@@ -94,6 +94,22 @@ export function describeError(e: unknown): UserError {
     const requestId = supportRequestId(x?.requestId);
     return { kind: "tool", title: "Couldn't prepare a tool call", message: "The AI returned an invalid tool request. That request wasn’t executed.", hint: "Review what finished, then ask Maya to continue from the last successful step rather than restarting.", retryable: false, detail: MALFORMED_FUNCTION_CALL, ...(requestId ? { requestId } : {}) };
   }
+  if (x?.status === 503 && (x?.code === "MAINTENANCE_MODE" || x?.code === "GENERATION_DISABLED")) {
+    const maintenance = x.code === "MAINTENANCE_MODE";
+    const retryAfterMs = typeof x.retryAfterMs === "number" && Number.isFinite(x.retryAfterMs) && x.retryAfterMs > 0
+      ? Math.min(x.retryAfterMs, 24 * 60 * 60 * 1000) : undefined;
+    const requestId = supportRequestId(x.requestId);
+    return {
+      kind: "models_overloaded",
+      title: maintenance ? "AiMagic maintenance" : "AiMagic generation is disabled",
+      message: maintenance ? "AiMagic is temporarily under maintenance." : "An administrator temporarily turned off generation.",
+      hint: retryAfterMs === undefined ? "Try again later." : `Try again in ${fmtWait(retryAfterMs)}.`,
+      retryable: true,
+      retryAfterMs,
+      detail: x.code,
+      ...(requestId ? { requestId } : {}),
+    };
+  }
   const generationIssues: Record<string, [string, string]> = {
     REQUEST_SYSTEM_TOO_LONG: ["The assistant instructions exceeded the AiMagic limit.", "Try a new conversation or ask the app administrator to shorten workspace instructions."],
     REQUEST_HISTORY_TOO_LONG: ["This conversation exceeded the AiMagic history limit.", "Start a new conversation and include only the context needed for the next step."],
@@ -125,6 +141,7 @@ export function describeError(e: unknown): UserError {
       retryAfterMs,
     });
   }
+
   if (x?.status === 503 || /high demand|overloaded|UNAVAILABLE/i.test(msg))
     return mk({ kind: "models_overloaded", title: "AI service is busy", message: "The AI service is overloaded right now.", hint: "Try again in a minute.", retryable: true });
   if (x?.name === "ToolError" || x?.kind === "tool")

@@ -65,6 +65,7 @@ export interface VoiceEventsLike {
   onReconnect?(i: { from: string; to: string; reason: string }): void;
   onDraining?(): void;
   onAuthExpiring?(info: { expiresAt: string; graceMs: number }): void;
+  onSessionDeadline?(expiresAt: string): void;
   onClose(reason: string, code?: import("../shared/liveAvailability.js").LiveCloseCause): void;
 }
 type VoiceTextReceipt = { ok: true } | { ok: false; code: "too_large" | "unavailable" };
@@ -126,6 +127,7 @@ export interface TaskAgentHandlers {
   onToolStart: TaskManagerHandlers["onToolStart"];
   onToolEnd: TaskManagerHandlers["onToolEnd"];
   onText: TaskManagerHandlers["onText"];
+  onUsage: TaskManagerHandlers["onUsage"];
   onDelta: TaskManagerHandlers["onDelta"];
   onTodos(todos: TaskTodo[]): void;
   /** Live bash output chunks for a tool call (forwarded as `tool.output`). */
@@ -412,6 +414,11 @@ export class Rpc {
       emitEvent: (event, data) => this.emit(event, data),
       activity: (kind, title, status) => this.activity.push(kind, title, status),
       onSettled: (taskId) => { this.taskModes.delete(taskId); this.denyPending("task", taskId); },
+      generationScope: () => {
+        if (!this.env.AIMAGIC_TOKEN?.trim()) return;
+        const current = this.connectorScope();
+        return () => { if (current()) this.emit("account.generation-settled", { source: "task" }); };
+      },
       makeAgent: (h) => this.makeTaskAgent(h),
       defaultMode: () => this.modes.get(),
       onModeChange: (id, mode) => { this.taskModes.get(id)?.set(mode, "user"); },
@@ -420,7 +427,7 @@ export class Rpc {
         const out: ImagePart[] = [];
         for (const r of t.images ?? []) {
           const buf = await readAttachment(this.workspace.cwd, taskScope(t.id), r.id);
-          if (buf) out.push({ type: "image", mime: r.mime, name: r.name, bytes: buf.length, ref: r.id, data: buf.toString("base64") });
+          if (buf?.length === r.bytes && buf.length > 0) out.push({ type: "image", mime: r.mime, name: r.name, bytes: buf.length, ref: r.id, data: buf.toString("base64") });
         }
         return out;
       },
@@ -428,8 +435,9 @@ export class Rpc {
         if (retiredFileCommand(text)) throw new Error("This command is no longer available.");
         const r = await this.mentions.prepare(text, { builtins: false });
         for (const w of r.warnings) this.emit("notice", { level: "warn", taskId, message: redactSecrets(w).slice(0, 300) });
-        const send = r.send ?? text;
-        return r.images?.length ? { text: send, images: r.images.map(imagePart) } : send; // @image.png in a task prompt
+        const contextUnavailable = r.command?.ok === false || r.mentions.some(mention => mention.status !== "attached") ||
+          r.warnings.some(warning => /^Only the first \d+ @ mentions are attached; the rest were ignored\.$/.test(warning));
+        return { text: r.send ?? text, images: r.images?.map(imagePart), contextUnavailable };
       },
     });
     // Background shell jobs (bash run_in_background) are forwarded as `job` events: {type:"started"|"exited", job} | {type:"output", jobId, text, cursor}.
@@ -473,9 +481,9 @@ export class Rpc {
       this.tasks.noteMode(h.taskId, mode);
       if (prev === "plan" && reason === "user") this.plans.cancel("task", h.taskId); // leaving plan mode drops the pending plan card
     });
-    const handlers = { modes: ctl, ask: this.askFor("task", h.taskId), askUser: this.questions.asker("task", { taskId: h.taskId }), showPreview: (p: unknown) => this.emit("tool.preview", { taskId: h.taskId, ...previewField(p) }), reviewPlan, cwd: h.cwd, taskId: h.taskId, onTool: h.onTool, onToolStart: h.onToolStart, onToolEnd: h.onToolEnd, onText: h.onText, onDelta: h.onDelta, onTodos: h.onTodos, onOutput: (c: { stream: "stdout" | "stderr"; text: string }, id?: string) => { if (id) this.emit("tool.output", { taskId: h.taskId, id, stream: c.stream, text: c.text }); }, onAgentStep: (s: ChildStepLike) => this.emit("agent.step", agentStepEvent(s, { taskId: h.taskId })) };
+    const handlers = { modes: ctl, ask: this.askFor("task", h.taskId), askUser: this.questions.asker("task", { taskId: h.taskId }), showPreview: (p: unknown) => this.emit("tool.preview", { taskId: h.taskId, ...previewField(p) }), reviewPlan, cwd: h.cwd, taskId: h.taskId, onTool: h.onTool, onToolStart: h.onToolStart, onToolEnd: h.onToolEnd, onText: h.onText, onUsage: h.onUsage, onDelta: h.onDelta, onTodos: h.onTodos, onOutput: (c: { stream: "stdout" | "stderr"; text: string }, id?: string) => { if (id) this.emit("tool.output", { taskId: h.taskId, id, stream: c.stream, text: c.text }); }, onAgentStep: (s: ChildStepLike) => this.emit("agent.step", agentStepEvent(s, { taskId: h.taskId })) };
     if (this.deps.makeTaskAgent) return this.deps.makeTaskAgent(handlers);
-    return this.deps.makeAgent({ ...handlers, onThought: () => {}, onUsage: () => {}, thinking: () => false });
+    return this.deps.makeAgent({ ...handlers, onThought: () => {}, thinking: () => false });
   }
 
   /** Load persisted state (recent folders, tasks). Runs once, before the first request is handled. */
@@ -885,7 +893,8 @@ export class Rpc {
         if (turn?.cancelled) outcome = "cancelled";
         turn?.end(outcome);
         // Exactly once per queued send, with an additive owner and terminal result.
-        this.emit("chat.done", { sessionId: sid, outcome, ...(turn ? { turnId: turn.id } : {}) });
+        this.emit("chat.done", { sessionId: sid, outcome, ...(turn ? { turnId: turn.id } : {}),
+          ...(turn?.hasModelReply && this.env.AIMAGIC_TOKEN?.trim() && connectorCurrent() ? { usageObserved: true } : {}) });
       }
     });
     // Keep the queue usable after a failed turn. Live still receives the rejection.
@@ -1285,6 +1294,7 @@ export class Rpc {
               },
               onDraining: () => { if (gen === this.voiceGen && this.voice) this.emit("voice.draining", {}); },
               onAuthExpiring: (info) => { if (gen === this.voiceGen && this.voice) this.emit("voice.authExpiring", info); },
+              onSessionDeadline: (expiresAt) => { if (gen === this.voiceGen) this.emit("voice.sessionDeadline", { expiresAt }); },
               onClose: (reason, code) => {
                 if (gen !== this.voiceGen) return; // stale session
                 this.voiceGen++; // invalidate callbacks and a start resolving after close

@@ -161,34 +161,56 @@ export function ModelItem() {
   useEffect(() => {
     let alive = true;
     let generation = 0;
+    let billing: { refreshAgain: boolean } | undefined;
     const auth = getAuthApi();
     const show = (indicator: AccountIndicator) => setSample({ transport: tp, indicator });
-    const load = () => {
+    const load = async (bill?: { refreshAgain: boolean }) => {
+      if (!bill) billing = undefined;
       const current = ++generation;
       show({ kind: "checking" });
-      const currentRequest = () => alive && current === generation;
-      if (auth) {
-        void Promise.resolve().then(() => currentRequest() ? auth.status() : null).then((session) => {
-          if (currentRequest()) show(session ? accountIndicator(session) : { kind: "unavailable" });
-        }).catch(() => { if (currentRequest()) show({ kind: "unavailable" }); });
-      } else {
-        void tp.request("connections.status").then((rows) => {
-          if (!currentRequest()) return;
+      try {
+        let indicator: AccountIndicator;
+        if (auth) {
+          indicator = accountIndicator(await auth.status());
+        } else {
+          const rows = await tp.request("connections.status");
           const a = Array.isArray(rows) ? rows.find((row) => row?.id === "aimagic") : null;
-          show({ kind: a?.configured === true ? "configured" : a?.configured === false ? "signed-out" : "unavailable" });
-        }, () => { if (currentRequest()) show({ kind: "unavailable" }); });
+          indicator = { kind: a?.configured === true ? "configured" : a?.configured === false ? "signed-out" : "unavailable" };
+        }
+        if (alive && current === generation && !bill?.refreshAgain) show(indicator);
+      } catch {
+        if (alive && current === generation && !bill?.refreshAgain) show({ kind: "unavailable" });
       }
     };
-    const off = tp.onEvent((ev) => {
-      if (ev === "connections.changed" || ev === "chat.done" || ev === "sidecar.reconnected") load();
+    const generationSettled = () => {
+      if (!auth) return;
+      if (billing) { billing.refreshAgain = true; return; }
+      const batch = billing = { refreshAgain: false };
+      show({ kind: "checking" });
+      void Promise.resolve().then(async () => {
+        // Settlements during the same tick share the same read. Settlements during
+        // that read get one trailing read rather than publishing its stale sample.
+        while (alive && billing === batch) {
+          batch.refreshAgain = false;
+          await load(batch);
+          if (!batch.refreshAgain) break;
+        }
+        if (billing === batch) billing = undefined;
+      });
+    };
+    const off = tp.onEvent((ev, data) => {
+      if (ev === "connections.changed" || ev === "sidecar.reconnected") void load();
+      if (ev === "account.generation-settled" || (ev === "chat.done" && !data?.command && data?.usageObserved === true)) generationSettled();
       if (ev === "sidecar.disconnected") {
         generation++;
+        billing = undefined;
         show({ kind: "unavailable" });
       }
     });
     const offAuth = auth?.onSessionChanged((session) => {
       if (!alive) return;
       generation++;
+      billing = undefined;
       show(accountIndicator(session));
     });
     load();

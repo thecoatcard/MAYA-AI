@@ -5,10 +5,10 @@ import { ModelItem } from "./statusItems.js";
 const mock = vi.hoisted(() => ({
   bridge: true, state: undefined as unknown,
   effect: undefined as (() => () => void) | undefined,
-  listener: undefined as ((event: string) => void) | undefined,
+  listener: undefined as ((event: string, data?: unknown) => void) | undefined,
   session: undefined as ((session: AuthSession) => void) | undefined,
   status: vi.fn(), request: vi.fn(), quota: vi.fn(),
-  transport: {} as { onEvent: (fn: (name: string) => void) => () => void; request: typeof vi.fn },
+  transport: {} as { onEvent: (fn: (name: string, data?: unknown) => void) => () => void; request: typeof vi.fn },
 }));
 vi.mock("react", async (original) => ({
   ...await original<typeof import("react")>(),
@@ -55,7 +55,7 @@ describe("AiMagic toolbar account sample", () => {
     const off = connect();
     await flush();
     expect(label()).toContain("47/100");
-    mock.listener?.("chat.done");
+    mock.listener?.("chat.done", {usageObserved:true});
     expect(label()).not.toContain("47/100");
     await flush();
     mock.session?.(snap("b@example.test", 3));
@@ -81,7 +81,7 @@ describe("AiMagic toolbar account sample", () => {
     late.resolve(snap("a@example.test", 52));
     await flush();
     expect(label()).toContain("0/100");
-    mock.listener?.("chat.done");
+    mock.listener?.("chat.done", {usageObserved:true});
     await flush();
     expect(label()).toContain("unavailable");
     expect(label()).not.toContain("0/100");
@@ -101,6 +101,33 @@ describe("AiMagic toolbar account sample", () => {
     mock.transport = { ...mock.transport };
     expect(label()).toContain("checking");
     expect(label()).not.toContain("7/100");
+    off();
+  });
+  it("ignores slash and progress, coalesces observed settlements and extends a stale in-flight read once", async () => {
+    const first = deferred<AuthSession>(), trailing = deferred<AuthSession>();
+    mock.status.mockResolvedValueOnce(snap("a@example.test", 50)).mockReturnValueOnce(first.promise).mockReturnValueOnce(trailing.promise);
+    const off = connect();
+    await flush();
+    mock.listener?.("chat.done", {command:true, usageObserved:true});
+    mock.listener?.("chat.done", {outcome:"completed"});
+    mock.listener?.("task.update", {task:{status:"done"}});
+    mock.listener?.("task.step", {status:"running"});
+    await flush();
+    expect(mock.status).toHaveBeenCalledTimes(1);
+    expect(label()).toContain("50/100");
+    mock.listener?.("account.generation-settled", {source:"task"});
+    mock.listener?.("chat.done", {usageObserved:true});
+    await flush();
+    expect(mock.status).toHaveBeenCalledTimes(2);
+    mock.listener?.("account.generation-settled", {source:"task"});
+    mock.listener?.("account.generation-settled", {source:"task"});
+    first.resolve(snap("a@example.test", 48));
+    await flush();
+    expect(mock.status).toHaveBeenCalledTimes(3);
+    expect(label()).not.toContain("48/100");
+    trailing.resolve(snap("a@example.test", 46));
+    await flush();
+    expect(label()).toContain("46/100");
     off();
   });
   it("configuration alone is unverified without a Desktop bridge", async () => {

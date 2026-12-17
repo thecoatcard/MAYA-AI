@@ -66,6 +66,7 @@ export class TurnTracker {
   get canCancel() { return !this.executionClosed && !this.ended; }
   markCancelled() { if (this.canCancel) this.stopRequested = true; }
   get cancelled() { return this.stopRequested; }
+  get hasModelReply() { return this.turns > 0; }
 
   private put(s: Step) {
     if (this.ended) return;

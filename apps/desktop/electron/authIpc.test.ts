@@ -23,14 +23,17 @@ function mockLegacyPreflight(fetch: (...args: any[]) => unknown) {
 function setup(env: Record<string, string> = {}, packaged = false) {
   const callbacks = new Map<string, (...a: any[]) => unknown>();
   vi.stubEnv("AIMAGIC_EMAIL", "");
-  const store = { status: vi.fn(() => ({ available: true })), env: () => env, set: vi.fn(async (_provider: string, updated: { token?: string | null; email?: string | null }) => {
+  const status = vi.fn(() => ({ available: true }));
+  const checkOtpWrite = vi.fn(() => status().available ? { ok: true } : { ok: false, code: "STORAGE_UNAVAILABLE", error: "Secure storage is unavailable." });
+  const store = { status, checkOtpWrite, env: () => env, set: vi.fn(async (_provider: string, updated: { token?: string | null; email?: string | null }) => {
     if ("token" in updated) env.AIMAGIC_TOKEN = updated.token ?? "";
     if ("email" in updated) env.AIMAGIC_EMAIL = updated.email ?? "";
   }) };
   const apply = vi.fn(async () => {});
   const notifySession = vi.fn();
-  registerAuthIpc({ ipcMain: { handle: (name: string, fn: (...a: any[]) => unknown) => callbacks.set(name, fn) }, guard: () => {}, store, apply, notifySession, packaged });
-  return { call: (name: string, data?: unknown) => callbacks.get(name)!({}, data), store, apply, notifySession };
+  const notifyRemoteLogout = vi.fn();
+  registerAuthIpc({ ipcMain: { handle: (name: string, fn: (...a: any[]) => unknown) => callbacks.set(name, fn) }, guard: () => {}, store, apply, notifySession, notifyRemoteLogout, packaged });
+  return { call: (name: string, data?: unknown) => callbacks.get(name)!({}, data), store, apply, notifySession, notifyRemoteLogout };
 }
 describe("Electron auth gateway policy", () => {
   it("onboards with only an OTP and the secure vault, ignoring inherited session and origin", async () => {
@@ -401,5 +404,76 @@ describe("LA12 negotiated OTP scope", () => {
     expect(await call("auth_verify_otp",{email,otp})).toMatchObject({ok:false,code:"OTP_REQUEST_REQUIRED"});
     expect(fetch).toHaveBeenCalledTimes(stage==="send" ? 2 : 3);
     expect(store.set).not.toHaveBeenCalled();
+  });
+});
+
+describe("LA19 local-first sign-out", () => {
+  it("clears and publishes sign-out before any server response, sends only the captured old bearer, and cannot return a newer identity to the old caller", async () => {
+    const first = "old-synthetic-auth";
+    const second = "new-synthetic-auth";
+    const { call, store, notifySession, notifyRemoteLogout } = setup({ AIMAGIC_TOKEN:first, AIMAGIC_EMAIL:"first@example.test" });
+    let complete!: (response: Response) => void;
+    const fetch = vi.fn().mockImplementationOnce((_url, init) => {
+      expect(store.env().AIMAGIC_TOKEN).toBe("");
+      expect(notifySession).toHaveBeenCalledWith(expect.objectContaining({ authenticated:false }));
+      expect(new Headers(init.headers).get("Authorization")).toBe("Bearer " + first);
+      return new Promise(resolve => { complete = resolve; });
+    }).mockResolvedValueOnce(Response.json({token:second}))
+      .mockResolvedValueOnce(Response.json({email:"second@example.test"}))
+      .mockResolvedValueOnce(Response.json({plan:"free"}));
+    vi.stubGlobal("fetch", fetch);
+    const signingOut = call("auth_logout");
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+    await issueLegacy(call, "second@example.test");
+    expect(await call("auth_verify_otp", {email:"second@example.test",otp:"123456"})).toMatchObject({ok:true});
+    complete(Response.json({error:"synthetic remote outage"},{status:503}));
+    expect(await signingOut).toMatchObject({ok:true,warning:expect.stringContaining("could not be confirmed")});
+    expect(await signingOut).not.toHaveProperty("session");
+    expect(notifyRemoteLogout).not.toHaveBeenCalled();
+    expect(store.env().AIMAGIC_TOKEN).toBe(second);
+  });
+
+  it("does not send logout when local storage was not cleared", async () => {
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    const {call,store} = setup({AIMAGIC_TOKEN:"fake-local-bearer"});
+    store.set.mockRejectedValueOnce(new Error("synthetic storage readonly"));
+    expect(await call("auth_logout")).toMatchObject({ok:false});
+    expect(fetch).not.toHaveBeenCalled();
+    expect(store.env().AIMAGIC_TOKEN).toBe("fake-local-bearer");
+  });
+
+  it("does not claim remote sign-out from a malformed success response", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("synthetic proxy success")));
+    const {call,notifyRemoteLogout}=setup({AIMAGIC_TOKEN:"raw-fake-session"});
+    expect(await call("auth_logout")).toMatchObject({ok:true,session:{authenticated:false},warning:expect.stringContaining("could not be confirmed")});
+    expect(notifyRemoteLogout).toHaveBeenCalledExactlyOnceWith("unconfirmed");
+  });
+});
+
+describe("LA24 verify protected local storage before every OTP network action", () => {
+  it.each(["STORAGE_CORRUPT","STORAGE_UNWRITABLE"])("keeps existing data and sends nothing when storage reports %s", async code => {
+    const fetch=vi.fn();
+    vi.stubGlobal("fetch",fetch);
+    const {call,store}=setup({AIMAGIC_TOKEN:"old-synthetic-session"});
+    store.checkOtpWrite.mockReturnValue({ok:false,code,error:"Synthetic storage failure"});
+    expect(await call("auth_request_otp",{email:"fixture@example.test"})).toMatchObject({ok:false,code});
+    expect(await call("auth_verify_otp",{email:"fixture@example.test",otp:"123456"})).toMatchObject({ok:false,code});
+    expect(fetch).not.toHaveBeenCalled();
+    expect(store.set).not.toHaveBeenCalled();
+    expect(store.env().AIMAGIC_TOKEN).toBe("old-synthetic-session");
+  });
+
+  it("does not POST when storage becomes unwritable while capability discovery is pending", async () => {
+    let answer!: (r:Response)=>void;
+    const fetch=vi.fn().mockImplementationOnce(()=>new Promise(resolve=>{answer=resolve;}));
+    vi.stubGlobal("fetch",fetch);
+    const {call,store}=setup();
+    const request=call("auth_request_otp",{email:"fixture@example.test"});
+    expect(fetch).toHaveBeenCalledOnce();
+    store.checkOtpWrite.mockReturnValue({ok:false,code:"STORAGE_UNWRITABLE",error:"Synthetic permissions changed"});
+    answer(scopedCapabilities());
+    expect(await request).toMatchObject({ok:false,code:"STORAGE_UNWRITABLE"});
+    expect(fetch).toHaveBeenCalledOnce();
   });
 });

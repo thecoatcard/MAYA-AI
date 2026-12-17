@@ -6,6 +6,7 @@
 // nothing is overwritten until the user clears it). The renderer only ever receives {configured, masked, updatedAt}
 // plus non-secret AiMagic account and model settings.
 import fs from "node:fs";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { z } from "zod";
 
@@ -127,6 +128,43 @@ export function createSecretStore({ file, safeStorage, now = () => new Date() })
     return { available: true, ...(corrupt ? { corrupt: true, reason: "The saved keys could not be read. Clear them to start over." } : {}), ...(unreadable.length ? { unreadable: true } : {}), services };
   };
 
+  /** Checks the same private directory and encryption needed to save a newly issued token.
+   * The real vault is never modified; a missing first-run vault is not corruption.
+   */
+  const checkOtpWrite = () => {
+    const a = availability();
+    if (!a.available) return { ok: false, code: "STORAGE_UNAVAILABLE", error: a.reason };
+    const existing = read();
+    if (existing.corrupt || existing.unreadable.length) {
+      return { ok: false, code: "STORAGE_CORRUPT", error: "The saved AiMagic sign-in store could not be read. Restore or repair secure storage before requesting a code. Existing data was not cleared." };
+    }
+    let probe;
+    let fd;
+    let created = false;
+    try {
+      try { fs.accessSync(file, fs.constants.W_OK); }
+      catch (err) { if (err?.code !== "ENOENT") throw err; }
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      const marker = "Coatcard sign-in storage check";
+      const ciphertext = safeStorage.encryptString(marker);
+      if (safeStorage.decryptString(ciphertext) !== marker) throw new Error("storage check failed");
+      probe = `${file}.otp-check-${randomUUID()}.tmp`;
+      fd = fs.openSync(probe, "wx", 0o600);
+      created = true;
+      fs.writeFileSync(fd, ciphertext);
+      fs.closeSync(fd);
+      fd = undefined;
+      fs.unlinkSync(probe);
+      created = false;
+      return { ok: true };
+    } catch {
+      return { ok: false, code: "STORAGE_UNWRITABLE", error: "Secure storage cannot save AiMagic sign-in on this device. Check the credential store and app data folder permissions, then try again." };
+    } finally {
+      if (fd !== undefined) try { fs.closeSync(fd); } catch { /* best effort */ }
+      if (created) try { fs.unlinkSync(probe); } catch { /* probe contains no account information */ }
+    }
+  };
+
   /** Merge validated fields of one service into plaintext values; returns {name: value|null}. */
   const plan = (fields) => {
     const parsed = fieldSchemas.aimagic.safeParse(fields);
@@ -146,6 +184,7 @@ export function createSecretStore({ file, safeStorage, now = () => new Date() })
     /** {available, reason?, corrupt?, services:{aimagic}} - never a secret value. */
     status: () => statusNow(),
     availability,
+    checkOtpWrite,
     /** Plaintext {NAME: value} for the sidecar (empty when unavailable or corrupt: fail closed). */
     env: () => (availability().available ? read().values : {}),
     names: () => Object.keys(ENV_NAMES),

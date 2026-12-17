@@ -4,6 +4,7 @@ import { SpinnerIcon } from "./Icons.js";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const RESEND_SECONDS = 60;
+const REMOTE_LOGOUT_WARNING_MS = 15_000;
 // Renderer-only scope; never use the account token as a cache key.
 export const MarketplaceIdentity = createContext<string | null>(null);
 
@@ -17,11 +18,20 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [cooldown, setCooldown] = useState(0);
+  const [remoteLogoutWarning, setRemoteLogoutWarning] = useState(false);
   const authGeneration = useRef(0);
 
   useEffect(() => {
     if (!auth) return;
     let alive = true;
+    let warningTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearWarning = () => { clearTimeout(warningTimer); setRemoteLogoutWarning(false); };
+    const offRemote = auth.onRemoteLogoutWarning?.((status) => {
+      if (!alive || status !== "unconfirmed") return;
+      clearTimeout(warningTimer);
+      setRemoteLogoutWarning(true);
+      warningTimer = setTimeout(() => setRemoteLogoutWarning(false), REMOTE_LOGOUT_WARNING_MS);
+    });
     const request = ++authGeneration.current;
     void auth.status().then((s) => { if (alive && request === authGeneration.current) setSession(s); }).catch(() => {
       if (alive && request === authGeneration.current) setSession({ authenticated: false, verification: "unverified", email: null, role: null, plan: null, baseUrl: "https://aimagicbackend.onrender.com", quota: null });
@@ -31,6 +41,7 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
       authGeneration.current++;
       setSession(s);
       if (s.authenticated) {
+        clearWarning();
         setStep("email");
         setOtp("");
         setError(null);
@@ -38,7 +49,7 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
         setError("Your session ended. Sign in again to continue.");
       }
     });
-    return () => { alive = false; authGeneration.current++; off(); };
+    return () => { alive = false; authGeneration.current++; clearTimeout(warningTimer); offRemote?.(); off(); };
   }, [auth]);
 
   useEffect(() => {
@@ -60,11 +71,13 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
     );
   }
 
+  const logoutNotice = remoteLogoutWarning && !session.authenticated && <p role="status">Signed out on this device. Server sign-out could not be confirmed.</p>;
   if (session.sidecarSync === "pending" || session.verification === "unverified" || session.offline) {
     const pending = session.sidecarSync === "pending";
     const label = pending ? (session.authenticated ? "Account verified and saved. Local integration sync is pending." : session.verification === "signed-out" ? "Signed out on this device. Local integration sync is pending." : "Local integration sync is pending.") : "Saved sign-in could not be verified. Check your connection and retry.";
     return <main role="status" style={{ display: "grid", placeContent: "center", gap: 12, height: "100vh" }}>
       <p>{label}</p>
+      {logoutNotice}
       <p className="muted small">Resolve the connection to open Settings → Live Voice. No device setup can run until sign-in is verified.</p>
       {error && <p role="alert">{error}</p>}
       <button type="button" disabled={busy} onClick={() => {
@@ -244,6 +257,7 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
           </form>
         )}
 
+        {logoutNotice}
         {(error || session.verification === "denied") && (
           <p role="alert" style={{
             margin: "14px 0 0", padding: "8px 10px", borderRadius: 8,

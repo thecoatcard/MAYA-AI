@@ -254,6 +254,8 @@ export async function startCoatcardLive(o: LiveGatewayOptions): Promise<VoiceSes
         ready = true;
         startSignal.removeEventListener("abort", abortStart);
         resolve(connection);
+        const deadline = typeof frame.expires_at === "string" ? Date.parse(frame.expires_at) : NaN;
+        if (Number.isFinite(deadline)) o.events.onSessionDeadline?.(new Date(deadline).toISOString());
         return;
       }
       if (frame?.type === "warning" && frame.code === "DRAINING") {
@@ -299,6 +301,7 @@ export async function startCoatcardLive(o: LiveGatewayOptions): Promise<VoiceSes
       if (frame?.type === "transcript" && (frame.role === "input" || frame.role === "output") && typeof frame.text === "string") {
         const role = frame.role === "input" ? "user" : "model";
         if (frame.final === false) o.events.onCaption?.(frame.text, role);
+        else if (frame.final === true && !frame.text.trim()) o.events.onCaption?.("", role);
         else if (frame.text.trim()) {
           if (role === "model") {
             hasOutputTranscript = true;

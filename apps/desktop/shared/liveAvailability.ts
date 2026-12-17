@@ -30,6 +30,19 @@ export function voiceDisconnectNotice(kind: unknown, code?: unknown) {
   if (kind === "network") return "Live Voice lost its connection. Check your internet and start Voice again.";
   return "Live Voice disconnected. Start Voice again to reconnect.";
 }
+export function liveAuthorizationNotice(expiresAt: unknown, graceMs: unknown, now = Date.now()): string {
+  const expiry = typeof expiresAt === "string" ? Date.parse(expiresAt) : NaN;
+  const advice = "Finish this turn and start Voice again when you’re ready.";
+  if (!Number.isFinite(expiry) || Math.abs(expiry - now) > 24 * 60 * 60 * 1000) return "Live Voice authorization is nearing expiry. " + advice;
+  const seconds = Math.ceil((expiry - now) / 1000);
+  const timing = seconds > 0
+    ? `Live Voice authorization expires in about ${seconds} ${seconds === 1 ? "second" : "seconds"}.`
+    : "Live Voice authorization has expired.";
+  const grace = typeof graceMs === "number" && Number.isSafeInteger(graceMs) && graceMs >= 1000 && graceMs <= 300_000 && expiry + graceMs > now
+    ? ` The connection can briefly stay open for up to ${Math.floor(graceMs / 1000)} seconds after expiry, but it can end sooner.` : "";
+  return timing + grace + " " + advice;
+}
+
 export function liveStartNotice(error: unknown, connected: boolean): string {
   if (connected) {
     const name = typeof error === "object" && error ? (error as { name?: unknown }).name : undefined;

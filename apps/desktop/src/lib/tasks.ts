@@ -10,7 +10,7 @@ export interface TaskStep { id: string; name: string; summary?: string; status: 
 export interface Task {
   id: string; title: string; prompt?: string; status: TaskStatus;
   createdAt?: number; startedAt?: number; finishedAt?: number;
-  todos: Todo[]; result?: string; waitingForUser?: boolean; stepCount?: number; outputLength?: number;
+  todos: Todo[]; result?: string; preflight?: "images" | "mentions"; waitingForUser?: boolean; stepCount?: number; outputLength?: number;
   /** This task's own permission mode (older backends do not send it). */
   mode?: Mode;
   /** Pictures sent with the prompt (references; fetch with attachments.get). */
@@ -40,6 +40,7 @@ export function normalizeTask(d: any): Task | null {
     createdAt: num(d.createdAt), startedAt: num(d.startedAt), finishedAt: num(d.finishedAt),
     todos: Array.isArray(d.todos) ? d.todos.filter((t: any) => t && typeof t.content === "string").map((t: any) => ({ content: t.content, status: String(t.status ?? "pending") })) : [],
     result: typeof d.result === "string" ? d.result : undefined,
+    preflight: status === "failed" && (d.preflight === "images" || d.preflight === "mentions") ? d.preflight : undefined,
     waitingForUser: d.waitingForUser === true || status === "waiting-input",
     stepCount: typeof d.stepCount === "number" ? d.stepCount : Array.isArray(d.steps) ? d.steps.length : undefined,
     outputLength: typeof d.outputLength === "number" ? d.outputLength : typeof d.output === "string" ? d.output.length : undefined,

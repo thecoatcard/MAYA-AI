@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -211,5 +211,45 @@ describe("secrets IPC", () => {
     expect(Object.keys(status.services)).toEqual(["aimagic"]);
     expect(s.apply).not.toHaveBeenCalled();
     expect(s.store.env()).toEqual({});
+  });
+});
+
+describe("OTP encrypted storage write preflight", () => {
+  it("allows a missing first-run vault and removes the throwaway non-secret probe", () => {
+    const dir = tmp();
+    const file = join(dir, "nested", "first-run.json");
+    const {store} = mk({file});
+    expect(store.checkOtpWrite()).toEqual({ok:true});
+    expect(existsSync(file)).toBe(false);
+    expect(readdirSync(join(dir,"nested"))).toEqual([]);
+  });
+
+  it("never modifies malformed or unreadable vault bytes", async () => {
+    const raw = "{ synthetic malformed vault";
+    const {store,file}=mk();
+    writeFileSync(file,raw);
+    expect(store.checkOtpWrite()).toMatchObject({ok:false,code:"STORAGE_CORRUPT"});
+    expect(readFileSync(file,"utf8")).toBe(raw);
+    const second = mk();
+    await second.store.set("aimagic",{token:AIMAGIC_TOKEN});
+    const original=readFileSync(second.file,"utf8");
+    const storeWithBrokenRead=createSecretStore({file:second.file,safeStorage:{...fakeSafe(),decryptString(){throw new Error("fake unavailable key");}}});
+    expect(storeWithBrokenRead.checkOtpWrite()).toMatchObject({ok:false,code:"STORAGE_CORRUPT"});
+    expect(readFileSync(second.file,"utf8")).toBe(original);
+  });
+
+  it("reports a protected filesystem failure without rewriting the saved record", async () => {
+    const {store,file}=mk();
+    await store.set("aimagic",{token:AIMAGIC_TOKEN});
+    const original=readFileSync(file,"utf8");
+    const open = fs.openSync;
+    const check = vi.spyOn(fs,"openSync").mockImplementation((...args:Parameters<typeof fs.openSync>)=>{
+      if (String(args[0]).includes(".otp-check-")) throw new Error("synthetic access denied");
+      return open(...args);
+    });
+    try {
+      expect(store.checkOtpWrite()).toMatchObject({ok:false,code:"STORAGE_UNWRITABLE"});
+      expect(readFileSync(file,"utf8")).toBe(original);
+    } finally { check.mockRestore(); }
   });
 });

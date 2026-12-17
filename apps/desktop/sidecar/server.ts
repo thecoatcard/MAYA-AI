@@ -98,7 +98,7 @@ const deps: Deps = {
       onTodos,
     });
   },
-  makeTaskAgent({ taskId, ask, askUser, showPreview, reviewPlan, cwd, modes, onTool, onToolStart, onToolEnd, onText, onDelta, onTodos, onOutput, onAgentStep }) {
+  makeTaskAgent({ taskId, ask, askUser, showPreview, reviewPlan, cwd, modes, onTool, onToolStart, onToolEnd, onText, onUsage, onDelta, onTodos, onOutput, onAgentStep }) {
     const model = geminiPoolFromEnv();
     const guardedWorker = guardedWorkersEnabled(process.env) ? nativeGuardedWorker(workspace, cwd) : undefined;
     const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd });
@@ -115,6 +115,7 @@ const deps: Deps = {
       onToolStart,
       onToolEnd,
       onText,
+      onUsage,
       onDelta,
       onTodos,
     });

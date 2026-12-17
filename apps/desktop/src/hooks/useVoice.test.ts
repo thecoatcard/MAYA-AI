@@ -38,7 +38,7 @@ import { livePlaybackNotice, useVoice } from "./useVoice.js";
 import { notify } from "../lib/workbench/notify.js";
 import { intents } from "../lib/sidebar/intents.js";
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 function fixture() {
   harness.slots = [];
@@ -192,6 +192,39 @@ it.each([undefined, "revoked", "backpressure"])("LIVE-19 cuts output rather than
   expect(engine.drainPlayback).not.toHaveBeenCalled();
   expect(engine.close).toHaveBeenCalledOnce();
   expect(f.render().live).toBe(false);
+});
+
+it("LIVE-16 clears only the matching role's interim caption on an empty final", async () => {
+  const f = fixture();
+  harness.prepare.mockResolvedValue({ ok: true });
+  await f.render().toggleVoice();
+  f.event("voice.caption", { role: "model", text: "Current model caption" });
+  f.event("voice.caption", { role: "user", text: "" });
+  expect(f.render().caption).toEqual({ role: "model", text: "Current model caption" });
+  f.event("voice.caption", { role: "model", text: "" });
+  expect(f.render().caption).toBeNull();
+});
+
+it("LIVE-06/LIVE-08 warn about the active lease and authorization without restarting Voice", async () => {
+  const f = fixture();
+  harness.prepare.mockResolvedValue({ ok: true });
+  vi.useFakeTimers();
+  await f.render().toggleVoice();
+  vi.mocked(notify.push).mockClear();
+  f.event("voice.sessionDeadline", { expiresAt: new Date(Date.now() + 40_000).toISOString() });
+  await vi.advanceTimersByTimeAsync(9_000);
+  expect(notify.push).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(notify.push).toHaveBeenCalledWith(expect.objectContaining({ key: "voice-session-deadline" }));
+  f.event("voice.authExpiring", { expiresAt: new Date(Date.now() + 12_000).toISOString(), graceMs: 3000 });
+  expect(notify.push).toHaveBeenCalledWith(expect.objectContaining({ key: "voice-auth-expiring",
+    text: expect.stringMatching(/12 seconds.*up to 3 seconds.*can end sooner/) }));
+  expect(f.tp.request).toHaveBeenCalledTimes(1);
+  f.event("voice.sessionDeadline", { expiresAt: new Date(Date.now() + 40_000).toISOString() });
+  f.render().stopSession();
+  vi.mocked(notify.push).mockClear();
+  await vi.advanceTimersByTimeAsync(40_000);
+  expect(notify.push).not.toHaveBeenCalled();
 });
 
 it("V09 keeps Speaking through turnComplete until local playback drains", async () => {

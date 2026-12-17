@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { GenerateRequest, Message } from "@coatcard/core";
-import { fallbackPool, ModelsUnavailableError, type Slot } from "./pool.js";
+import { aimagicPool, fallbackPool, ModelsUnavailableError, type Slot } from "./pool.js";
 
 const ok = (t: string) => ({ generate: async () => ({ role: "model" as const, parts: [{ type: "text" as const, text: t }] }) });
 const err = (status: number, message = "x") => ({ generate: async () => { throw Object.assign(new Error(message), { status }); } });
@@ -8,6 +8,56 @@ const slot = (id: string, keyId: string, model: string, provider: Slot["provider
 const req = { system: "", messages: [], tools: [] };
 const text = async (p: ReturnType<typeof fallbackPool>) => ((await p.generate(req)).parts[0] as any).text;
 const malformed: Message = { role: "model", parts: [], finishReason: "MALFORMED_FUNCTION_CALL" };
+
+describe("AiMagic account-wide responses", () => {
+  const body = (value: object, status = 200) => new Response(JSON.stringify(value), {
+    status, headers: { "content-type": "application/json" },
+  });
+  const scope = { token: "synthetic-account-token", models: ["first", "second", "third"] };
+
+  it.each([
+    ["RATE_LIMIT_EXCEEDED", 7, 7_000],
+    ["DAILY_LIMIT_EXCEEDED", 54_321, 54_321_000],
+    ["DAILY_LIMIT_EXCEEDED", 172_800, 86_400_000],
+  ])("stops at one %s attempt and honors the bounded structured reset", async (code, seconds, delay) => {
+    let t = 0;
+    const fetchImpl = vi.fn()
+      .mockResolvedValueOnce(body({ code, reset_in_seconds: seconds, error: "fixture retry in 1s" }, 429))
+      .mockImplementation(() => Promise.resolve(body({ text: "ready" })));
+    const pool = aimagicPool({ ...scope, fetchImpl }, { now: () => t, maxWaitMs: 0 });
+    await expect(pool.generate(req)).rejects.toMatchObject({ code, retryAfterMs: delay });
+    t = delay - 1;
+    await expect(pool.generate(req)).rejects.toMatchObject({ code, retryAfterMs: 1 });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    const other = aimagicPool({ ...scope, token: "other-fixture-token", fetchImpl }, { now: () => t });
+    expect(await text(other)).toBe("ready");
+    t = delay;
+    expect(await text(pool)).toBe("ready");
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(["MAINTENANCE_MODE", "GENERATION_DISABLED"])("stops this turn on typed %s; an explicit later attempt can recover", async code => {
+    const fetchImpl = vi.fn().mockResolvedValueOnce(body({ code, error: "fixture" }, 503))
+      .mockResolvedValueOnce(body({ text: "ready" }));
+    const pool = aimagicPool({ ...scope, fetchImpl });
+    await expect(pool.stream!(req, vi.fn())).rejects.toMatchObject({ status: 503, code });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(await text(pool)).toBe("ready");
+  });
+
+  it("allows fallback for untyped gateway capacity and preserves local provider fallback", async () => {
+    const fetchImpl = vi.fn().mockResolvedValueOnce(body({ code: "POOL_EXHAUSTED" }, 503))
+      .mockResolvedValueOnce(body({ text: "fallback" }));
+    const pool = aimagicPool({ ...scope, fetchImpl }, { maxWaitMs: 0 });
+    expect(await text(pool)).toBe("fallback");
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    const local = fallbackPool([
+      slot("first", "first", "a", { generate: async () => { throw Object.assign(new Error("quota"), { status: 429, code: "DAILY_LIMIT_EXCEEDED" }); } }),
+      slot("second", "second", "b", ok("local fallback")),
+    ]);
+    expect(await text(local)).toBe("local fallback");
+  });
+});
 
 describe("fallbackPool", () => {
   it("quota: next key takes over, exhausted slot cools down then recovers", async () => {

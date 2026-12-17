@@ -5,7 +5,7 @@ import { micOpen } from "../audio/gate.js";
 import { emitLevel, simulatedLevel } from "../audio/levels.js";
 import { layoutStore } from "../lib/layout/store.js";
 import { notify } from "../lib/workbench/notify.js";
-import { liveStartNotice, voiceDisconnectNotice } from "../../shared/liveAvailability.js";
+import { liveAuthorizationNotice, liveStartNotice, voiceDisconnectNotice } from "../../shared/liveAvailability.js";
 import { openSettingsSection } from "../workbench/settingsNav.js";
 import { getAuthApi } from "../lib/auth.js";
 
@@ -41,6 +41,7 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
   const [caption, setCaption] = useState<{ text: string; role: "user" | "model" } | null>(null);
   const liveRef = useRef(false);
   const sessionEpoch = useRef(0);
+  const deadlineWarning = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const handsFreeRef = useRef(false);
   const starting = useRef<{ controller: AbortController; promise: Promise<boolean> } | null>(null);
   const attempt = useRef<AbortController | null>(null);
@@ -98,18 +99,29 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
     }
     else if (ev === "voice.caption") {
       const text = typeof d?.text === "string" ? d.text.slice(0, 500) : "";
-      setCaption(text.trim() ? { text, role: d.role === "user" ? "user" : "model" } : null);
+      const role = d?.role === "user" ? "user" : d?.role === "model" ? "model" : null;
+      if (role) setCaption(current => text.trim() ? { text, role } : current?.role === role ? null : current);
     }
     else if (ev === "voice.transcript") { setCaption(null); if (tp.mock && d.role !== "user") sim.current.speakUntil = performance.now() + 2400; onT.current(d.role === "user" ? "user" : "model", String(d.text ?? "")); }
     else if (ev === "voice.turnComplete") { setCaption(null); if (!audio.hasPlayback) setStatus("listening"); }
     else if (ev === "voice.interrupted") { setCaption(null); audio.flush(); setStatus("listening"); }
     else if (ev === "voice.draining") notify.push({ tone: "info", key: "voice-draining", text: "AiMagic Live is preparing to restart. Finish this turn if you can." });
-    else if (ev === "voice.authExpiring") notify.push({ tone: "info", key: "voice-auth-expiring", text: "Live Voice authorization is nearing expiry. Finish your turn and restart voice when it disconnects." });
+    else if (ev === "voice.sessionDeadline") {
+      clearTimeout(deadlineWarning.current);
+      const owner = sessionEpoch.current;
+      const remaining = typeof d?.expiresAt === "string" ? Date.parse(d.expiresAt) - Date.now() : NaN;
+      if (remaining > 0 && remaining <= 24 * 60 * 60 * 1000) deadlineWarning.current = setTimeout(() => {
+        if (owner !== sessionEpoch.current || !liveRef.current) return;
+        notify.push({ tone: "info", key: "voice-session-deadline", text: "This Live Voice session is nearing its time limit. Finish this turn, then start Voice again if you want to continue." });
+      }, Math.max(0, remaining - 30_000));
+    }
+    else if (ev === "voice.authExpiring") notify.push({ tone: "info", key: "voice-auth-expiring", text: liveAuthorizationNotice(d?.expiresAt, d?.graceMs) });
     else if (ev === "voice.reconnect") setStatus(`reconnecting ${d.from} -> ${d.to}`);
     else if (ev === "voice.closed" || ev === "sidecar.disconnected") {
       const completed = ev === "voice.closed" && d?.code === "completed";
       const sessionLimit = ev === "voice.closed" && d?.code === "session_limit";
       const drain = !tp.mock && liveRef.current && (completed || sessionLimit);
+      clearTimeout(deadlineWarning.current);
       sessionEpoch.current++;
       setCaption(null);
       attempt.current?.abort();
@@ -126,6 +138,7 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
   }), [tp, audio, reportPlayback]);
 
   const endSession = useCallback((graceful: boolean) => {
+    clearTimeout(deadlineWarning.current);
     sessionEpoch.current++;
     setCaption(null);
     attempt.current?.abort();
@@ -288,6 +301,7 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
   }, [tp, live]);
 
   useEffect(() => () => {
+    clearTimeout(deadlineWarning.current);
     attempt.current?.abort();
     if (starting.current || liveRef.current) {
       tp.call("voice.stop");

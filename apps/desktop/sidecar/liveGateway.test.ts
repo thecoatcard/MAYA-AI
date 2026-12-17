@@ -22,7 +22,7 @@ const setup = () => {
   const ws = new SocketFixture();
   const socket = vi.fn(() => ws);
   const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json(ticket, { status: 201 }));
-  const events = { onAudio: vi.fn(), onText: vi.fn(), onClose: vi.fn(), onInterrupted: vi.fn(), onAuthExpiring: vi.fn(), onCaption: vi.fn(), onTurnComplete: vi.fn(), onDraining: vi.fn() };
+  const events = { onAudio: vi.fn(), onText: vi.fn(), onClose: vi.fn(), onInterrupted: vi.fn(), onAuthExpiring: vi.fn(), onSessionDeadline: vi.fn(), onCaption: vi.fn(), onTurnComplete: vi.fn(), onDraining: vi.fn() };
   const cancel = new AbortController();
   return { ws, socket, fetch, events, cancel, args: { identity, fetch, socket, events, signal: cancel.signal } };
 };
@@ -166,6 +166,28 @@ describe("Coatcard native Live client", () => {
     mismatch.frame({ type: "closing", code: "SESSION_LIMIT" });
     mismatch.ws.dispatchEvent(Object.assign(new Event("close"), { code: 1000, wasClean: true }));
     expect(mismatch.events.onClose).toHaveBeenCalledExactlyOnceWith(expect.any(String), "limit_unconfirmed");
+  });
+
+  it("LIVE-16: forwards an empty final as a caption clear, never as chat history", async () => {
+    const f = await openedTextFixture();
+    f.frame({ type: "transcript", role: "input", text: "interim words", final: false });
+    f.frame({ type: "transcript", role: "input", text: "", final: true, finished: true });
+    expect(f.events.onCaption.mock.calls).toEqual([["interim words", "user"], ["", "user"]]);
+    expect(f.events.onText).not.toHaveBeenCalled();
+    f.session.close();
+  });
+
+  it("LIVE-06: emits only the verified ready frame's deadline", async () => {
+    const f = setup();
+    const opening = startCoatcardLive(f.args);
+    await vi.waitFor(() => expect(f.socket).toHaveBeenCalledOnce());
+    f.ws.dispatchEvent(new Event("open"));
+    const expires_at = new Date(Date.now() + 40_000).toISOString();
+    f.ws.frame(JSON.stringify({ type: "ready", session_id: "other-session", expires_at }));
+    expect(f.events.onSessionDeadline).not.toHaveBeenCalled();
+    f.ws.frame(JSON.stringify({ type: "ready", session_id: ticket.session_id, expires_at }));
+    (await opening).close();
+    expect(f.events.onSessionDeadline).toHaveBeenCalledExactlyOnceWith(expires_at);
   });
 
   it("LIVE-15: presents ordinary visible text exactly once before turn completion, never hidden thoughts", async () => {

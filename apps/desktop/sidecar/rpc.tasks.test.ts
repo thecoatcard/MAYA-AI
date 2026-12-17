@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TaskManager } from "./tasks.js";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MemoryStore, ModeController } from "@coatcard/core";
@@ -94,6 +94,49 @@ describe("background task admission ownership", () => {
     releases[1]!(new Error("Cancelled"));
     await until(() => tasks.runningCount() === 0);
     expect(tasks.get(b.id).status).toBe("cancelled");
+  });
+});
+
+describe("background task required context", () => {
+  it("blocks a partially missing image batch and admits it only after explicit retry with all images", async () => {
+    const cwd = await tmp();
+    const send = vi.fn(async () => "done");
+    const refs = ["one", "two"].map(id => ({ id, name: id + ".png", mime: "image/png", bytes: 2 }));
+    const parts = refs.map(ref => ({ type: "image" as const, ref: ref.id, mime: ref.mime, data: "AAA=" }));
+    const loadImages = vi.fn().mockResolvedValueOnce(parts.slice(0, 1)).mockResolvedValueOnce(parts);
+    const tasks = new TaskManager({ cwd, makeAgent: () => ({ send }), loadImages, emit: () => {} });
+    const t = tasks.create("describe both images");
+    tasks.setImages(t.id, refs);
+    tasks.start(t.id);
+    await until(() => tasks.runningCount() === 0);
+    expect(tasks.get(t.id)).toMatchObject({ status: "failed", preflight: "images", images: refs,
+      result: expect.stringContaining("No model request was sent") });
+    expect(send).not.toHaveBeenCalled();
+    tasks.start(t.id);
+    await until(() => tasks.runningCount() === 0);
+    expect(send).toHaveBeenCalledExactlyOnceWith("describe both images", { images: parts });
+    expect(tasks.get(t.id)).toMatchObject({ status: "done", result: "done" });
+    expect(tasks.get(t.id).preflight).toBeUndefined();
+  });
+
+  it("keeps an unreadable mention task unsent, then accepts an explicit retry after restore", async () => {
+    const send = vi.fn(async () => "done");
+    const s = await setup(() => ({ send }));
+    try {
+      const original = "Summarize @fixture.txt";
+      const { id } = await s.ok("tasks.create", { prompt: original });
+      await s.ok("tasks.start", { id });
+      await until(() => s.rpc.tasks.runningCount() === 0);
+      expect(await s.ok("tasks.get", { id })).toMatchObject({ status: "failed", preflight: "mentions",
+        prompt: original, result: expect.stringContaining("removed or replaced") });
+      expect(send).not.toHaveBeenCalled();
+      await writeFile(join(s.cwd, "fixture.txt"), "Synthetic restored notes");
+      expect(send).not.toHaveBeenCalled();
+      await s.ok("tasks.start", { id });
+      await until(() => s.rpc.tasks.runningCount() === 0);
+      expect(send).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("Synthetic restored notes"));
+      expect(await s.ok("tasks.get", { id })).toMatchObject({ status: "done", prompt: original });
+    } finally { await s.rpc.shutdown(); }
   });
 });
 
