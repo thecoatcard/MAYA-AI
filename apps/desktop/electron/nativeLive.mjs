@@ -8,6 +8,7 @@ const UNAVAILABLE = "AiMagic Live is not available for this account right now. T
 const NEEDS_SETUP = "Enable AiMagic Live in Settings before using the microphone.";
 const SIGN_IN = "Sign in to AiMagic in Settings first.";
 const SECURE = "Secure credential storage is required to enable AiMagic Live.";
+const ROTATION_UNCONFIRMED = "Could not confirm Live Voice renewal. Check your AiMagic devices before enrolling again.";
 const TOKEN = /^[A-Za-z0-9._~-]{16,8192}$/;
 const ID = /^[A-Za-z0-9_-]{1,128}$/;
 const emailKey = (email) => typeof email === "string" ? email.trim().toLowerCase() : "";
@@ -117,6 +118,8 @@ export function nativeLiveController({ auth, vault, confirm, deliver, platform, 
         if (!vault.available()) return { available: false, enrolled: false, error: SECURE };
         const existing = vault.load();
         const eligible = await available(session);
+        if (existing?.account === session.account && existing.rotationPending)
+          return { available: false, enrolled: false, error: ROTATION_UNCONFIRMED };
         return { available: eligible, enrolled: existing?.account === session.account, ...(eligible ? {} : { error: UNAVAILABLE }) };
       } catch { return { available: false, enrolled: false, error: UNAVAILABLE }; }
     }),
@@ -126,7 +129,9 @@ export function nativeLiveController({ auth, vault, confirm, deliver, platform, 
         if (!session) return { ok: false, error: SIGN_IN };
         if (!vault.available()) return { ok: false, error: SECURE };
         if (!(await available(session))) return { ok: false, error: UNAVAILABLE };
-        if (vault.load()?.account === session.account) return { ok: true };
+        const existing = vault.load();
+        if (existing?.account === session.account) return existing.rotationPending
+          ? { ok: false, error: ROTATION_UNCONFIRMED } : { ok: true };
         if (!(await confirm(LIVE_DISCLOSURE))) return { ok: false, cancelled: true };
         if (!same(session)) return { ok: false, error: SIGN_IN };
         try { vault.ensureWritable(); } catch { return { ok: false, error: SECURE }; }
@@ -153,17 +158,30 @@ export function nativeLiveController({ auth, vault, confirm, deliver, platform, 
         if (!vault.available()) return { ok: false, error: SECURE };
         let device = vault.load();
         if (device?.account !== session.account) return { ok: false, error: NEEDS_SETUP };
+        if (device.rotationPending) return { ok: false, error: ROTATION_UNCONFIRMED };
         if (device.expiresAt <= now() + 30_000) {
           if (!(await available(session))) return { ok: false, error: UNAVAILABLE };
-          // Remove the old rotation token before sending. An uncertain reply must not retry a consumed token.
-          vault.clear();
-          const res = await request(session.origin, "/auth/v2/installations/refresh", null, {
-            refresh_token: device.refreshToken, installation_id: device.installationId,
-          });
-          if (!res.ok || !same(session)) return { ok: false, error: NEEDS_SETUP };
-          device = nativeSession(await res.json(), session.account, device.installationId);
+          try { vault.ensureWritable(); } catch { return { ok: false, error: SECURE }; }
           if (!same(session)) return { ok: false, error: SIGN_IN };
-          vault.save(device);
+          // Keep the previous encrypted record but make it unusable before a request
+          // can consume its refresh token. A failed atomic save is pre-dispatch.
+          try { vault.save({ ...device, rotationPending: true }); }
+          catch { return { ok: false, error: SECURE }; }
+          try {
+            const res = await request(session.origin, "/auth/v2/installations/refresh", null, {
+              refresh_token: device.refreshToken, installation_id: device.installationId,
+            });
+            const body = await res.json();
+            if (!same(session)) return { ok: false, error: SIGN_IN };
+            if (!res.ok) {
+              if (res.status === 401 && body?.error === "installation_revoked") vault.clear();
+              return { ok: false, error: ROTATION_UNCONFIRMED };
+            }
+            const replacement = nativeSession(body, session.account, device.installationId);
+            if (replacement.refreshToken === device.refreshToken) return { ok: false, error: ROTATION_UNCONFIRMED };
+            vault.save(replacement);
+            device = replacement;
+          } catch { return { ok: false, error: ROTATION_UNCONFIRMED }; }
         }
         if (!(await nativeStatus(session, device))) return { ok: false, error: UNAVAILABLE };
         await deliver({ installationId: device.installationId, accessToken: device.accessToken });
