@@ -163,9 +163,35 @@ describe("cache and rate limit", () => {
 });
 
 describe("sanitizeQuery", () => {
-  it("collapses control chars/newlines, caps length, rejects empty", () => {
+  it("CX28: rejects long normalized queries without touching either provider", async () => {
+    const exec = vi.fn(fakeExec({ installed: false }));
+    const hop = vi.fn(hopOf(200, ddgHtml(1)));
+    const e = new SearchEngine({ exec, resolve: pub, hop, sleep: noSleep, env: {} });
+    await expect(e.search({ query: "x".repeat(401), max: 5, kind: "text" })).rejects.toThrow(/400 characters/);
+    expect(exec).not.toHaveBeenCalled();
+    expect(hop).not.toHaveBeenCalled();
+  });
+  it("CX30: shares tracker-aware deduplication across DDGS and native but preserves distinct search values and routes", async () => {
+    const urls = [
+      "https://www.site.test/item?mode=one&utm_source=fixture#heading",
+      "http://site.test/item?mode=one&gclid=fixture",
+      "https://site.test/item?mode=two",
+      "https://site.test/item?mode=one#/route",
+    ];
+    const rows = urls.map((url, i) => ({ title: `Fixture ${i}`, href: url, body: "" }));
+    const html = rows.map((r) => `<div class="result"><a class="result__a" href="${r.href.replace(/&/g, "&amp;")}">${r.title}</a></div>`).join("");
+    for (const native of [true, false]) {
+      const e = new SearchEngine({ exec: fakeExec({ installed: true, out: JSON.stringify(rows) }), resolve: pub, hop: hopOf(200, html), sleep: noSleep,
+        env: { COATCARD_WEB_BACKEND: native ? "native" : "ddgs" } });
+      const out = await e.search({ query: "fixture", kind: "text", max: 5 });
+      expect(out.results.map((r) => r.title)).toEqual(["Fixture 0", "Fixture 2", "Fixture 3"]);
+      expect(out.results[0]?.url).toBe(urls[0]);
+    }
+  });
+  it("collapses control chars/newlines, rejects excessive length and empty input", () => {
     expect(sanitizeQuery("a\nb\t\u0000c   d")).toBe("a b c d");
-    expect(sanitizeQuery("x".repeat(1000))).toHaveLength(400);
+    expect(sanitizeQuery("x".repeat(400))).toHaveLength(400);
+    expect(() => sanitizeQuery("x".repeat(401))).toThrow(/400 characters/);
     expect(() => sanitizeQuery(" \n ")).toThrow(/empty/);
   });
 });

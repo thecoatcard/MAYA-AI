@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 vi.mock("@octokit/rest", () => ({ Octokit: class { constructor(public o: any) {} } }));
-import { githubTools } from "./index.js";
+import { githubTools, explainError } from "./index.js";
 
 const ctx = { cwd: "." };
 const by = (t: any[], n: string) => t.find((x) => x.name === n)!;
@@ -68,6 +68,26 @@ describe("github tools", () => {
     expect(first).toContain("pass page: 2");
     expect(await t.run({ ...args, page: 30 }, ctx)).toContain("limited to 30 pages");
     expect(listFiles).toHaveBeenCalledTimes(2);
+  });
+  it("CX23/CX24: distinguishes unknown reset and HTTP 429 without masking primary response", () => {
+    for (const reset of [undefined, "garbage", "999999999999999", "", "0"]) {
+      expect(explainError({ status: 403, message: "limit", response: { headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": reset } } }).message).toMatch(/rate limit exceeded; reset time unavailable/);
+    }
+    expect(explainError({ status: 429, message: "slow", response: { headers: {} } }).message).toMatch(/rate-limiting.*429/);
+    expect(explainError({ status: 403, message: "denied" }).message).toMatch(/forbidden/);
+    expect(explainError({ status: 429, message: "slow", response: { headers: { "retry-after": "14" } } }).message).toMatch(/retry after 14s/);
+  });
+  it("CX25: does not invent UTF-8 contents for binary or provider-unavailable files", async () => {
+    const getContent = vi.fn().mockResolvedValueOnce({ data: { type: "file", encoding: "base64", content: Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString("base64") } })
+      .mockResolvedValueOnce({ data: { type: "file", encoding: "base64", content: Buffer.from([65, 0, 66]).toString("base64") } })
+      .mockResolvedValueOnce({ data: { type: "file", encoding: "none", content: "" } })
+      .mockResolvedValueOnce({ data: { type: "file", encoding: "base64", content: Buffer.from("café").toString("base64") } });
+    const t = by(githubTools({ client: { repos: { getContent } } }), "gh_get_file");
+    const args = { owner: "a", repo: "b", path: "fixture" };
+    expect(await t.run(args, ctx)).toMatch(/binary or.*not valid UTF-8/);
+    expect(await t.run(args, ctx)).toMatch(/binary or.*not valid UTF-8/);
+    expect(await t.run(args, ctx)).toMatch(/unavailable as UTF-8/);
+    expect(await t.run(args, ctx)).toContain("café");
   });
   it("decodes and truncates files", async () => {
     const content = Buffer.from("x".repeat(30000)).toString("base64");

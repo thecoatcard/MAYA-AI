@@ -46,7 +46,7 @@ export function webGuidance(env: NodeJS.ProcessEnv = process.env, now: Date = ne
 const clamp = (n: number | undefined, lo: number, hi: number, d: number) => (typeof n === "number" && Number.isFinite(n) ? Math.min(hi, Math.max(lo, Math.floor(n))) : d);
 
 const searchSchema = z.object({
-  query: z.string().min(1).max(1000).describe("Search query (keep it short and specific; no private data)."),
+  query: z.string().min(1).max(1000).describe("Search query (maximum 400 after whitespace normalization; no private data)."),
   max_results: z.number().int().optional().describe("Number of results, default 6, max 15."),
   kind: z.enum(["text", "news"]).optional().describe("text (default) or news."),
   region: z.string().max(10).optional().describe("Region code like us-en, uk-en, de-de."),

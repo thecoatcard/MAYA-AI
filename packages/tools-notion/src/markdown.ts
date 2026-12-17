@@ -59,9 +59,35 @@ function block(type: string, text: string, extra: Block = {}): Block {
   return { object: "block", type, [type]: { rich_text: richText(text), ...extra } };
 }
 
+function parseTableRow(line: string): string[] | undefined {
+  const s = line.trim();
+  if (!s.includes("|")) return;
+  const cells: string[] = [];
+  let cell = "", pipes = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]!;
+    if (ch === "\\" && s[i + 1] === "|") { cell += "|"; i++; }
+    else if (ch === "|") { pipes++; cells.push(cell.trim()); cell = ""; }
+    else cell += ch;
+  }
+  cells.push(cell.trim());
+  if (!pipes) return;
+  if (s.startsWith("|")) cells.shift();
+  if (/([^\\]|^)\|$/.test(s)) cells.pop();
+  return cells.length ? cells : undefined;
+}
+
+function tableBlock(rows: string[][]): Block {
+  return { object: "block", type: "table", table: {
+    table_width: rows[0]!.length, has_column_header: true, has_row_header: false,
+    children: rows.map((r) => ({ object: "block", type: "table_row", table_row: { cells: r.map(richText) } })),
+  } };
+}
+
 export function markdownToBlocks(md: string): Block[] {
-  const lines = md.replace(/\r\n/g, "\n").split("\n");
+  const lines = md.replace(/\r\n?/g, "\n").split("\n");
   const blocks: Block[] = [];
+  const list: { indent: number; block: Block }[] = [];
   let para: string[] = [];
   const flush = () => {
     if (para.length) blocks.push(block("paragraph", para.join("\n")));
@@ -69,17 +95,48 @@ export function markdownToBlocks(md: string): Block[] {
   };
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
-    const fence = /^```(\S*)\s*$/.exec(line);
+    const fence = /^ {0,3}(`{3,}|~{3,})\s*([^\s`~]*)\s*$/.exec(line);
     if (fence) {
-      flush();
+      flush(); list.length = 0;
       const code: string[] = [];
+      const end = new RegExp(`^ {0,3}${fence[1]![0]}{${fence[1]!.length},}\\s*$`);
       i++;
-      while (i < lines.length && !/^```\s*$/.test(lines[i]!)) code.push(lines[i++]!);
-      // code content is literal: no inline parsing
-      const text = code.join("\n");
-      blocks.push({ object: "block", type: "code", code: { rich_text: chunkText(text).map((content) => ({ type: "text", text: { content } })), language: fence[1] || "plain text" } });
+      while (i < lines.length && !end.test(lines[i]!)) code.push(lines[i++]!);
+      blocks.push({ object: "block", type: "code", code: { rich_text: chunkText(code.join("\n")).map((content) => ({ type: "text", text: { content } })), language: fence[2] || "plain text" } });
       continue;
     }
+    const header = parseTableRow(line);
+    const separator = i + 1 < lines.length && header ? parseTableRow(lines[i + 1]!) : undefined;
+    if (header && separator && header.length === separator.length && separator.every((x) => /^:?-{3,}:?$/.test(x))) {
+      flush(); list.length = 0;
+      const rows = [header];
+      i += 2;
+      for (; i < lines.length; i++) {
+        const row = parseTableRow(lines[i]!);
+        if (!row || row.length !== header.length) break; // keep ragged text outside the structured table
+        rows.push(row);
+      }
+      i--;
+      blocks.push(tableBlock(rows));
+      continue;
+    }
+    const item = /^([ \t]*)([-*+]|\d+[.)])\s+(.*)$/.exec(line);
+    if (item && !/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+      flush();
+      const width = [...item[1]!].reduce((n, ch) => n + (ch === "\t" ? 4 - n % 4 : 1), 0);
+      while (list.length && list.at(-1)!.indent >= width) list.pop();
+      const text = item[3]!;
+      const todo = /^\[([ xX])\]\s+(.*)$/.exec(text);
+      const next = todo && !/^\d/.test(item[2]!) ? block("to_do", todo[2]!, { checked: todo[1] !== " " })
+        : block(/^\d/.test(item[2]!) ? "numbered_list_item" : "bulleted_list_item", text);
+      const parent = list.at(-1)?.block;
+      if (parent) (parent[parent.type].children ??= []).push(next);
+      else blocks.push(next);
+      list.push({ indent: width, block: next });
+      continue;
+    }
+    if (!line.trim()) { flush(); continue; }
+    list.length = 0;
     let m: RegExpExecArray | null;
     if ((m = /^(#{1,6})\s+(.*)$/.exec(line))) {
       flush();
@@ -90,17 +147,6 @@ export function markdownToBlocks(md: string): Block[] {
     } else if ((m = /^>\s?(.*)$/.exec(line))) {
       flush();
       blocks.push(block("quote", m[1]!));
-    } else if ((m = /^\s*[-*+]\s+\[([ xX])\]\s+(.*)$/.exec(line))) {
-      flush();
-      blocks.push(block("to_do", m[2]!, { checked: m[1] !== " " }));
-    } else if ((m = /^\s*[-*+]\s+(.*)$/.exec(line))) {
-      flush();
-      blocks.push(block("bulleted_list_item", m[1]!));
-    } else if ((m = /^\s*\d+[.)]\s+(.*)$/.exec(line))) {
-      flush();
-      blocks.push(block("numbered_list_item", m[1]!));
-    } else if (line.trim() === "") {
-      flush();
     } else para.push(line);
   }
   flush();
@@ -159,7 +205,13 @@ export function blocksToMarkdown(blocks: Block[]): string {
       case "numbered_list_item": out.push(`${n}. ${t}${sub()}`); break;
       case "to_do": out.push(`- [${d.checked ? "x" : " "}] ${t}${sub()}`); break;
       case "toggle": out.push(`- > ${t}${sub()}`); break;
-      case "code": out.push("```" + (d.language === "plain text" ? "" : d.language ?? "") + "\n" + plain(d.rich_text) + "\n```"); break;
+      case "code": {
+        const body = plain(d.rich_text);
+        const runs = body.match(/`+/g) ?? [];
+        const fence = "`".repeat(runs.reduce((max, run) => Math.max(max, run.length + 1), 3));
+        out.push(fence + (d.language === "plain text" ? "" : d.language ?? "") + "\n" + body + "\n" + fence);
+        break;
+      }
       case "quote": out.push(`> ${t.split("\n").join("\n> ")}${kids.length ? "\n" + indent(blocksToMarkdown(kids), "> ") : ""}`); break;
       case "callout": out.push(`> ${d.icon?.emoji ? d.icon.emoji + " " : ""}${t}${kids.length ? "\n" + indent(blocksToMarkdown(kids), "> ") : ""}`); break;
       case "divider": out.push("---"); break;
@@ -181,7 +233,13 @@ export function blocksToMarkdown(blocks: Block[]): string {
         if (rows.length) {
           const w = Math.max(...rows.map((r: string[]) => r.length));
           const line = (r: string[]) => `| ${Array.from({ length: w }, (_, i) => r[i] ?? "").join(" | ")} |`;
-          out.push([line(rows[0]!), `|${" --- |".repeat(w)}`, ...rows.slice(1).map(line)].join("\n"));
+          if (d.has_column_header === true) out.push([line(rows[0]!), `|${" --- |".repeat(w)}`, ...rows.slice(1).map(line)].join("\n"));
+          else {
+            // GFM tables force a header row; HTML preserves all records as body rows.
+            const escape = (text: string) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\\\|/g, "|");
+            const body = rows.map((r: string[]) => `<tr>${Array.from({ length: w }, (_, i) => `<td>${escape(r[i] ?? "")}</td>`).join("")}</tr>`);
+            out.push(["<table><tbody>", ...body, "</tbody></table>"].join("\n"));
+          }
         }
         break;
       }

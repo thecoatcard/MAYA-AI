@@ -251,17 +251,32 @@ export function gmailTools(cfg?: Partial<GmailConfig>): Tool[] {
         const sorted = [...found].sort((x, y) => y - x);
         const uids = sorted.slice(off, off + lim);
         const out: any[] = [];
+        let partialFetch = false;
         if (uids.length) {
-          for await (const m of client.fetch(uids, { uid: true, envelope: true, source: { start: 0, maxLength: 6000 } } as any, { uid: true })) {
-            const snippet = m.source ? (await parse(m.source)).text.replace(/\s+/g, " ").slice(0, 160) : "";
-            out.push({
-              uid: m.uid, mailbox, message: { uid: m.uid, mailbox, ...(uidValidity ? { uidValidity } : {}) }, from: (m.envelope?.from ?? []).map((f: any) => f.address ? `${f.name ?? ""} <${f.address}>`.trim() : "").join(", "),
-              subject: m.envelope?.subject ?? "", date: m.envelope?.date ? new Date(m.envelope.date).toISOString() : "", snippet,
-            });
+          try {
+            for await (const m of client.fetch(uids, { uid: true, envelope: true, source: { start: 0, maxLength: 6000 } } as any, { uid: true })) {
+              let snippet = "";
+              let snippetStatus: "source_unavailable" | "parse_failed" | undefined;
+              if (!m.source) snippetStatus = "source_unavailable";
+              else {
+                try { snippet = (await parse(m.source)).text.replace(/\s+/g, " ").slice(0, 160); }
+                catch { snippetStatus = "parse_failed"; }
+              }
+              const date = m.envelope?.date ? new Date(m.envelope.date) : null;
+              out.push({
+                uid: m.uid, mailbox, message: { uid: m.uid, mailbox, ...(uidValidity ? { uidValidity } : {}) }, from: (m.envelope?.from ?? []).map((f: any) => f.address ? `${f.name ?? ""} <${f.address}>`.trim() : "").join(", "),
+                subject: m.envelope?.subject ?? "", date: date && Number.isFinite(date.getTime()) ? date.toISOString() : "", snippet,
+                ...(snippetStatus ? { snippetStatus } : {}),
+              });
+            }
+          } catch (error) {
+            if (!out.length) throw error;
+            partialFetch = true;
           }
         }
         out.sort((x, y) => y.uid - x.uid);
-        const note = `${found.length} match(es); showing ${out.length} from offset ${off}${off + lim < found.length ? `; next offset ${off + lim}` : ""}`;
+        const missing = out.filter((row) => row.snippetStatus).length;
+        const note = `${found.length} match(es); showing ${out.length} from offset ${off}${off + lim < found.length ? `; next offset ${off + lim}` : ""}${missing ? `; ${missing} snippet(s) unavailable (message metadata retained)` : ""}${partialFetch ? `; partial page, ${uids.length - out.length} requested message(s) could not be loaded. To recheck this page use offset ${off}` : ""}`;
         return wrap(`${note}\n${JSON.stringify(out, null, 2)}`);
       }));
     },
