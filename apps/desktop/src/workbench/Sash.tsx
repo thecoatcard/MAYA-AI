@@ -44,6 +44,7 @@ export function Sash(p: SashProps) {
     pr.current.onDragEnd(cancelled ? d.startSize : d.raw, cancelled);
   };
   useEffect(() => () => { if (drag.current) finish(true); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (p.disabled && drag.current) finish(true); }, [p.disabled]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const down = (e: PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 || p.disabled) return;
@@ -58,18 +59,19 @@ export function Sash(p: SashProps) {
   };
   const move = (e: PointerEvent<HTMLDivElement>) => {
     const d = drag.current;
-    if (!d || e.pointerId !== d.id) return;
+    if (!d || e.pointerId !== d.id || p.disabled) return;
     d.raw = d.startSize + p.side * (pos(e) - d.start);
-    if (!d.raf) d.raf = requestAnimationFrame(() => { d.raf = 0; if (drag.current === d) pr.current.onDrag(d.raw); });
+    if (!d.raf) d.raf = requestAnimationFrame(() => { d.raf = 0; if (drag.current === d && !pr.current.disabled) pr.current.onDrag(d.raw); });
   };
   const up = (e: PointerEvent<HTMLDivElement>) => {
     const d = drag.current;
     if (!d || e.pointerId !== d.id) return;
     try { e.currentTarget.releasePointerCapture(e.pointerId); } catch { /* already released */ }
-    finish(false);
+    finish(!!p.disabled);
   };
   const key = (e: KeyboardEvent<HTMLDivElement>) => {
     if (e.key === "Escape" && drag.current) { e.preventDefault(); finish(true); return; }
+    if (p.disabled) return;
     const a = reduceSashKey({ key: e.key, shiftKey: e.shiftKey, orientation: p.orientation, size: p.value, min: p.min, max: p.max, side: p.side });
     if (!a) return;
     e.preventDefault();

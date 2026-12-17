@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent as RKeyboardEvent, type ReactNode } from "react";
 import { placeMenu } from "../lib/sidebar/menuPosition.js";
-import { useIsoLayoutEffect } from "../ui/hooks/index.js";
+import { tabbablesIn, useIsoLayoutEffect } from "../ui/hooks/index.js";
 import { MenuItem, MenuSeparator as UiMenuSeparator } from "../ui/Overlay.js";
 import { Portal } from "../ui/Portal.js";
 import { lastModality, pickFocus, useExclusiveOverlay, useMenuKeys } from "./Popover.js";
@@ -8,7 +8,7 @@ import { lastModality, pickFocus, useExclusiveOverlay, useMenuKeys } from "./Pop
 /**
  * Reusable context menu: the Stage 2 `ui-menu` surface and `MenuItem`, opened at the pointer (or the focused row for the menu key).
  * Clamps / flips inside the viewport, focus moves in after the entrance frame (first item for keyboard opens, the menu for pointer opens),
- * Escape and Tab close and restore focus, an outside press / window blur / resize / scroll behind it closes, opening another menu closes it.
+ * Escape restores focus; Tab moves from the opener in the requested direction, an outside press / window blur / resize / scroll behind it closes, opening another menu closes it.
  *
  *   const menu = useContextMenu();
  *   <li onContextMenu={(e) => menu.openFromEvent(e, [{ id: "open", label: "Open", onSelect }, { separator: true, id: "s" }, ...])}>
@@ -24,6 +24,15 @@ export const shortcutKeys = (s: string): string[] => s.split("+").map((k) => k.t
 
 export function ContextMenu({ state, onClose, label = "Context menu" }: { state: ContextMenuState | null; onClose: () => void; label?: string }) {
   return state ? <Body state={state} onClose={onClose} label={label} /> : null;
+}
+
+/** The menu is portalled, so the browser's next DOM element is not necessarily next to the trigger. */
+export function contextMenuTabTarget(opener: HTMLElement, root: HTMLElement, candidates: readonly HTMLElement[], backwards: boolean) {
+  const nearby = candidates.filter((item) => !root.contains(item));
+  const index = nearby.indexOf(opener);
+  if (index >= 0) return nearby[index + (backwards ? -1 : 1)];
+  const order = backwards ? [...nearby].reverse() : nearby;
+  return order.find((item) => !!(opener.compareDocumentPosition(item) & (backwards ? 2 : 4)));
 }
 
 function Body({ state, onClose, label }: { state: ContextMenuState; onClose: () => void; label: string }) {
@@ -71,7 +80,23 @@ function Body({ state, onClose, label }: { state: ContextMenuState; onClose: () 
 
   const onKey = (e: RKeyboardEvent<HTMLDivElement>) => {
     if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(true); return; }
-    if (e.key === "Tab") { e.preventDefault(); close(true); return; }
+    if (e.key === "Tab") {
+      const opener = stateRef.current.returnFocus;
+      const menu = box.current;
+      if (!opener?.isConnected || !menu) { close(false); return; }
+      const next = contextMenuTabTarget(opener, menu, tabbablesIn(document.body), e.shiftKey);
+      if (!next) {
+        // At the real end of tab order, let the browser handle leaving the document.
+        opener.focus({ preventScroll: true });
+        close(false);
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      close(false);
+      next.focus();
+      return;
+    }
     menuKeys(e);
   };
 
@@ -83,7 +108,7 @@ function Body({ state, onClose, label }: { state: ContextMenuState; onClose: () 
           ? <UiMenuSeparator key={a.id} />
           : (
             <MenuItem key={a.id} icon={a.icon} shortcut={a.shortcut ? shortcutKeys(a.shortcut) : undefined} danger={a.danger} disabled={a.disabled}
-              onSelect={() => { close(false); a.onSelect(); }}>{a.label}</MenuItem>
+              onSelect={() => { close(true); a.onSelect(); }}>{a.label}</MenuItem>
           ))}
       </div>
     </Portal>

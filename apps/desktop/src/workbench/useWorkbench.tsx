@@ -51,11 +51,13 @@ export interface WorkbenchApi {
   // conversation / task actions (chat state itself stays in useChat)
   draftScope: string;
   conversationSwitching: boolean;
+  conversationNavigationError: string | null;
+  readConversationRevision: () => number;
   newConversation: () => void;
   openSession: (id: string) => Promise<void>;
-  renameSession: (id: string, title: string) => void;
+  renameSession: (id: string, title: string) => Promise<string | null>;
   deleteSession: (id: string) => void;
-  pickWorkspace: (path: string) => void;
+  pickWorkspace: (path: string) => Promise<boolean>;
   runTask: (text: string, images?: PendingImage[]) => void;
   runAgent: (prompt: string) => Promise<string | null>;
 }
@@ -80,6 +82,8 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
   const selection = useRef(0);
   const enqueue = useRef(createConversationQueue()).current;
   const [conversationSwitching, setConversationSwitching] = useState(false);
+  const [conversationNavigationError, setConversationNavigationError] = useState<string | null>(null);
+  const readConversationRevision = useCallback(() => selection.current, []);
   const activeSession = useRef(chat.sessionId);
   if (!conversationSwitching) activeSession.current = chat.sessionId;
   const [draftScope, setDraftScope] = useState("new:0");
@@ -108,6 +112,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
 
   const newConversation = useCallback(() => {
     const next = ++selection.current;
+    setConversationNavigationError(null);
     setConversationSwitching(true);
     navigate("chat");
     void enqueue(async () => {
@@ -115,13 +120,18 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
       try {
         const created = await tp.request<{ id: string }>("sessions.new");
         if (next !== selection.current) return;
+        if (typeof created?.id !== "string" || !created.id) throw new Error("The new conversation was not confirmed.");
         activeSession.current = created.id;
         setDraftScope("new:" + next);
         chat.reset([], created.id);
         ws.refreshSessions();
         setConversationSwitching(false);
       } catch (e: any) {
-        if (next === selection.current) chat.notice(`Could not start conversation: ${e?.message ?? e}`);
+        if (next === selection.current) {
+          const message = `Could not start a conversation: ${e?.message ?? e}. Your draft is still here. Try New chat again or open an existing conversation before sending.`;
+          setConversationNavigationError(message);
+          chat.notice(message);
+        }
       }
     });
   }, [chat, tp, navigate, ws.refreshSessions, enqueue]);
@@ -129,6 +139,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
   const openSession = useCallback(async (id: string) => {
     const request = ++selection.current;
     navigate("chat");
+    setConversationNavigationError(null);
     setConversationSwitching(true);
     await enqueue(async () => {
     if (request !== selection.current) return;
@@ -153,7 +164,11 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
           chat.reset([], created.id);
         }
       } catch {
-        if (request === selection.current) chat.notice("Could not verify the active conversation. Open a conversation or start a new one before sending.");
+        if (request === selection.current) {
+          const message = "Could not verify the active conversation. Open a conversation or start a new one before sending.";
+          setConversationNavigationError(message);
+          chat.notice(message);
+        }
         return;
       }
       chat.notice(`Could not open conversation: ${e?.message ?? e}`);
@@ -162,9 +177,14 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
     });
   }, [tp, chat, navigate, enqueue]);
 
-  const renameSession = useCallback((id: string, title: string) => {
-    tp.request("sessions.rename", { id, title }).then(ws.refreshSessions, (e) => chat.notice(`Could not rename: ${e?.message ?? e}`));
-  }, [tp, ws.refreshSessions, chat]);
+  const renameSession = useCallback(async (id: string, title: string) => {
+    try {
+      const reply = await tp.request<{ ok?: boolean }>("sessions.rename", { id, title });
+      if (reply?.ok !== true) throw new Error("The change was not confirmed.");
+      ws.refreshSessions();
+      return null;
+    } catch (e: any) { return `Could not rename: ${e?.message ?? e}`; }
+  }, [tp, ws.refreshSessions]);
 
   const deleteSession = useCallback((id: string) => {
     const at = selection.current;
@@ -180,10 +200,13 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
     });
   }, [tp, ws.refreshSessions, chat, enqueue]);
 
-  const pickWorkspace = useCallback((path: string) => {
+  const pickWorkspace = useCallback(async (path: string) => {
     const request = ++selection.current;
+    setConversationNavigationError(null);
     setConversationSwitching(true);
-    void enqueue(async () => {
+    let confirmed = false;
+    navigate("chat");
+    await enqueue(async () => {
       if (request !== selection.current) return;
       try {
         await ws.changeWorkspace(path);
@@ -193,11 +216,16 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
         setDraftScope("new:" + request);
         chat.reset();
         setConversationSwitching(false);
+        confirmed = true;
       } catch (e: any) {
-        if (request === selection.current) chat.notice(`Could not change folder: ${e?.message ?? e}. Reopen a conversation before sending.`);
+        if (request === selection.current) {
+          const message = `Could not change folder: ${e?.message ?? e}. Reopen a conversation before sending.`;
+          setConversationNavigationError(message);
+          chat.notice(message);
+        }
       }
     });
-    navigate("chat");
+    return confirmed;
   }, [ws, chat, navigate, enqueue]);
 
   const runTask = useCallback((text: string, images?: PendingImage[]) => {
@@ -224,7 +252,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
     page, navigate, activate, narrow, drawerOpen, setDrawerOpen,
     sideBarShown: narrow ? drawerOpen : layout.zones.sideBar.visible,
     toggleSideBar, toggleBottomPanel, toggleRightPanel, workspaceOpen, setWorkspaceOpen, openWorkspace, badges, bodyRef, editorRef,
-    draftScope: JSON.stringify([ws.workspace?.cwd ?? null, draftScope]), conversationSwitching, newConversation, openSession, renameSession, deleteSession, pickWorkspace, runTask, runAgent,
+    draftScope: JSON.stringify([ws.workspace?.cwd ?? null, draftScope]), conversationSwitching, conversationNavigationError, readConversationRevision, newConversation, openSession, renameSession, deleteSession, pickWorkspace, runTask, runAgent,
   };
   return <Ctx.Provider value={api}>{children}</Ctx.Provider>;
 }
