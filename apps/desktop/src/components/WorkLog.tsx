@@ -67,6 +67,8 @@ export function WorkLog({ turn, waiting = false, streaming = false, announce = t
   const stats = terminal && turn.stats && (hasTrace || turn.stats.turns > 0 || turn.stats.interruptedUsage) ? [
     turn.stats.turns > 0 || hasTrace ? plural(turn.stats.turns, "turn") : "",
     turnTokenDetail(turn),
+    turn.stats.observedInputTokens !== undefined ? `Observed input tokens: ${turn.stats.observedInputTokens}` : "",
+    turn.stats.observedThoughtTokens !== undefined ? `Observed thought tokens: ${turn.stats.observedThoughtTokens}` : "",
   ].filter(Boolean).join(" · ") : "";
   const content = <PhaseContent phase={phase}>
     {detail && <span className="turn-activity-detail">{detail}</span>}

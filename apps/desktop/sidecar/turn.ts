@@ -51,6 +51,9 @@ export class TurnTracker {
   private hasUnknown = false;
   private hasUntimedReply = false;
   private replyChars = 0;
+  private thoughtChars = 0;
+  private observedInputTokens: number | undefined;
+  private observedThoughtTokens: number | undefined;
   private cachedTokens: number | undefined;
   private ttftMs: number | undefined;
   private interruptedUsage: Usage = {};
@@ -78,7 +81,7 @@ export class TurnTracker {
 
   /** Characters of reply text/thoughts since the last reply boundary (used to estimate tokens when usage is missing). */
   addChars(n: number) { this.replyChars += n; }
-  discardReplyEstimate() { this.replyChars = 0; }
+  discardReplyEstimate() { this.replyChars = 0; this.thoughtChars = 0; }
 
   thought(text: string, final: boolean) {
     const t = this.now();
@@ -92,7 +95,7 @@ export class TurnTracker {
     }
     s.detail = redactSecrets(text.slice(0, THOUGHT_MAX));
     this.lastThoughtEmit = t;
-    if (final) { s.status = "done"; s.endedAt = t; this.thinking = undefined; this.replyChars += text.length; }
+    if (final) { s.status = "done"; s.endedAt = t; this.thinking = undefined; this.thoughtChars += text.length; }
     this.put(s);
   }
 
@@ -141,7 +144,7 @@ export class TurnTracker {
   }
 
   /** One model reply finished. */
-  usage(u: { outputTokens?: number; thoughtTokens?: number; cachedTokens?: number }, ms: number, ttftMs?: number) {
+  usage(u: Usage, ms: number, ttftMs?: number) {
     if (this.ttftMs === undefined && typeof ttftMs === "number") this.ttftMs = Math.max(0, Math.round(ttftMs));
     if (typeof u.cachedTokens === "number") this.cachedTokens = (this.cachedTokens ?? 0) + u.cachedTokens;
     this.closeThinking();
@@ -150,14 +153,26 @@ export class TurnTracker {
     if (timed) this.modelMs += ms;
     else this.hasUntimedReply = true;
     const count = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-    if (count(u.outputTokens) && (u.thoughtTokens === undefined || count(u.thoughtTokens))) {
+    const observed = (before: number | undefined, value: number | undefined) => {
+      const sum = (before ?? 0) + (count(value) ? value : 0);
+      return count(value) && Number.isSafeInteger(sum) ? sum : before;
+    };
+    this.observedInputTokens = observed(this.observedInputTokens, u.inputTokens);
+    this.observedThoughtTokens = observed(this.observedThoughtTokens, u.thoughtTokens);
+    function estimate(chars: number, tracker: TurnTracker) {
+      tracker.hasEstimate = true;
+      tracker.outTokens += Math.ceil(chars / 4);
+    }
+    if (count(u.outputTokens)) {
       this.hasReported = true;
-      this.outTokens += u.outputTokens + (u.thoughtTokens ?? 0);
-    } else if (this.replyChars > 0) {
-      this.hasEstimate = true;
-      this.outTokens += Math.ceil(this.replyChars / 4);
-    } else this.hasUnknown = true;
-    this.replyChars = 0;
+      this.outTokens += u.outputTokens;
+    } else if (this.replyChars > 0) estimate(this.replyChars, this);
+    else this.hasUnknown = true;
+    if (count(u.thoughtTokens)) {
+      this.hasReported = true;
+      this.outTokens += u.thoughtTokens;
+    } else if (this.thoughtChars > 0) estimate(this.thoughtChars, this);
+    this.discardReplyEstimate();
     this.lastMark = this.now();
   }
 
@@ -173,7 +188,7 @@ export class TurnTracker {
     const endedAt = this.now();
     // Partial text has no matching completed model window and cannot contribute to a rate.
     const hasInterruptedUsage = Object.keys(this.interruptedUsage).length > 0;
-    const partialChars = outcome !== "completed" && hasInterruptedUsage ? 0 : this.replyChars;
+    const partialChars = outcome !== "completed" && hasInterruptedUsage ? 0 : this.replyChars + this.thoughtChars;
     const partial = partialChars > 0;
     const estimated = this.hasEstimate || partial;
     const outputTokenSource = this.hasUnknown ? "unknown"
@@ -182,7 +197,7 @@ export class TurnTracker {
     const secs = this.modelMs / 1000;
     const tokensPerSec = outcome === "completed" && outputTokenSource === "reported" && !this.hasUntimedReply && secs > 0
       ? Math.round((outputTokens / secs) * 10) / 10 : 0;
-    this.emit("turn.end", { turnId: this.id, ...(this.sessionId ? { sessionId: this.sessionId } : {}), outcome, endedAt, steps: this.steps.size, turns: this.turns, outputTokens, outputTokenSource, tokensPerSec, ...(this.ttftMs !== undefined ? { ttftMs: this.ttftMs } : {}), ...(this.cachedTokens !== undefined ? { cachedTokens: this.cachedTokens } : {}), ...(hasInterruptedUsage ? { interruptedUsage: { ...this.interruptedUsage } } : {}) });
+    this.emit("turn.end", { turnId: this.id, ...(this.sessionId ? { sessionId: this.sessionId } : {}), outcome, endedAt, steps: this.steps.size, turns: this.turns, outputTokens, outputTokenSource, tokensPerSec, ...(this.ttftMs !== undefined ? { ttftMs: this.ttftMs } : {}), ...(this.cachedTokens !== undefined ? { cachedTokens: this.cachedTokens } : {}), ...(hasInterruptedUsage ? { interruptedUsage: { ...this.interruptedUsage } } : {}), ...(this.observedInputTokens !== undefined ? { observedInputTokens: this.observedInputTokens } : {}), ...(this.observedThoughtTokens !== undefined ? { observedThoughtTokens: this.observedThoughtTokens } : {}) });
   }
 }
 

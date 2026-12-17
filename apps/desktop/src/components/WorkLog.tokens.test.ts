@@ -37,6 +37,29 @@ it("TX19 keeps a completed reply's throughput separate from prior interrupted at
   expect(turnTokenDetail(f.get())).toContain("40.0 reported tok/s (model-call time) · Observed before interruption (tokens): output 80");
 });
 
+it("TX21 preserves observed input separately from completion counts", () => {
+  const f = fixture();
+  f.tracker.usage({inputTokens:2048, outputTokens:10}, 500);
+  f.tracker.usage({inputTokens:0, outputTokens:10}, 500);
+  f.tracker.end();
+  expect(f.get().stats).toMatchObject({observedInputTokens:2048, outputTokens:20});
+  expect(renderToStaticMarkup(createElement(WorkLog,{turn:f.get()}))).toContain("Observed input tokens: 2048");
+});
+
+it("TX22 keeps observed thought tokens with missing output instead of guessing zero", () => {
+  const f = fixture();
+  f.tracker.addChars(20);
+  f.tracker.thought("not double counted as estimated output", true);
+  f.tracker.usage({thoughtTokens:8}, 500);
+  f.tracker.end();
+  expect(f.get().stats).toMatchObject({observedThoughtTokens:8, outputTokens:13, outputTokenSource:"mixed", tokensPerSec:0});
+  const noOutput = fixture();
+  noOutput.tracker.usage({thoughtTokens:7}, 500);
+  noOutput.tracker.end();
+  expect(noOutput.get().stats).toMatchObject({observedThoughtTokens:7, outputTokenSource:"unknown", tokensPerSec:0});
+  expect(renderToStaticMarkup(createElement(WorkLog,{turn:noOutput.get()}))).toContain("Observed thought tokens: 7");
+});
+
 it("shows measured model activity without requiring or inventing a tool trace", () => {
   const f = fixture();
   f.tracker.usage({ outputTokens: 20 }, 500);

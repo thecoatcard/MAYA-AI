@@ -28,6 +28,30 @@ const setup = () => {
 };
 
 describe("Coatcard native Live client", () => {
+  it.each([
+    [401, {}, "auth_expired"],
+    [403, {}, "not_enabled"],
+    [429, { code: "QUOTA_EXCEEDED", limit_reason: "concurrent" }, "concurrent"],
+    [429, { code: "QUOTA_EXCEEDED", limit_reason: "quota" }, "quota"],
+    [429, { code: "QUOTA_EXCEEDED" }, "limit_unknown"],
+    [429, { code: "QUOTA_EXCEEDED", limit_reason: "fixture-private-diagnostic" }, "limit_unknown"],
+  ] as const)("LIVE-14/23 safely classifies startup HTTP %i (%s)", async (status, body, failure) => {
+    const f = setup();
+    f.fetch.mockResolvedValueOnce(Response.json({ ...body, detail: "fixture-private-diagnostic" }, { status }));
+    const error = await startCoatcardLive(f.args).catch(value => value);
+    expect(error).toMatchObject({ name: "LiveStartFailure", failure });
+    expect(error.message).not.toContain("fixture-private-diagnostic");
+    expect(f.fetch).toHaveBeenCalledOnce();
+    expect(f.socket).not.toHaveBeenCalled();
+  });
+
+  it("LIVE-14/23 bounds a malformed/oversized admission reason rather than asserting quota", async () => {
+    const f = setup();
+    f.fetch.mockResolvedValueOnce(new Response("x".repeat(6000), { status: 429 }));
+    await expect(startCoatcardLive(f.args)).rejects.toMatchObject({ failure: "limit_unknown" });
+    expect(f.socket).not.toHaveBeenCalled();
+  });
+
   it("V14 only releases a verified owned UUID on abandonment", async () => {
     const bad = setup();
     bad.fetch.mockResolvedValueOnce(Response.json({ ...ticket, session_id: "unowned-invalid-handle" }, { status: 201 }));
@@ -465,8 +489,8 @@ describe("Coatcard native Live client", () => {
       .mockResolvedValueOnce(Response.json({}, { status: 429 }))
       .mockResolvedValueOnce(new Response(null, { status: 307, headers: { Location: "https://example.invalid" } }))
       .mockResolvedValueOnce(Response.json({ ...ticket, connect_path: "//example.invalid" }, { status: 201 }));
-    await expect(startCoatcardLive(s.args)).rejects.toThrow("not enabled");
-    await expect(startCoatcardLive(s.args)).rejects.toThrow("quota");
+    await expect(startCoatcardLive(s.args)).rejects.toMatchObject({ failure: "not_enabled" });
+    await expect(startCoatcardLive(s.args)).rejects.toMatchObject({ failure: "limit_unknown" });
     await expect(startCoatcardLive(s.args)).rejects.toThrow("approved");
     await expect(startCoatcardLive(s.args)).rejects.toThrow("invalid connection");
     expect(s.socket).not.toHaveBeenCalled();

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { registerSecret } from "@coatcard/core";
 import { gatewayFetch, normalizeBaseUrl } from "@coatcard/models/gateway-policy";
 import type { VoiceAudioEndReceipt, VoiceEventsLike, VoiceSessionLike } from "./rpc.js";
-import { voiceDisconnectNotice, type LiveCloseCause } from "../shared/liveAvailability.js";
+import { LiveStartFailure, LIVE_STOP_SETTLE_MS, voiceDisconnectNotice, type LiveCloseCause } from "../shared/liveAvailability.js";
 
 const CONNECT_PATH = "/v1/ai/live/connect";
 const SESSION_PATH = "/v1/ai/live/sessions";
@@ -39,10 +39,43 @@ interface LiveGatewayOptions {
   socket?: (url: string, protocols: string[]) => Socket;
 }
 
+const MAX_LIMIT_BODY = 4096;
+async function startLimitFailure(res: Response, signal: AbortSignal) {
+  const reader = res.body?.getReader();
+  if (!reader) return new LiveStartFailure("limit_unknown");
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal.addEventListener("abort", cancel, { once: true });
+  const bytes = new Uint8Array(MAX_LIMIT_BODY);
+  let length = 0;
+  try {
+    signal.throwIfAborted();
+    if (Number(res.headers.get("content-length")) > MAX_LIMIT_BODY) return new LiveStartFailure("limit_unknown");
+    for (;;) {
+      const { value, done } = await reader.read();
+      signal.throwIfAborted();
+      if (done) break;
+      if (value.byteLength + length > MAX_LIMIT_BODY) return new LiveStartFailure("limit_unknown");
+      bytes.set(value, length); length += value.byteLength;
+    }
+    const body = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, length)));
+    if (body?.code === "QUOTA_EXCEEDED") {
+      if (body.limit_reason === "concurrent") return new LiveStartFailure("concurrent");
+      if (body.limit_reason === "quota") return new LiveStartFailure("quota");
+    }
+    return new LiveStartFailure("limit_unknown");
+  } catch {
+    signal.throwIfAborted();
+    return new LiveStartFailure("limit_unknown");
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    cancel();
+    reader.releaseLock();
+  }
+}
+
 function sessionError(status: number) {
-  if (status === 401) return new Error("Your AiMagic voice session expired. Sign in again.");
-  if (status === 403) return new Error("AiMagic Live is not enabled for this account or device.");
-  if (status === 429) return new Error("Your AiMagic Live quota is exhausted. Try again after your quota resets.");
+  if (status === 401) return new LiveStartFailure("auth_expired");
+  if (status === 403) return new LiveStartFailure("not_enabled");
   return new Error("AiMagic Live is temporarily unavailable. Text Chat is still available.");
 }
 
@@ -70,7 +103,11 @@ export async function startCoatcardLive(o: LiveGatewayOptions): Promise<VoiceSes
     body: JSON.stringify({ operation: "coatcard_live", model: "live_voice", tools: chat ? ["maya_chat"] : [] }),
     signal: startSignal,
   }, o.fetch);
-  if (res.status !== 201) throw sessionError(res.status);
+  if (res.status === 429) throw await startLimitFailure(res, startSignal);
+  if (res.status !== 201) {
+    void res.body?.cancel().catch(() => {});
+    throw sessionError(res.status);
+  }
   const ticket = await res.json();
   const cleanupId = ticket?.installation_id === installation &&
     typeof ticket?.session_id === "string" && SESSION_UUID.test(ticket.session_id) ? ticket.session_id : undefined;
@@ -222,7 +259,7 @@ export async function startCoatcardLive(o: LiveGatewayOptions): Promise<VoiceSes
         resetTurnText();
         for (const id of calls.keys()) cancel(id);
         // Older gateways may not send a terminal control frame; never hold the socket indefinitely.
-        closing = setTimeout(() => finish("closed"), 2_500);
+        closing = setTimeout(() => finish("closed"), LIVE_STOP_SETTLE_MS);
         closing.unref?.();
       },
     };

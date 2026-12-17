@@ -371,6 +371,76 @@ describe("explicit Coatcard Live enrollment", () => {
     expect(restarted.fetch).toHaveBeenCalledTimes(2);
   });
 
+  const replacement = {
+    ...registration,
+    access_token: "fresh-native-access-fixture",
+    refresh_token: "fresh-native-refresh-fixture",
+    refresh_expires_at: new Date(now + 1_800_000).toISOString(),
+    user: { email },
+  };
+
+  it("saves a complete same-account renewal after capture Stop, but does not probe or hand the credential to that start", async () => {
+    const old = { ...saved, expiresAt: now };
+    const s = setup(old);
+    let reply!: (value:Response)=>void;
+    s.fetch.mockResolvedValueOnce(response({email})).mockResolvedValueOnce(response({available:true}))
+      .mockImplementationOnce(()=>new Promise(resolve=>{ reply=resolve; }));
+    const preparing = s.live.prepare();
+    await vi.waitFor(()=>expect(s.fetch).toHaveBeenCalledTimes(3));
+    await s.live.cancelCapture();
+    reply(response(replacement));
+    expect(await preparing).toEqual({ok:false,error:"Voice start was cancelled."});
+    expect(s.fetch).toHaveBeenCalledTimes(3);
+    expect(s.deliver.mock.calls).toEqual([[null]]);
+    expect(s.vault.load()).toMatchObject({ refreshToken:replacement.refresh_token, refreshExpiresAt: now + 1_800_000 });
+    expect(s.vault.load()).not.toHaveProperty("rotationPending");
+
+    s.fetch.mockResolvedValueOnce(response({email}))
+      .mockResolvedValueOnce(response({product:"coatcard",capabilities:{live:true}}));
+    expect(await s.live.prepare()).toEqual({ok:true});
+    expect(s.deliver.mock.calls).toEqual([[null],[{installationId:saved.installationId,accessToken:replacement.access_token}]]);
+    expect(s.fetch.mock.calls.filter(([,init])=>init?.method==="POST")).toHaveLength(1);
+  });
+
+  it.each(["unmatched account","unmatched installation","weak receipt","changed vault","hard account generation"])(
+    "does not reconcile ambiguous or obsolete renewal after Stop (%s)", async (scenario) => {
+      const old = { ...saved, expiresAt:now };
+      const s = setup(old);
+      let reply!: (value:Response)=>void;
+      s.fetch.mockResolvedValueOnce(response({email})).mockResolvedValueOnce(response({available:true}))
+        .mockImplementationOnce(()=>new Promise(resolve=>{ reply=resolve; }));
+      const preparing = s.live.prepare();
+      await vi.waitFor(()=>expect(s.fetch).toHaveBeenCalledTimes(3));
+      await s.live.cancelCapture();
+      if (scenario === "changed vault") s.vault.save({...saved,installationId:"alternate-fixture"});
+      if (scenario === "hard account generation") await s.live.invalidate();
+      const expected = s.vault.load();
+      const writes = s.vault.save.mock.calls.length;
+      reply(response(scenario === "unmatched account" ? {...replacement,user:{email:"other@example.test"}}
+        : scenario === "unmatched installation" ? {...replacement,installation_id:"other-fixture"}
+        : scenario === "weak receipt" ? {...replacement,refresh_expires_at:undefined} : replacement));
+      expect(await preparing).toMatchObject({ok:false});
+      expect(s.vault.load()).toEqual(expected);
+      expect(s.vault.save).toHaveBeenCalledTimes(writes);
+      expect(s.deliver.mock.calls.every(([identity])=>identity===null)).toBe(true);
+      expect(s.fetch).toHaveBeenCalledTimes(3);
+    },
+  );
+
+  it("cancels both a pending preflight and a previously queued start without dispatching renewal", async () => {
+    const s = setup({...saved,expiresAt:now});
+    let finish!: (value:Response)=>void;
+    s.fetch.mockResolvedValueOnce(response({email})).mockImplementationOnce(()=>new Promise(resolve=>{ finish=resolve; }));
+    const first=s.live.prepare(), queued=s.live.prepare();
+    await vi.waitFor(()=>expect(s.fetch).toHaveBeenCalledTimes(2));
+    await s.live.cancelCapture();
+    finish(response({available:true}));
+    expect(await Promise.all([first,queued])).toEqual(Array(2).fill({ok:false,error:"Voice start was cancelled."}));
+    expect(s.fetch).toHaveBeenCalledTimes(2);
+    expect(s.vault.save).not.toHaveBeenCalled();
+    expect(s.deliver.mock.calls).toEqual([[null]]);
+  });
+
   it("preserves authoritative revocation across restart; a malformed replacement remains uncertain", async () => {
     for (const revoked of [false, true]) {
       const s = setup({ ...saved, expiresAt: now });

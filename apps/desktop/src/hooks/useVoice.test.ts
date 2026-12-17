@@ -50,7 +50,7 @@ function fixture() {
   vi.stubGlobal("window", { addEventListener: (name: string, fn: (e: any) => void) => handlers.set(name, fn) });
   vi.stubGlobal("document", { querySelector: () => harness.modal ? {} : null });
   let event!: (name: string, payload?: unknown) => void;
-  const tp = { request: vi.fn(async (_method?: string, _payload?: unknown, _deadline?: number) => ({ ok: true } as { ok: boolean; state?: string; code?: string })), call: vi.fn(), onEvent: (fn: typeof event) => { event = fn; } };
+  const tp = { request: vi.fn(async (_method?: string, _payload?: unknown, _deadline?: number) => ({ ok: true } as { ok: boolean; state?: string; code?: string; failure?: string })), call: vi.fn(), onEvent: (fn: typeof event) => { event = fn; } };
   const render = () => { harness.i = 0; return useVoice(tp as any, () => {}); };
   const key = (target: unknown = null) => {
     const preventDefault = vi.fn();
@@ -74,6 +74,42 @@ it("V11 starts a fresh attempt while canceled startup is pending and ignores its
   await first;
   expect(f.tp.request).toHaveBeenCalledTimes(1);
   expect(f.render().live).toBe(true);
+});
+
+it.each([
+  ["auth_expired", /fresh sign-in/, "Open AiMagic account"],
+  ["not_enabled", /doesn't have Live Voice enabled/, "Open Live Voice setup"],
+  ["quota", /usage limit has been reached/, "Open AiMagic account"],
+  ["concurrent", /No Live Voice slot/, undefined],
+  ["limit_unknown", /didn't say whether/, "Open AiMagic account"],
+] as const)("LIVE-14 uses truthful startup guidance for %s without restarting", async (failure, copy, label) => {
+  const f = fixture();
+  harness.prepare.mockResolvedValue({ ok: true });
+  f.tp.request.mockResolvedValueOnce({ ok: false, failure });
+  await f.render().toggleVoice();
+  expect(f.render().live).toBe(false);
+  expect(f.tp.request).toHaveBeenCalledExactlyOnceWith("voice.start", {}, 45_000);
+  const notice = vi.mocked(notify.push).mock.calls.at(-1)?.[0];
+  expect(notice).toMatchObject({ key: "voice-start", text: expect.stringMatching(copy) });
+  expect(notice?.action?.label).toBe(label);
+});
+
+it("LIVE-23 pauses only explicit restart after local stop and never assumes lease release", async () => {
+  vi.useFakeTimers();
+  const f = fixture();
+  harness.prepare.mockResolvedValue({ ok: true });
+  await f.render().toggleVoice();
+  f.render().stopSession();
+  await f.render().toggleVoice();
+  expect(f.tp.request).toHaveBeenCalledTimes(1);
+  expect(notify.push).toHaveBeenLastCalledWith(expect.objectContaining({ key: "voice-stop-settling", text: expect.stringContaining("Recording stopped here") }));
+  await vi.advanceTimersByTimeAsync(2500);
+  expect(f.tp.request).toHaveBeenCalledTimes(1);
+  f.tp.request.mockResolvedValueOnce({ ok: false, failure: "concurrent" });
+  await f.render().toggleVoice();
+  expect(f.tp.request).toHaveBeenCalledTimes(2);
+  expect(notify.push).toHaveBeenLastCalledWith(expect.objectContaining({ key: "voice-start", text: expect.stringContaining("hasn't confirmed release") }));
+  expect(f.render().live).toBe(false);
 });
 
 it("V12 ignores mute outside a live, unobstructed Chat and on interactive controls", async () => {
@@ -114,7 +150,9 @@ it("LIVE-09 ignores a failed receipt after the owner stops, without stopping the
   let reject!: (error: Error) => void;
   f.tp.request.mockImplementationOnce(() => new Promise((_, no) => { reject = no; }));
   harness.audio.chunk("AAA=");
+  vi.useFakeTimers();
   f.render().stopSession();
+  await vi.advanceTimersByTimeAsync(2500);
   await f.render().toggleVoice();
   reject(new Error("fixture rejected"));
   await Promise.resolve(); await Promise.resolve();

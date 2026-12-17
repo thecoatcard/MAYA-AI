@@ -12,6 +12,7 @@ const CHECK_FAILED = "Could not check Live Voice availability. Check your connec
 const PROFILE_UNAVAILABLE = "Could not reach or verify your AiMagic account right now. Try again without signing out.";
 const ACCOUNT_DENIED = "AiMagic is not allowing Live Voice for this account. Check your account access before trying again.";
 const RENEWAL_EXPIRED = "Live Voice renewal has expired. Review recovery in Live Voice settings to enroll this device again.";
+const CAPTURE_CANCELLED = "Voice start was cancelled.";
 const EXPIRED_DISCLOSURE = "The saved Live Voice renewal has expired. Continuing requests a new enrollment for this account on this device. This can sign out another Coatcard installation.";
 const SIGN_IN = "Sign in to AiMagic in Settings first.";
 const SECURE = "Secure credential storage is required to enable AiMagic Live.";
@@ -85,6 +86,7 @@ export function nativeLiveVault({ file, safeStorage }) {
 export function nativeLiveController({ auth, vault, confirm, deliver, platform, version, fetch, now = Date.now }) {
   let tail = Promise.resolve();
   let epoch = 0;
+  let captureEpoch = 0;
   let revokedDevice = "";
   const deviceKey = (s, device) => JSON.stringify([s.origin, s.account, device.installationId]);
   const expiredRenewal = (device) => Number.isFinite(device.refreshExpiresAt) && device.refreshExpiresAt <= now();
@@ -110,10 +112,29 @@ export function nativeLiveController({ auth, vault, confirm, deliver, platform, 
     tail = task.catch(() => {});
     return task;
   }
+  function cancelCapture() {
+    captureEpoch++;
+    return deliver(null);
+  }
+  function forCapture(work) {
+    return () => {
+      const generation = captureEpoch;
+      return serial(() => work(() => generation !== captureEpoch));
+    };
+  }
   function same(session) {
     const current = auth();
     return current.AIMAGIC_TOKEN === session.token &&
+      emailKey(current.AIMAGIC_EMAIL) === session.configuredAccount &&
       normalizeBaseUrl(current.AIMAGIC_BASE_URL) === session.origin && session.epoch === epoch;
+  }
+  function pendingDeviceMatches(session, device) {
+    if (!same(session)) return false;
+    const current = vault.load();
+    return current?.rotationPending === true && current.revocationConfirmed !== true &&
+      current.account === session.account && current.installationId === device.installationId &&
+      current.refreshToken === device.refreshToken && current.accessToken === device.accessToken &&
+      current.expiresAt === device.expiresAt && current.refreshExpiresAt === device.refreshExpiresAt;
   }
   async function request(origin, route, token, body) {
     return gatewayFetch(origin, route, {
@@ -128,7 +149,7 @@ export function nativeLiveController({ auth, vault, confirm, deliver, platform, 
     const env = auth();
     if (!env.AIMAGIC_TOKEN) return { ok: false, reason: "sign-in", error: SIGN_IN };
     const origin = normalizeBaseUrl(env.AIMAGIC_BASE_URL);
-    const session = { ok: true, origin, token: env.AIMAGIC_TOKEN, epoch: sessionEpoch };
+    const session = { ok: true, origin, token: env.AIMAGIC_TOKEN, configuredAccount: emailKey(env.AIMAGIC_EMAIL), epoch: sessionEpoch };
     try {
       const reply = await request(origin, "/auth/me", env.AIMAGIC_TOKEN);
       const body = await reply.json();
@@ -274,9 +295,12 @@ export function nativeLiveController({ auth, vault, confirm, deliver, platform, 
         return { ok: true };
       } catch { return { ok: false, error: UNAVAILABLE }; }
     }),
-    prepare: () => serial(async () => {
+    prepare: forCapture(async (cancelled) => {
+      const stopped = { ok: false, error: CAPTURE_CANCELLED };
       try {
+        if (cancelled()) return stopped;
         const session = await context();
+        if (cancelled()) return stopped;
         if (!session.ok) return session;
         if (!vault.available()) return { ok: false, reason: "storage", error: SECURE };
         const local = readDevice();
@@ -284,6 +308,7 @@ export function nativeLiveController({ auth, vault, confirm, deliver, platform, 
         let device = local.device;
         if (device?.account !== session.account) {
           const eligible = await availability(session);
+          if (cancelled()) return stopped;
           return eligible.ok ? { ok: false, reason: "not-enrolled", error: NEEDS_SETUP } : eligible;
         }
         if (device.revocationConfirmed === true || revokedDevice === deviceKey(session, device)) return { ok: false, reason: "revoked", error: REVOKED };
@@ -291,10 +316,12 @@ export function nativeLiveController({ auth, vault, confirm, deliver, platform, 
         if (device.rotationPending) return { ok: false, reason: "renewal-unknown", error: ROTATION_UNCONFIRMED };
         // Cover the ten-minute call plus setup using the 15-minute native token.
         const initialStatus = device.expiresAt <= now() + 11 * 60_000 ? "expired" : await nativeStatus(session, device);
+        if (cancelled()) return stopped;
         if (initialStatus === "revoked" || revokedDevice === deviceKey(session, device)) return { ok: false, reason: "revoked", error: REVOKED };
         if (initialStatus === "denied") return { ok: false, reason: "account-denied", error: ACCOUNT_DENIED };
         if (initialStatus === "expired") {
           const eligible = await availability(session);
+          if (cancelled()) return stopped;
           if (!eligible.ok) return eligible;
           try { vault.ensureWritable(); } catch { return { ok: false, error: SECURE }; }
           if (!same(session)) return { ok: false, error: SIGN_IN };
@@ -309,8 +336,9 @@ export function nativeLiveController({ auth, vault, confirm, deliver, platform, 
               refresh_token: device.refreshToken, installation_id: device.installationId,
             });
             const body = await res.json();
-            if (!same(session)) return { ok: false, error: SIGN_IN };
+            if (!pendingDeviceMatches(session, device)) return cancelled() ? stopped : { ok: false, error: SIGN_IN };
             if (!res.ok) {
+              if (cancelled()) return stopped;
               if (res.status === 401 && body?.error === "installation_revoked") {
                 revokedDevice = deviceKey(session, device);
                 // Keep the unusable record encrypted; recovery can recognize an authoritative revocation after restart.
@@ -319,26 +347,38 @@ export function nativeLiveController({ auth, vault, confirm, deliver, platform, 
               }
               return { ok: false, error: ROTATION_UNCONFIRMED };
             }
+            const hasAccount = body?.user !== undefined;
+            // A stopped capture can reconcile only a complete, exact server receipt
+            // for the still-owned pending record. It never authorizes that capture.
+            if ((hasAccount && emailKey(body.user?.email) !== session.account) ||
+                (cancelled() && (!hasAccount || body.installation_id !== device.installationId ||
+                  body.product !== "coatcard" || body.refresh_expires_at === undefined))) {
+              return cancelled() ? stopped : { ok: false, error: ROTATION_UNCONFIRMED };
+            }
             const replacement = nativeSession(body, session.account, device.installationId);
-            if (replacement.refreshToken === device.refreshToken) return { ok: false, error: ROTATION_UNCONFIRMED };
+            if (replacement.refreshToken === device.refreshToken) return cancelled() ? stopped : { ok: false, error: ROTATION_UNCONFIRMED };
             vault.save(replacement);
             device = replacement;
-          } catch { return { ok: false, error: ROTATION_UNCONFIRMED }; }
+            if (cancelled()) return stopped;
+          } catch { return cancelled() ? stopped : { ok: false, error: ROTATION_UNCONFIRMED }; }
         } else if (initialStatus !== "ready") return { ok: false, error: UNAVAILABLE };
         const status = initialStatus === "expired" ? await nativeStatus(session, device) : initialStatus;
+        if (cancelled()) return stopped;
+        if (!same(session)) return { ok: false, error: SIGN_IN };
         if (status === "denied") return { ok: false, reason: "account-denied", error: ACCOUNT_DENIED };
         if (status !== "ready") return { ok: false, error: status === "revoked" ? REVOKED : UNAVAILABLE };
         await deliver({ installationId: device.installationId, accessToken: device.accessToken });
-        if (!same(session)) {
+        if (cancelled() || !same(session)) {
           await deliver(null);
-          return { ok: false, error: SIGN_IN };
+          return cancelled() ? stopped : { ok: false, error: SIGN_IN };
         }
         return { ok: true };
-      } catch { return { ok: false, error: UNAVAILABLE }; }
+      } catch { return cancelled() ? stopped : { ok: false, error: UNAVAILABLE }; }
     }),
+    cancelCapture,
     invalidate() {
       epoch++;
-      return deliver(null);
+      return cancelCapture();
     },
   };
 }

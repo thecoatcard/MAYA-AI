@@ -1,3 +1,30 @@
+export const LIVE_STOP_SETTLE_MS = 2_500;
+export type LiveStartFailureCode = "auth_expired" | "not_enabled" | "concurrent" | "quota" | "limit_unknown";
+export class LiveStartFailure extends Error {
+  constructor(readonly failure: LiveStartFailureCode) {
+    super(liveStartFailureNotice(failure)!.text);
+    this.name = "LiveStartFailure";
+  }
+}
+
+export function liveStartFailureNotice(failure: unknown, recentLocalStop = false):
+  { text: string; action?: "connections" | "voice" } | undefined {
+  switch (failure) {
+    case "auth_expired":
+      return { text: "Live Voice needs a fresh sign-in. Open your AiMagic account and sign in again.", action: "connections" };
+    case "not_enabled":
+      return { text: "This account or device doesn't have Live Voice enabled. Check Live Voice setup.", action: "voice" };
+    case "concurrent":
+      return { text: recentLocalStop
+        ? "Recording stopped here, but the server hasn't confirmed release of the previous session. No Live Voice slot is available yet. Wait a moment, then start Voice again."
+        : "No Live Voice slot is available. End another active session or wait a moment, then try again." };
+    case "quota":
+      return { text: "Your AiMagic Live Voice usage limit has been reached. Check your AiMagic account quota.", action: "connections" };
+    case "limit_unknown":
+      return { text: "AiMagic didn't say whether a usage limit or an active session limit blocked Voice. Wait a moment if you just stopped Voice, or check your quota.", action: "connections" };
+  }
+}
+
 // A missing native identity must never fall back to legacy web credentials.
 export const LIVE_UNAVAILABLE = "Enable AiMagic Live in Settings or sign in again. Text Chat is still available.";
 export async function unavailableDesktopLive(): Promise<never> {

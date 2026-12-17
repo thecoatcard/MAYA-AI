@@ -224,7 +224,7 @@ const applyStoredSecrets = async () => {
 };
 ipcMain.handle("auth_live_status", (e) => { guard(e); return nativeLive.status(); });
 ipcMain.handle("auth_live_enroll", (e) => { guard(e); return nativeLive.enroll(); });
-ipcMain.handle("auth_live_cancel", async (e) => { guard(e); await nativeLive.invalidate().catch(() => {}); });
+ipcMain.handle("auth_live_cancel", async (e) => { guard(e); await nativeLive.cancelCapture().catch(() => {}); });
 ipcMain.handle("auth_live_prepare", async (e) => {
   guard(e);
   if (authSidecarSyncPending) return { ok: false, error: "AiMagic connection sync is pending." };

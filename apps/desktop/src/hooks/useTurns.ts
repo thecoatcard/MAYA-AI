@@ -18,7 +18,7 @@ export interface Step {
 export type ApprovedBy = "mode:auto-edit" | "mode:allow-all" | "rule" | "user";
 const APPROVED = ["mode:auto-edit", "mode:allow-all", "rule", "user"];
 export type OutputTokenSource = "reported" | "estimated" | "mixed" | "unknown";
-export interface TurnStats { steps: number; turns: number; outputTokens: number; tokensPerSec: number; outputTokenSource?: OutputTokenSource; interruptedUsage?: Usage }
+export interface TurnStats { steps: number; turns: number; outputTokens: number; tokensPerSec: number; outputTokenSource?: OutputTokenSource; interruptedUsage?: Usage; observedInputTokens?: number; observedThoughtTokens?: number }
 export interface Turn {
   id: string; startedAt: number; endedAt?: number; done: boolean; voice?: boolean; outcome?: TurnOutcome;
   steps: Step[]; stats?: TurnStats;
@@ -112,7 +112,9 @@ export function reduceTurns(state: TurnsState, ev: string, d: any, now = Date.no
       return { ...state, [id]: { ...cur, steps, done: true, outcome: cur.outcome ?? readOutcome(d.outcome), endedAt: cur.endedAt ?? num(d.endedAt, now), stats: {
         steps: num(d.steps, steps.length), turns: num(d.turns, 1), outputTokens: num(d.outputTokens, 0), tokensPerSec: num(d.tokensPerSec, 0),
         ...(["reported", "estimated", "mixed", "unknown"].includes(d.outputTokenSource) ? { outputTokenSource: d.outputTokenSource } : {}),
-        ...(interruptedUsage ? { interruptedUsage } : {}) } } };
+        ...(interruptedUsage ? { interruptedUsage } : {}),
+        ...(Number.isSafeInteger(d.observedInputTokens) && d.observedInputTokens >= 0 ? { observedInputTokens: d.observedInputTokens } : {}),
+        ...(Number.isSafeInteger(d.observedThoughtTokens) && d.observedThoughtTokens >= 0 ? { observedThoughtTokens: d.observedThoughtTokens } : {}) } } };
     }
   }
   return state;

@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import { memorySessionStore } from "./sessions.js";
 import { Rpc, parseLine, type Deps } from "./rpc.js";
+import { LiveStartFailure } from "../shared/liveAvailability.js";
 
 function setup() {
   const events: any[] = [];
@@ -125,6 +126,15 @@ describe("Rpc", () => {
     await s.rpc.handle({ method: "voice.start" });
     await s.rpc.handle({ method: "voice.stop" });
     expect(s.voice.close).toHaveBeenCalledOnce();
+  });
+
+  it("LIVE-14 returns the safe typed admission failure without claiming there is a session", async () => {
+    const rpc = new Rpc({
+      makeAgent: () => ({ send: async () => "" }),
+      startVoice: async () => { throw new LiveStartFailure("concurrent"); },
+    }, () => {});
+    expect((await rpc.handle({ method: "voice.start" })).result).toEqual({ ok: false, failure: "concurrent" });
+    expect((await rpc.handle({ method: "voice.audioEnd" })).result).toEqual({ ok: false, code: "not_sent" });
   });
 
   it("does not resurrect a session closed before startup returns", async () => {

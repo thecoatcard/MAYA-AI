@@ -17,6 +17,7 @@ import type { FilePilotEffects } from "@coatcard/tools-fs";
 import { WorkspaceRunLedger } from "./workspace-run-ledger.js";
 import { guardedWorkerStatus } from "./guarded-workers.js";
 import type { AgentOptions } from "@coatcard/core";
+import { LiveStartFailure } from "../shared/liveAvailability.js";
 import { RagManager, type RagApi } from "./rag.js";
 import { redactSecrets, jobOutput, killJob, listJobsFor, onJobEvent, shutdownJobs, stripAttachments } from "@coatcard/tools-fs";
 import { splitAttachments } from "../shared/inlineAttachments.js";
@@ -705,7 +706,7 @@ export class Rpc {
       onThought: (text, final) => { this.turn?.thought(text, final); },
       onUsage: (u, info) => {
         if (info.interrupted) this.turn?.recordInterruptedUsage(u);
-        else this.turn?.usage({ outputTokens: u.outputTokens, thoughtTokens: u.thoughtTokens, cachedTokens: u.cachedTokens }, info.ms, info.ttftMs);
+        else this.turn?.usage(u, info.ms, info.ttftMs);
       },
       onTodos: (todos) => this.emit("todos", { todos: normalizeTodos(todos), turnId: this.turn?.id }),
       onOutput: (c, id) => { if (id) this.emit("tool.output", { turnId: this.turn?.id, id, stream: c.stream, text: c.text }); },
@@ -1320,6 +1321,7 @@ export class Rpc {
           this.activity.push("voice", "Voice started", "ok");
         } catch (e) {
           if (start.signal.aborted) return { ok: false, stopped: true };
+          if (e instanceof LiveStartFailure) return { ok: false, failure: e.failure };
           this.activity.push("error", `Voice failed to start: ${userError(e).message}`, "error");
           throw e;
         } finally {

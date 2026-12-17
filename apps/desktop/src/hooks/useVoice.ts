@@ -5,7 +5,7 @@ import { micOpen } from "../audio/gate.js";
 import { emitLevel, simulatedLevel } from "../audio/levels.js";
 import { layoutStore } from "../lib/layout/store.js";
 import { notify } from "../lib/workbench/notify.js";
-import { liveAuthorizationNotice, liveStartNotice, voiceDisconnectNotice } from "../../shared/liveAvailability.js";
+import { LIVE_STOP_SETTLE_MS, liveAuthorizationNotice, liveStartFailureNotice, liveStartNotice, voiceDisconnectNotice } from "../../shared/liveAvailability.js";
 import { openSettingsSection } from "../workbench/settingsNav.js";
 import { getAuthApi } from "../lib/auth.js";
 
@@ -47,6 +47,7 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
   const [caption, setCaption] = useState<{ text: string; role: "user" | "model" } | null>(null);
   const liveRef = useRef(false);
   const sessionEpoch = useRef(0);
+  const lastLocalStopAt = useRef<number | undefined>(undefined);
   const deadlineWarning = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const handsFreeRef = useRef(false);
   const starting = useRef<{ controller: AbortController; promise: Promise<boolean> } | null>(null);
@@ -144,6 +145,7 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
   }), [tp, audio, reportPlayback]);
 
   const endSession = useCallback((graceful: boolean) => {
+    if (!tp.mock && graceful && liveRef.current) lastLocalStopAt.current = performance.now();
     clearTimeout(deadlineWarning.current);
     sessionEpoch.current++;
     pttEnding.current = null;
@@ -158,6 +160,12 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
   }, [tp, audio]);
 
   const stopSession = useCallback(() => endSession(true), [endSession]);
+
+  const readyForExplicitStart = useCallback(() => {
+    if (lastLocalStopAt.current === undefined || performance.now() - lastLocalStopAt.current >= LIVE_STOP_SETTLE_MS) return true;
+    notify.push({ tone: "info", key: "voice-stop-settling", text: "Recording stopped here. Give the server a moment to finish, then start Voice again." });
+    return false;
+  }, []);
 
   const finishAudio = useCallback((flushTail: boolean) => {
     const owner = sessionEpoch.current;
@@ -215,6 +223,7 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
     const promise = Promise.resolve().then(async () => {
       let connected = false;
       let setupNotice: string | undefined;
+      let startFailure: ReturnType<typeof liveStartFailureNotice>;
       let pendingAudio = 0;
       const micOwned = () => !controller.signal.aborted && owner === sessionEpoch.current && liveRef.current;
       const failAudio = () => {
@@ -243,10 +252,15 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
             throw new Error("Live authorization unavailable");
           }
         }
-        const response = await tp.request<{ ok: boolean }>("voice.start", {}, 45_000);
+        const response = await tp.request<{ ok: boolean; failure?: unknown }>("voice.start", {}, 45_000);
         if (controller.signal.aborted) return false;
-        if (!response?.ok) throw new Error("Voice connection closed");
+        if (!response?.ok) {
+          const recentLocalStop = lastLocalStopAt.current !== undefined && performance.now() - lastLocalStopAt.current < 15_000;
+          startFailure = liveStartFailureNotice(response?.failure, recentLocalStop);
+          throw new Error("Voice connection closed");
+        }
         connected = true;
+        lastLocalStopAt.current = undefined;
         if (!tp.mock) await audio.startMic(sendMic, controller.signal, (message) => {
           endSession(false);
           setStatus("unavailable");
@@ -260,10 +274,12 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
         if (!controller.signal.aborted) {
           endSession(false);
           setStatus("unavailable");
-          notify.push({ tone: "error", key: "voice-start", text: setupNotice || (error instanceof Error && error.name === "MicPermissionTimeoutError"
+          const section = startFailure ? startFailure.action : "voice";
+          notify.push({ tone: "error", key: "voice-start", text: startFailure?.text ?? (setupNotice || (error instanceof Error && error.name === "MicPermissionTimeoutError"
               ? "Live Voice stopped waiting for microphone permission. Answer or dismiss the system prompt, then start Voice again."
-              : liveStartNotice(error, connected)),
-            action: { label: "Open Live Voice setup", run: () => openSettingsSection({ navigate: (page) => layoutStore.setActive(page) }, "voice") } });
+              : liveStartNotice(error, connected))),
+            ...(section ? { action: { label: section === "connections" ? "Open AiMagic account" : "Open Live Voice setup",
+              run: () => openSettingsSection({ navigate: (page) => layoutStore.setActive(page) }, section) } } : {}) });
         }
         return false;
       } finally {
@@ -276,16 +292,18 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
   }, [tp, audio, endSession, reportPlayback]);
 
   const open = useCallback(async (on: boolean) => {
+    if (on && !liveRef.current && !starting.current && !readyForExplicitStart()) return;
     talkRequested.current = on;
     if (!on || await ensureVoice()) setTalking(talkRequested.current);
-  }, [ensureVoice]);
+  }, [ensureVoice, readyForExplicitStart]);
 
   /** The header pill / composer waveform button. */
   const toggleVoice = useCallback(async () => {
     if (handsFreeRef.current || liveRef.current || starting.current) { stopSession(); return; }
+    if (!readyForExplicitStart()) return;
     handsFreeRef.current = true; setHandsFree(true);
     await open(true);
-  }, [open, stopSession]);
+  }, [open, readyForExplicitStart, stopSession]);
 
   const voiceOn = handsFree || live;
   const voiceOnRef = useRef(false);
@@ -299,7 +317,7 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
           document.querySelector('[aria-modal="true"]:not([hidden])')) return;
       if (e.code === "Space" && !handsFreeRef.current) {
         e.preventDefault();
-        if (pttEnding.current?.owner === sessionEpoch.current) return;
+        if (pttEnding.current?.owner === sessionEpoch.current || (!liveRef.current && !starting.current && !readyForExplicitStart())) return;
         pttRequested.current = true; setPttHeld(true); void open(true);
       }
       else if (e.code === "KeyM" && liveRef.current) { e.preventDefault(); setMuted((m) => !m); }
@@ -320,7 +338,7 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
     const blur = () => release(false);
     window.addEventListener("blur", blur);
     return () => { window.removeEventListener("keydown", down); window.removeEventListener("keyup", up); window.removeEventListener("blur", blur); };
-  }, [audio, open, endSession, finishAudio]);
+  }, [audio, open, endSession, finishAudio, readyForExplicitStart]);
 
   // Mock mode has no real audio: simulate mic and playback levels so the voice visuals can be exercised.
   useEffect(() => {
