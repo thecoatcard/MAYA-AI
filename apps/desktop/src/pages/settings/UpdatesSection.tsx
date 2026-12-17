@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Group } from "./ui.js";
 
 type UpdateStatus = {
-  state: "idle" | "checking" | "downloading" | "ready" | "uptodate" | "error" | "unavailable";
+  state: "idle" | "checking" | "downloading" | "ready" | "installing" | "uptodate" | "error" | "unavailable";
   version: string;
   latest?: string | null;
   checkedAt?: number | null;
@@ -15,7 +15,7 @@ type UpdateStatus = {
 export type UpdatesApi = {
   get(): Promise<UpdateStatus>;
   check(): Promise<UpdateStatus>;
-  install(): Promise<void>;
+  install(): Promise<UpdateStatus>;
   onStatus(cb: (status: UpdateStatus) => void): () => void;
 };
 
@@ -30,9 +30,11 @@ export function UpdatesSection() {
     void api.get().then((next) => { if (active && !receivedEvent) setStatus(next); }).catch(() => { if (active && !receivedEvent) setStatus({ state: "error", version: "unknown", message: "Could not load update status." }); });
     return () => { active = false; unsubscribeEvent(); };
   }, [api]);
+  const [installError, setInstallError] = useState("");
   const state = status?.state ?? "unavailable";
   const labels = {
     idle: "Ready to check", checking: "Checking for updates…", downloading: "Downloading update",
+    installing: "Restart requested. Installing update.",
     ready: "Update ready to install", uptodate: "Maya AI is up to date",
     error: "Could not check for updates", unavailable: "Updates are available in the installed Windows app",
   };
@@ -43,10 +45,11 @@ export function UpdatesSection() {
         <p className="set-hint">Installed version {status?.version ?? "unavailable"}{status?.latest ? ` · Latest ${status.latest}` : ""}</p>
         {status?.checkedAt && <p className="set-hint">Last checked {new Date(status.checkedAt).toLocaleString()}</p>}
         {state === "downloading" && <progress max={100} value={status?.percent ?? 0} aria-label="Update download progress" />}
-        {state === "error" && <p className="set-hint">{status?.message}</p>}
+        {status?.message && (state === "error" || state === "ready") && <p className="set-hint">{status.message}</p>}
+        {installError && <p className="set-hint" role="alert">{installError}</p>}
         <div className="set-actions">
-          <button className="btn small" disabled={!api || ["unavailable", "checking", "downloading", "ready"].includes(state)} onClick={() => void api?.check()}>Check for updates</button>
-          {state === "ready" && <button className="btn primary small" onClick={() => void api?.install()}>Restart and install</button>}
+          <button className="btn small" disabled={!api || ["unavailable", "checking", "downloading", "ready", "installing"].includes(state)} onClick={() => void api?.check()}>Check for updates</button>
+          {state === "ready" && <button className="btn primary small" onClick={() => { setInstallError(""); void api?.install().catch(() => setInstallError("Could not request a restart. Save your work and try again.")); }}>Restart and install</button>}
         </div>
       </div>
     </Group>

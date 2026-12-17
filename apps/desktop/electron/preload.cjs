@@ -65,6 +65,14 @@ contextBridge.exposeInMainWorld("coatcard", {
       return () => ipcRenderer.removeListener("auth-session-changed", h);
     },
   },
+  startup: {
+    get: () => ipcRenderer.invoke("startup_get"),
+    onStatus: (cb) => {
+      const h = (_event, status) => cb(status);
+      ipcRenderer.on("startup_status", h);
+      return () => ipcRenderer.removeListener("startup_status", h);
+    },
+  },
   updates: {
     get: () => ipcRenderer.invoke("update_get"),
     check: () => ipcRenderer.invoke("update_check"),

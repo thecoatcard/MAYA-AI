@@ -8,6 +8,14 @@ export function startUpdates(app, ipcMain, guard, send, options = {}) {
     status = { ...status, ...details, state };
     send(status);
   };
+  let installTimer;
+  const failInstall = () => {
+    clearTimeout(installTimer);
+    publish("ready", { message: "Maya AI could not restart to install the update. Save your work and try again." });
+  };
+  const publishDownload = (state, details) => {
+    if (status.state !== "installing") publish(state, details);
+  };
   const info = (value) => ({
     latest: value.version,
     ...(value.releaseDate && { releaseDate: value.releaseDate }),
@@ -18,7 +26,7 @@ export function startUpdates(app, ipcMain, guard, send, options = {}) {
     }),
   });
   async function check() {
-    if (!autoUpdater || ["checking", "downloading", "ready"].includes(status.state)) return status;
+    if (!autoUpdater || ["checking", "downloading", "ready", "installing"].includes(status.state)) return status;
     publish("checking", { message: null });
     try {
       const result = await autoUpdater.checkForUpdates();
@@ -32,18 +40,26 @@ export function startUpdates(app, ipcMain, guard, send, options = {}) {
   ipcMain.handle("update_check", (event) => { guard(event); return check(); });
   ipcMain.handle("update_install", (event) => {
     guard(event);
-    if (status.state === "ready") autoUpdater.quitAndInstall();
+    if (status.state !== "ready") return status;
+    publish("installing", { message: null });
+    installTimer = setTimeout(failInstall, 15000);
+    installTimer.unref?.();
+    try { autoUpdater.quitAndInstall(); } catch { if (status.state === "installing") failInstall(); }
+    return status;
   });
   if (!autoUpdater) return;
   autoUpdater.autoDownload = true;
   autoUpdater.autoInstallOnAppQuit = true;
   autoUpdater.allowPrerelease = false;
-  autoUpdater.on("error", (error) => publish("error", { message: error.message, checkedAt: Date.now() }));
-  autoUpdater.on("update-not-available", (value) => publish("uptodate", { ...info(value), checkedAt: Date.now() }));
-  autoUpdater.on("update-available", (value) => publish("downloading", { ...info(value), checkedAt: Date.now(), percent: 0 }));
-  autoUpdater.on("download-progress", (value) => publish("downloading", { percent: Math.round(value.percent) }));
-  autoUpdater.on("update-downloaded", (value) => publish("ready", { ...info(value), percent: 100 }));
+  autoUpdater.on("error", (error) => {
+    if (status.state === "installing") failInstall();
+    else publish("error", { message: error.message, checkedAt: Date.now() });
+  });
+  autoUpdater.on("update-not-available", (value) => publishDownload("uptodate", { ...info(value), checkedAt: Date.now() }));
+  autoUpdater.on("update-available", (value) => publishDownload("downloading", { ...info(value), checkedAt: Date.now(), percent: 0 }));
+  autoUpdater.on("download-progress", (value) => publishDownload("downloading", { percent: Math.round(value.percent) }));
+  autoUpdater.on("update-downloaded", (value) => publishDownload("ready", { ...info(value), percent: 100 }));
   void check();
   const timer = setInterval(check, 24 * 60 * 60 * 1000);
-  app.once("will-quit", () => clearInterval(timer));
+  app.once("will-quit", () => { clearInterval(timer); clearTimeout(installTimer); });
 }

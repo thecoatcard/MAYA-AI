@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { createInterface } from "node:readline";
 import { startUpdates } from "./updates.mjs";
+import { superviseSidecar, createWindowRecovery } from "./sidecarStartup.mjs";
 import { resolveAppFile } from "./appPath.mjs";
 import { classifyOpen, classifyExternalUrl, MAX_PATH } from "./openPolicy.mjs";
 import { loadState, saveState, exceedsWorkArea, MIN_WIDTH, MIN_HEIGHT } from "./windowState.mjs";
@@ -48,7 +49,6 @@ protocol.registerSchemesAsPrivileged([
 let child = null;
 let win = null;
 let quitting = false;
-let restarts = 0;
 const lineListeners = new Set(); // main-process listeners (smoke test)
 
 // Requests the main process makes itself use string ids "m:<n>"; their responses never reach the renderer.
@@ -56,7 +56,7 @@ const MAIN_ID = /^\{"id":"m:/;
 function emitLine(line) {
   for (const l of lineListeners) l(line);
   if (MAIN_ID.test(line)) return;
-  if (win && !win.isDestroyed()) win.webContents.send("sidecar-line", line);
+  sendToWindow("sidecar-line", line);
 }
 let mainCallSeq = 0;
 /** Ask the sidecar something on the main process' own behalf (e.g. the current workspace). */
@@ -84,7 +84,13 @@ function sidecarWrite(obj) {
   try { if (child && child.stdin.writable) child.stdin.write(JSON.stringify(obj) + "\n"); } catch { /* ignore */ }
 }
 
-function spawnSidecar() {
+function sendToWindow(channel, data) {
+  if (win && !win.isDestroyed() && !win.webContents.isDestroyed() && !win.webContents.isCrashed()) {
+    try { win.webContents.send(channel, data); } catch { /* renderer navigated or closed */ }
+  }
+}
+
+function createSidecar() {
   const executable = app.isPackaged ? process.execPath : "node";
   const c = spawn(executable, ["--import", "tsx", "sidecar/server.ts"], {
     cwd: desktopDir,
@@ -93,38 +99,39 @@ function spawnSidecar() {
     windowsHide: true,
     shell: false,
   });
-  child = c;
-  createInterface({ input: c.stdout }).on("line", (line) => {
-    if (!isDurablePilotLaunch || child === c) emitLine(line); // discard stale replies from a retired sidecar
-  });
-  if (isDurablePilotLaunch && restarts > 0) c.once("spawn", () => {
-    if (child === c && !quitting) emitLine(JSON.stringify({ event: "sidecar.reconnected", data: {} }));
-  });
-  pushSecrets(); // first line the sidecar reads: app-stored keys (override .env for the same names)
-  c.stdin.on("error", () => {});
-  c.on("error", (e) => emitError(`sidecar failed to start: ${e.message}`));
-  c.on("exit", (code, sig) => {
-    const wasCurrent = child === c;
-    if (wasCurrent) child = null;
-    if (quitting || (isDurablePilotLaunch && !wasCurrent)) return;
-    if (isDurablePilotLaunch) emitLine(JSON.stringify({ event: "sidecar.disconnected", data: {} }));
-    emitError(`sidecar exited (${sig ?? code})`);
-    if (restarts++ < 3) setTimeout(() => !quitting && spawnSidecar(), 500);
-    else emitError("sidecar restart limit reached; restart the app");
-  });
+  return c;
 }
+
+const startup = superviseSidecar({
+  spawn: createSidecar,
+  attach(c) {
+    child = c;
+    c.stdin.on("error", () => {});
+    createInterface({ input: c.stdout }).on("line", (line) => {
+      if (child === c) emitLine(line);
+    });
+  },
+  initialize(c) {
+    const env = applyPayload(store());
+    return sidecarCall("secrets.apply", { env }, 8000).then((result) => {
+      if (child === c && Number.isSafeInteger(result?.applied) && result.applied >= 0) lastLegacyBearer = env.AIMAGIC_TOKEN;
+      return result;
+    });
+  },
+  retire(c) {
+    if (child === c) child = null;
+    try { c.kill(); } catch { /* it already exited or never launched */ }
+    if (isDurablePilotLaunch) emitLine(JSON.stringify({ event: "sidecar.disconnected", data: {} }));
+  },
+  publish: (status) => sendToWindow("startup_status", status),
+  reconnected() {
+    if (isDurablePilotLaunch) emitLine(JSON.stringify({ event: "sidecar.reconnected", data: {} }));
+  },
+});
 
 // ---- secrets: encrypted store (safeStorage) owned by this process; the sidecar only ever receives them as env values ----
 let secretStore;
 const store = () => (secretStore ??= createSecretStore({ file: path.join(app.getPath("userData"), "secrets.json"), safeStorage }));
-function pushSecrets() {
-  try {
-    const env = applyPayload(store());
-    lastLegacyBearer = env.AIMAGIC_TOKEN;
-    sidecarWrite({ id: `m:${++mainCallSeq}`, method: "secrets.apply", params: { env } });
-  } catch { /* the next change or restart applies them */ }
-}
-
 // Only the main frame of our own window, loaded from our own origin, may talk to the sidecar.
 function trustedSender(e) {
   if (!win || win.isDestroyed() || e.sender !== win.webContents) return false;
@@ -133,18 +140,21 @@ function trustedSender(e) {
   try { return isAppUrl(f.url); } catch { return false; }
 }
 
-ipcMain.handle("rpc_send", (e, line) => {
+ipcMain.handle("rpc_send", async (e, line) => {
   if (!trustedSender(e)) throw new Error("forbidden");
   if (typeof line !== "string" || line.length > MAX_LINE) throw new Error("bad line");
   let message; try { message = JSON.parse(line); } catch { throw new Error("bad line"); }
   if (!message || typeof message !== "object" || Array.isArray(message)) throw new Error("bad line");
   if (typeof message.id === "string" && message.id.startsWith("m:") || message.method === "voice.identity") throw new Error("reserved main message");
-  if (!child || !child.stdin.writable) throw new Error("sidecar not running");
+  const launched = child;
+  if (!(await startup.waitReady()) || child !== launched || quitting || !child?.stdin.writable) throw new Error("Desktop service is not ready. Try again once it reconnects.");
+  if (!trustedSender(e)) throw new Error("forbidden");
   child.stdin.write(line.replace(/[\r\n]+/g, " ") + "\n");
 });
 
 // ---- window controls, folder picker, open-path (all sender-validated, inputs capped) ----
 const guard = (e) => { if (!trustedSender(e)) throw new Error("forbidden"); };
+ipcMain.handle("startup_get", (e) => { guard(e); return startup.get(); });
 const instagram = registerInstagramIpc(ipcMain, guard, () => win);
 const terminals = registerTerminalIpc({ ipcMain, guard, getDirectory: async () => {
   try { return (await sidecarCall("workspace.get", {}, 3000)).cwd; }
@@ -172,6 +182,8 @@ const nativeLive = nativeLiveController({
 const voiceVault = () => nativeLiveVault({ file: path.join(app.getPath("userData"), "native-live.vault"), safeStorage });
 let lastLegacyBearer;
 const applyStoredSecrets = async () => {
+  const launched = child;
+  if (!(await startup.waitReady()) || child !== launched || quitting) throw new Error("The desktop service is not ready.");
   const env = applyPayload(store());
   if (lastLegacyBearer !== env.AIMAGIC_TOKEN) {
     lastLegacyBearer = env.AIMAGIC_TOKEN;
@@ -327,10 +339,22 @@ function createWindow() {
   wc.on("will-navigate", (e, url) => { if (!sameOrigin(url)) e.preventDefault(); });
   wc.on("will-redirect", (e, url) => { if (!sameOrigin(url)) e.preventDefault(); });
   wc.on("did-start-navigation", (d) => { if (d.isMainFrame && !d.isSameDocument) terminals.closeAll(); });
-  wc.on("render-process-gone", () => { terminals.closeAll(); sidecarWrite({ method: "client.gone" }); });
+  const url = devUrl || `${PROD_ORIGIN}/index.html`;
+  const recover = createWindowRecovery({
+    usable: () => !smoke && !quitting && !w.isDestroyed(),
+    prompt: () => dialog.showMessageBox(w, { type: "error", title: WINDOW_TITLE,
+      message: "The Maya AI window stopped responding or could not load.",
+      detail: "Reload the app window to recover. Interrupted actions will not be retried automatically.",
+      buttons: ["Reload window", "Close app"], defaultId: 0, cancelId: 1, noLink: true }),
+    reload: () => w.loadURL(url),
+    close: () => w.close(),
+  });
+  wc.on("render-process-gone", () => { terminals.closeAll(); sidecarWrite({ method: "client.gone" }); void recover(); });
   wc.on("will-attach-webview", (e) => e.preventDefault());
-  wc.on("did-fail-load", (_e, code, desc) => emitError(`window failed to load: ${desc} (${code})`));
-  win.loadURL(devUrl || `${PROD_ORIGIN}/index.html`);
+  wc.on("did-fail-load", (_e, code, desc, _url, isMainFrame) => {
+    if (isMainFrame && code !== -3) { emitError("The Maya AI window could not load."); void recover(); }
+  });
+  void w.loadURL(url).catch(() => {});
   win.on("closed", () => { terminals.closeAll(); win = null; instagram.close(); sidecarWrite({ method: "client.gone" }); }); // pending permission cards => deny
   return win;
 }
@@ -486,9 +510,9 @@ app.whenReady().then(() => {
     contents.on("will-attach-webview", (ev) => ev.preventDefault());
   });
   hardenSession(session.defaultSession);
-  spawnSidecar();
+  startup.start();
   createWindow();
-  startUpdates(app, ipcMain, guard, (status) => win?.webContents.send("update_status", status));
+  startUpdates(app, ipcMain, guard, (status) => sendToWindow("update_status", status));
   if (smoke) runSmoke();
 });
 
@@ -500,6 +524,7 @@ app.on("before-quit", (event) => {
     return;
   }
   quitting = true;
+  startup.stop();
   const sidecar = child;
   if (!sidecar) return;
   event.preventDefault();
