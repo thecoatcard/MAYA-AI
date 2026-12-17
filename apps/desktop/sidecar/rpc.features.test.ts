@@ -467,6 +467,21 @@ describe("artifacts", () => {
 });
 
 describe("memory", () => {
+  it("ties project-note saves to the reviewed workspace while retaining legacy requests", async () => {
+    const s = await setup();
+    const first = await s.ok("memory.get");
+    const secondDir = await tmp("cc-notes-second-");
+    await s.ok("memory.set", { content: "alpha", expectedPath: first.path });
+    await s.ok("workspace.set", { path: secondDir });
+    const second = await s.ok("memory.get");
+    expect(second.path).not.toBe(first.path);
+    expect((await s.call("memory.set", { content: "from first", expectedPath: first.path })).error).toMatch(/working folder changed/);
+    expect(await s.ok("memory.get")).toMatchObject({ path: second.path, exists: false });
+    await s.ok("memory.set", { content: "beta" });
+    expect(await readFile(first.path, "utf8")).toBe("alpha");
+    expect(await readFile(second.path, "utf8")).toBe("beta");
+  });
+
   it("get/set COATCARD.md with a 64 KiB cap and atomic write", async () => {
     const s = await setup();
     expect(await s.ok("memory.get")).toEqual({ path: join(s.cwd, "COATCARD.md"), content: "", exists: false });

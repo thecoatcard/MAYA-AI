@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { PageShell, RequestStatus } from "../components/PageShell.js";
-import { useRequest, useTransport } from "../hooks/useTransport.js";
+import { PageShell, RefreshButton, RequestStatus } from "../components/PageShell.js";
+import { useEvent, useRequest, useTransport } from "../hooks/useTransport.js";
 import { ConfirmDialog } from "../components/ConfirmDialog.js";
 import { BookIcon, BrainIcon, PencilIcon, PlusIcon, SearchIcon, TrashIcon } from "../components/Icons.js";
 import { timeAgo } from "../lib/format.js";
 import { bumpData, useIntents } from "../lib/sidebar/intents.js";
 import { flash, useScrollIntent } from "../workbench/usePageIntents.js";
+import { type NotesDraft, acceptNotesRead, acceptNotesSave } from "../lib/projectNotes.js";
 import { MAX_TAGS, MAX_TEXT, addMemory, filterMemories, parseTags, removeMemory, replaceMemory, sortMemories, sourceLabel, tagsToInput, validateMemory, type Memory } from "../lib/memories.js";
 import { Banner, Button, EmptyState, IconButton, Input, Textarea } from "../ui/index.js";
 
@@ -18,19 +19,23 @@ function MemoryCard({ m, onSave, onDelete }: { m: Memory; onSave: (m: Memory, te
   const [tags, setTags] = useState(tagsToInput(m.tags));
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const saving = useRef(false);
   const area = useRef<HTMLTextAreaElement>(null);
   useEffect(() => { if (editing) { area.current?.focus(); area.current?.setSelectionRange(text.length, text.length); } }, [editing]); // eslint-disable-line react-hooks/exhaustive-deps
   const start = () => { setText(m.text); setTags(tagsToInput(m.tags)); setErr(null); setEditing(true); };
   const save = async () => {
+    if (saving.current) return;
     const bad = validateMemory(text);
     if (bad) { setErr(bad); return; }
+    saving.current = true;
     setBusy(true);
-    const e = await onSave(m, text.trim(), parseTags(tags));
-    setBusy(false);
-    if (e) setErr(e); else setEditing(false);
+    try {
+      const e = await onSave(m, text.trim(), parseTags(tags));
+      if (e) setErr(e); else setEditing(false);
+    } finally { saving.current = false; setBusy(false); }
   };
   const key = (e: KeyboardEvent) => {
-    if (e.key === "Escape") { e.stopPropagation(); setEditing(false); }
+    if (e.key === "Escape") { e.stopPropagation(); if (!saving.current) setEditing(false); }
     else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); void save(); }
   };
   return (
@@ -62,7 +67,7 @@ function MemoryCard({ m, onSave, onDelete }: { m: Memory; onSave: (m: Memory, te
   );
 }
 
-function UserMemories() {
+export function UserMemories() {
   const tp = useTransport();
   const r = useRequest<{ memories: Memory[] }>("memory.list");
   const [text, setText] = useState("");
@@ -70,6 +75,8 @@ function UserMemories() {
   const [err, setErr] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const adding = useRef(false);
+  const editingIds = useRef(new Set<string>());
   const [q, setQ] = useState("");
   const [confirm, setConfirm] = useState<Memory | null>(null);
   const all = useMemo(() => sortMemories(r.data?.memories ?? []), [r.data]);
@@ -90,39 +97,49 @@ function UserMemories() {
   }, [memIntent, r.data]);
 
   const add = async () => {
+    if (adding.current) return;
     const bad = validateMemory(text);
     if (bad) { setErr(bad); return; }
+    adding.current = true;
     setBusy(true); setErr(null); setInfo(null);
-    const tmp: Memory = { id: `tmp-${Date.now()}`, text: text.trim(), createdAt: Date.now(), source: "user", tags: parseTags(tags) };
-    const prev = r.data?.memories ?? [];
-    set((l) => addMemory(l, tmp)); // optimistic
+    const submittedText = text;
+    const submittedTags = tags;
+    const parsed = parseTags(tags);
     try {
-      const res = await tp.request<{ ok: boolean; memory: Memory; duplicate?: boolean }>("memory.add", { text: tmp.text, ...(tmp.tags?.length ? { tags: tmp.tags } : {}) });
-      if (res?.duplicate) { r.setData({ memories: prev }); setInfo("You already have that memory."); }
-      else if (res?.memory) set((l) => replaceMemory(l, tmp.id, res.memory));
-      setText(""); setTags("");
+      const res = await tp.request<{ ok: boolean; memory: Memory; duplicate?: boolean }>("memory.add", { text: text.trim(), ...(parsed.length ? { tags: parsed } : {}) });
+      if (!res?.ok || !res.memory?.id) throw new Error("The memory was not confirmed.");
+      if (res.duplicate) setInfo("You already have that memory.");
+      else set((l) => addMemory(l, res.memory));
+      setText((latest) => latest === submittedText ? "" : latest);
+      setTags((latest) => latest === submittedTags ? "" : latest);
     } catch (e) {
-      r.setData({ memories: prev }); // rollback, keep the text so it can be fixed
       setErr(msg(e));
-    } finally { setBusy(false); }
+    } finally { adding.current = false; setBusy(false); }
   };
 
   const save = async (m: Memory, nextText: string, nextTags: string[]): Promise<string | null> => {
-    const prev = r.data?.memories ?? [];
-    set((l) => replaceMemory(l, m.id, { ...m, text: nextText, tags: nextTags }));
+    if (editingIds.current.has(m.id)) return "A change to this memory is still pending.";
+    editingIds.current.add(m.id);
     try {
       const res = await tp.request<{ ok: boolean; memory?: Memory }>("memory.update", { id: m.id, text: nextText, tags: nextTags });
-      if (res?.memory) set((l) => replaceMemory(l, m.id, res.memory!));
+      if (!res?.ok || res.memory?.id !== m.id) throw new Error("The memory change was not confirmed.");
+      const confirmed = res.memory;
+      set((l) => replaceMemory(l, m.id, confirmed));
       return null;
-    } catch (e) { r.setData({ memories: prev }); return msg(e); }
+    } catch (e) { return msg(e); }
+    finally { editingIds.current.delete(m.id); }
   };
 
   const remove = async (m: Memory) => {
-    const prev = r.data?.memories ?? [];
+    if (editingIds.current.has(m.id)) { setErr("A change to this memory is still pending."); return; }
+    editingIds.current.add(m.id);
     setConfirm(null);
-    set((l) => removeMemory(l, m.id));
-    try { await tp.request("memory.delete", { id: m.id }); }
-    catch (e) { r.setData({ memories: prev }); setErr(`Could not delete: ${msg(e)}`); }
+    try {
+      const res = await tp.request<{ ok: boolean }>("memory.delete", { id: m.id });
+      if (!res?.ok) throw new Error("Deletion was not confirmed.");
+      set((l) => removeMemory(l, m.id));
+    } catch (e) { setErr(`Could not delete: ${msg(e)}`); }
+    finally { editingIds.current.delete(m.id); }
   };
 
   return (
@@ -169,19 +186,68 @@ function UserMemories() {
   );
 }
 
-function ProjectNotes() {
+export function ProjectNotes() {
   const tp = useTransport();
-  const r = useRequest<Mem>("memory.get");
-  const [text, setText] = useState("");
-  const [saved, setSaved] = useState("");
-  const [state, setState] = useState<"idle" | "saving" | "saved" | "error">("idle");
-  const [err, setErr] = useState("");
-  useEffect(() => { if (r.data) { setText(r.data.content); setSaved(r.data.content); } }, [r.data]);
-  const dirty = text !== saved;
+  const workspaceRevision = useRef(0);
+  const readRevision = useRef(0);
+  const busyPaths = useRef(new Set<string>());
+  const [scope, setScope] = useState(0);
+  const [refresh, reload] = useState(0);
+  const [loaded, setLoaded] = useState<{ scope: number; value: Mem }>();
+  const [read, setRead] = useState<{ loading: boolean; error: string | null }>({ loading: true, error: null });
+  const [drafts, setDrafts] = useState<Record<string, NotesDraft>>({});
+  const [result, setResult] = useState<{ scope: number; kind: "saving" | "saved" | "error"; error?: string } | null>(null);
+  useEvent("workspace", () => {
+    setScope(++workspaceRevision.current);
+    readRevision.current++;
+    setRead({ loading: true, error: null });
+  });
+  useEffect(() => {
+    const token = ++readRevision.current;
+    const owned = () => workspaceRevision.current === scope && readRevision.current === token;
+    setRead({ loading: true, error: null });
+    void tp.request<Mem>("memory.get").then((value) => {
+      if (!owned()) return;
+      if (!value?.path || typeof value.content !== "string") throw new Error("No project notes were returned.");
+      setDrafts((old) => ({ ...old, [value.path]: acceptNotesRead(old[value.path], value.content) }));
+      setLoaded({ scope, value });
+      setRead({ loading: false, error: null });
+    }).catch((e: unknown) => {
+      if (owned()) setRead({ loading: false, error: msg(e) });
+    });
+    return () => { if (token === readRevision.current) readRevision.current++; };
+  }, [tp, scope, refresh]);
+
+  const file = loaded?.scope === scope ? loaded.value : undefined;
+  const path = file?.path;
+  const draft = path ? drafts[path] : undefined;
+  const edit = (text: string) => {
+    if (!path || scope !== workspaceRevision.current) return;
+    setDrafts((old) => old[path] ? { ...old, [path]: { ...old[path], text } } : old);
+  };
+  const dirty = !!draft && draft.text !== draft.saved;
+  const state = result?.scope === scope ? result : null;
   const save = async () => {
-    setState("saving");
-    try { await tp.request("memory.set", { content: text }); setSaved(text); setState("saved"); }
-    catch (e: any) { setErr(String(e?.message ?? e)); setState("error"); }
+    if (!dirty || !draft || !path || scope !== workspaceRevision.current || busyPaths.current.has(path)) return;
+    const text = draft.text;
+    busyPaths.current.add(path);
+    setResult({ scope, kind: "saving" });
+    try {
+      const reply = await tp.request<Mem>("memory.set", { content: text, expectedPath: path });
+      if (reply?.path !== path || reply.content !== text || !reply.exists) throw new Error("The save was not confirmed for these project notes.");
+      setDrafts((old) => ({ ...old, [path]: acceptNotesSave(old[path], text) }));
+      if (scope === workspaceRevision.current) {
+        readRevision.current++; // a previously started read must not restore pre-save text
+        setRead({ loading: false, error: null });
+        setLoaded({ scope, value: reply });
+        setResult({ scope, kind: "saved" });
+      } else {
+        // A previously dispatched save remains tied to its old file, never to the new workspace.
+        reload((n) => n + 1);
+      }
+    } catch (e) {
+      if (scope === workspaceRevision.current) setResult({ scope, kind: "error", error: msg(e) });
+    } finally { busyPaths.current.delete(path); }
   };
   return (
     <section className="mem-section" id="mem-notes" aria-labelledby="notes-h">
@@ -191,17 +257,20 @@ function ProjectNotes() {
           <h2 id="notes-h">Project notes (COATCARD.md)</h2>
           <p className="muted small">Instructions for this folder only. The assistant reads them at the start of every conversation here.</p>
         </div>
+        <RefreshButton label="Refresh notes" onClick={() => reload((n) => n + 1)} />
       </div>
-      <RequestStatus r={r} what="project notes" />
-      {r.data && (
+      <RequestStatus r={{ data: file, ...read, unsupported: false }} what="project notes" />
+      {file && draft && (
         <div className="notes-editor">
-          <div className="muted small mono ellipsis" title={r.data.path}>{r.data.path}{!r.data.exists && " (will be created on save)"}</div>
-          <Textarea aria-label="Project instructions" spellCheck={false} value={text} onChange={(e) => { setText(e.target.value); setState("idle"); }} placeholder="Write instructions in Markdown..."
-            onKeyDown={(e) => { if ((e.ctrlKey || e.metaKey) && e.key === "s") { e.preventDefault(); if (dirty) void save(); } }} />
+          <div className="muted small mono ellipsis" title={file.path}>{file.path}{!file.exists && " (will be created on save)"}</div>
+          {read.error && <Banner tone="error">Could not refresh these notes: {read.error}</Banner>}
+          {dirty && draft.changedOnDisk && <p role="status" className="muted small">The file changed on disk. Your draft was kept. Revert to the new file or save your draft to replace it.</p>}
+          <Textarea aria-label="Project instructions" spellCheck={false} value={draft.text} onChange={(e) => edit(e.target.value)} placeholder="Write instructions in Markdown..."
+            onKeyDown={(e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") { e.preventDefault(); void save(); } }} />
           <div className="editor-bar">
-            <Button variant="primary" disabled={!dirty || state === "saving"} loading={state === "saving"} onClick={() => void save()}>Save</Button>
-            <Button disabled={!dirty} onClick={() => setText(saved)}>Revert</Button>
-            <span className={`muted ${state === "error" ? "error" : ""}`} role="status">{state === "saved" && !dirty ? "Saved." : state === "error" ? `Could not save: ${err}` : dirty ? "Unsaved changes" : ""}</span>
+            <Button variant="primary" disabled={!dirty || state?.kind === "saving"} loading={state?.kind === "saving"} onClick={() => void save()}>Save</Button>
+            <Button disabled={!dirty || state?.kind === "saving"} onClick={() => edit(draft.saved)}>Revert</Button>
+            <span className={`muted ${state?.kind === "error" ? "error" : ""}`} role="status">{state?.kind === "saving" ? "Saving…" : state?.kind === "error" ? `Could not save: ${state.error}` : dirty ? "Unsaved changes" : state?.kind === "saved" ? "Saved." : ""}</span>
           </div>
         </div>
       )}

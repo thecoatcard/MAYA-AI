@@ -26,7 +26,7 @@ import { CONNECTION_IDS, TEST_TIMEOUT_MS, connectionStatus, testConnection, type
 import { composioRequest, reviewedComposioActions, setComposioReadTrust } from "./composio.js";
 import { SECRETS_UNAVAILABLE, SecretsApplier } from "./secrets.js";
 import { settingsFromEnv } from "./env.js";
-import { memoryGet, memorySet, MEMORY_MAX_BYTES } from "./memory.js";
+import { memoryGet, memorySet, MEMORY_FILE, MEMORY_MAX_BYTES } from "./memory.js";
 import { autoTitle, memorySessionStore, type SessionStore } from "./sessions.js";
 import { TaskManager, TASK_LIMITS, type TaskAgentHandlers as TaskManagerHandlers, type TaskAgentLike, type TaskTodo } from "./tasks.js";
 import { TurnTracker, VoiceSteps } from "./turn.js";
@@ -222,7 +222,7 @@ const schemas = {
   "memory.update": z.object({ id: z.string().min(1).max(40), text: z.string().min(1).max(2000).optional(), tags: z.array(z.string().max(30)).max(5).optional() }),
   "memory.delete": z.object({ id: z.string().min(1).max(40) }),
   "memory.get": empty,
-  "memory.set": z.object({ content: z.string().max(MEMORY_MAX_BYTES) }),
+  "memory.set": z.object({ content: z.string().max(MEMORY_MAX_BYTES), expectedPath: z.string().min(1).max(LIMITS.path).optional() }),
   "connections.status": empty,
   "composio.toolkits": z.object({ search: z.string().max(100).optional(), cursor: z.string().max(300).optional() }).strict(),
   "composio.connect": z.object({ toolkit: z.string().regex(/^[a-z][a-z0-9_-]{0,79}$/i) }).strict(),
@@ -1020,6 +1020,9 @@ export class Rpc {
       case "memory.get":
         return memoryGet(cwd);
       case "memory.set": {
+        if (p.expectedPath !== undefined && p.expectedPath !== join(cwd, MEMORY_FILE)) {
+          throw new Error("The working folder changed. Reopen those project notes before saving.");
+        }
         const r = await memorySet(cwd, p.content);
         this.activity.push("session", "Memory (COATCARD.md) updated", "ok");
         return r;
