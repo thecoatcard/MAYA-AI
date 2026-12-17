@@ -111,6 +111,31 @@ it.each([
   expect((await speak("hello")).result).toEqual({ pcmBase64: PCM, sampleRate: 24_000 });
 });
 
+it("V23 cancels an oversized streamed body before JSON parsing, even without a length header", async () => {
+  const { fetchMock, speak } = setup({ AIMAGIC_TOKEN: TOKEN });
+  const bytes = new Uint8Array(4 * 1024 * 1024).fill(0x20);
+  let reads = 0;
+  const cancel = vi.fn();
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) { reads++; if (reads <= 9) controller.enqueue(bytes); else controller.close(); },
+    cancel,
+  }, { highWaterMark: 0 });
+  fetchMock.mockResolvedValue(new Response(body));
+  expect((await speak("fixture")).error).toMatch(/playable speech audio/);
+  expect(cancel).toHaveBeenCalledOnce();
+  expect(reads).toBeLessThan(9);
+});
+
+it("V24 rejects noncanonical PCM encodings even if Node would decode them", async () => {
+  const { fetchMock, speak } = setup({ AIMAGIC_TOKEN: TOKEN });
+  for (const data of ["AQID!BA==", "AQIDBA", "AQIDBB=="]) {
+    fetchMock.mockResolvedValueOnce(audio(data));
+    expect((await speak("fixture")).error).toMatch(/playable speech audio/);
+  }
+  fetchMock.mockResolvedValueOnce(audio());
+  expect((await speak("fixture")).result).toEqual({ pcmBase64: PCM, sampleRate: 24_000 });
+});
+
 it("caps concurrent work, cancels a UUID, and admits a replacement", async () => {
   const { fetchMock, speak, call, rpc } = setup({ AIMAGIC_TOKEN: TOKEN });
   fetchMock.mockImplementation(() => new Promise(() => {}));

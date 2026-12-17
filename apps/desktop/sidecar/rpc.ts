@@ -55,13 +55,15 @@ export interface VoiceEventsLike {
   onAudio(pcm: Uint8Array): void;
   onText(text: string, role: "user" | "model"): void;
   onInterrupted(): void;
+  onCaption?(text: string, role: "user" | "model"): void;
+  onTurnComplete?(): void;
   onToolStatus?(name: string, status: "run" | "denied" | "error" | "done"): void;
   onReconnect?(i: { from: string; to: string; reason: string }): void;
   onAuthExpiring?(info: { expiresAt: string; graceMs: number }): void;
-  onClose(reason: string): void;
+  onClose(reason: string, code?: "draining" | "backpressure"): void;
 }
 type VoiceTextReceipt = { ok: true } | { ok: false; code: "too_large" | "unavailable" };
-export interface VoiceSessionLike { sendAudio(p: Uint8Array): void; sendText(t: string): VoiceTextReceipt | void; close(): void }
+export interface VoiceSessionLike { sendAudio(p: Uint8Array): boolean | void; endAudio?(): void; sendText(t: string): VoiceTextReceipt | void; close(): void }
 export type DeltaLike = { type: "text"; text: string } | { type: "thought"; text: string } | { type: "reset" };
 export interface TextAgentLike {
   send(text: string, opts?: { thinking?: boolean; images?: ImagePart[] }): Promise<string>;
@@ -243,6 +245,7 @@ const schemas = {
   "settings.get": empty,
   "voice.start": z.object({}).passthrough(),
   "voice.audio": z.object({ pcmBase64: z.string().max(LIMITS.audioB64).regex(B64) }),
+  "voice.audioEnd": z.object({}),
   "voice.text": z.object({ text: z.string().min(1).max(LIMITS.voiceText) }),
   "voice.stop": z.object({}).passthrough(),
   "speech.synthesize": z.object({
@@ -304,6 +307,8 @@ export class Rpc {
   private instagramDraft?: AbortController;
   private chatQueue: Promise<unknown> = Promise.resolve();
   private voiceTranscript: Message[] = [];
+  private voiceUtterance = 0;
+  private voiceEpochs = new WeakMap<Message, number>();
   private voiceSaveTimer?: ReturnType<typeof setTimeout>;
   private chatsInFlight = 0;
   private thinkingOn = false;
@@ -712,9 +717,12 @@ export class Rpc {
   }
 
   private recordVoiceTranscript(role: Message["role"], text: string, spoken = true) {
-    if (!text || (!this.sid && !text.trim())) return;
+    if (!text.trim()) return;
     this.sid ??= this.newId();
-    this.voiceTranscript.push({ role, ...(spoken ? { via: "voice" } : {}), parts: [{ type: "text", text }] });
+    const addition = { createdAt: Date.now() };
+    const message: Message = { ...addition, role, ...(spoken ? { via: "voice" as const } : {}), parts: [{ type: "text", text }] };
+    if (spoken) this.voiceEpochs.set(message, this.voiceUtterance);
+    this.voiceTranscript.push(message);
     this.voiceSaveTimer ??= setTimeout(() => { void this.flushVoiceTranscript(); }, 250);
   }
 
@@ -731,8 +739,12 @@ export class Rpc {
         for (const message of batch) {
           const last = history.at(-1);
           const previous = last?.parts[0], next = message.parts[0];
-          if (message.via === "voice" && last?.via === "voice" && last.role === message.role && previous?.type === "text" && next?.type === "text") {
-            last.parts = [{ type: "text", text: previous.text + next.text }];
+          if (message.via === "voice" && last?.via === "voice" && last.role === message.role && this.voiceEpochs.get(last) === this.voiceEpochs.get(message) &&
+            previous?.type === "text" && next?.type === "text") {
+            const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
+            const joined = /\s$/u.test(previous.text) || /^[\s\p{P}]/u.test(next.text) ||
+              (cjk.test(previous.text.at(-1) ?? "") && cjk.test(next.text[0] ?? "")) ? "" : " ";
+            last.parts = [{ type: "text", text: previous.text + joined + next.text }];
           } else if (next?.type === "text" && next.text.trim()) history.push(message);
         }
         await this.autosave(agent, sid, cwd, true);
@@ -1099,6 +1111,7 @@ export class Rpc {
         const start = new AbortController();
         this.voiceStarting = start;
         const gen = ++this.voiceGen;
+        this.voiceUtterance++;
         const current = this.workspacePilotCurrent(cwd);
         const vsteps = (this.voiceSteps = new VoiceSteps(this.emit));
         const pilotTools = voiceFilePilotEnabled(this.env) ? createVoiceFilePilot({
@@ -1124,7 +1137,9 @@ export class Rpc {
                 this.recordVoiceTranscript(role, text);
                 this.emit("voice.transcript", { text, role });
               },
-              onInterrupted: () => { if (gen === this.voiceGen) this.emit("voice.interrupted", {}); },
+              onCaption: (text, role) => { if (gen === this.voiceGen) this.emit("voice.caption", { text: text.slice(0, 500), role }); },
+              onTurnComplete: () => { if (gen === this.voiceGen) { this.voiceUtterance++; this.emit("voice.turnComplete", {}); } },
+              onInterrupted: () => { if (gen === this.voiceGen) { this.voiceUtterance++; this.emit("voice.interrupted", {}); } },
               onToolStatus: (name, status) => {
                 if (gen !== this.voiceGen) return;
                 vsteps.status(name, status);
@@ -1137,14 +1152,15 @@ export class Rpc {
                 this.activity.push("voice", "Voice reconnected", "reconnect");
               },
               onAuthExpiring: (info) => { if (gen === this.voiceGen && this.voice) this.emit("voice.authExpiring", info); },
-              onClose: (reason) => {
+              onClose: (reason, code) => {
                 if (gen !== this.voiceGen) return; // stale session
+                this.voiceGen++;
                 this.voice = undefined;
                 void this.flushVoiceTranscript();
                 this.denyPending("voice");
                 const r = shortDetail(reason, 300);
                 const ue = describeError(reason);
-                this.emit("voice.closed", { reason: r, ...(ue.kind !== "unknown" && ue.kind !== "cancelled" ? { error: { ...ue, detail: undefined } } : {}) });
+                this.emit("voice.closed", { reason: r, ...(code ? { code } : {}), ...(ue.kind !== "unknown" && ue.kind !== "cancelled" ? { error: { ...ue, detail: undefined } } : {}) });
                 this.activity.push("voice", "Voice closed", "closed");
               },
             },
@@ -1161,14 +1177,23 @@ export class Rpc {
         }
         return { ok: true };
       }
-      case "voice.audio":
-        this.voice?.sendAudio(new Uint8Array(Buffer.from(p.pcmBase64, "base64")));
+      case "voice.audio": {
+        const pcm = Buffer.from(p.pcmBase64, "base64");
+        if (pcm.byteLength < 2 || pcm.byteLength % 2 || pcm.toString("base64") !== p.pcmBase64) {
+          return { ok: false, code: "invalid_pcm" };
+        }
+        if (!this.voice || this.voice.sendAudio(pcm) === false) return { ok: false, code: "unavailable" };
+        return { ok: true };
+      }
+      case "voice.audioEnd":
+        this.voice?.endAudio?.();
         return { ok: !!this.voice };
       case "voice.text":
         if (!this.voice) return { ok: false, code: "unavailable" };
         {
           const receipt = this.voice.sendText(p.text);
           if (receipt && !receipt.ok) return receipt;
+          this.voiceUtterance++;
           this.recordVoiceTranscript("user", p.text, false);
           return { ok: true };
         }

@@ -150,7 +150,7 @@ describe("sessions", () => {
     const [item] = await s.ok("sessions.list");
     expect(item).toMatchObject({ title: "Find the entry point.", messageCount: 2 });
     const restored = await s.ok("sessions.load", { id: item.id });
-    expect(restored.messages).toEqual([
+    expect(restored.messages).toMatchObject([
       { role: "user", via: "voice", text: "Find the entry point." },
       { role: "model", via: "voice", text: "Start in main.ts." },
     ]);
@@ -159,6 +159,25 @@ describe("sessions", () => {
     await until(() => evs(s, "chat.done").length > 0);
     const [after] = await s.ok("sessions.list");
     expect(after).toMatchObject({ id: item.id, messageCount: 4 });
+  });
+
+  it("V18/V21 retains only finals as separate persisted utterances at gateway boundaries", async () => {
+    const s = await setup();
+    await s.ok("voice.start");
+    const voice = s.voiceEvents();
+    voice.onCaption?.("not final", "user");
+    voice.onText("First", "user");
+    voice.onText("phrase", "user");
+    voice.onTurnComplete?.();
+    voice.onText("Second phrase", "user");
+    await s.ok("voice.stop");
+    expect(evs(s, "voice.caption")).toEqual([{ text: "not final", role: "user" }]);
+    voice.onCaption?.("late", "user");
+    expect(evs(s, "voice.caption")).toHaveLength(1);
+    const [item] = await s.ok("sessions.list");
+    expect(item.messageCount).toBe(2);
+    const saved = await s.ok("sessions.load", { id: item.id });
+    expect(saved.messages).toMatchObject([{ text: "First phrase", via: "voice" }, { text: "Second phrase", via: "voice" }]);
   });
 
   it("does not save rejected voice text or close on an authorization advisory", async () => {
@@ -193,7 +212,7 @@ describe("sessions", () => {
     expect(old).toMatchObject({ title: "Save this before stopping", messageCount: 3 });
     expect(old.id).not.toBe(id);
     const restored = await s.ok("sessions.load", { id: old.id });
-    expect(restored.messages.at(-1)).toEqual({ role: "user", text: "Typed in voice mode" });
+    expect(restored.messages.at(-1)).toMatchObject({ role: "user", text: "Typed in voice mode" });
   });
   it("lazily creates, autosaves, lists, loads (text only), renames, deletes; emits session events", async () => {
     const s = await setup();

@@ -23,8 +23,12 @@ describe("Rpc", () => {
   it("voice lifecycle and audio base64", async () => {
     const s = setup();
     await s.rpc.handle({ id: 1, method: "voice.start" });
-    await s.rpc.handle({ method: "voice.audio", params: { pcmBase64: Buffer.from([1, 2, 3]).toString("base64") } });
-    expect(Array.from(s.voice.sendAudio.mock.calls[0][0])).toEqual([1, 2, 3]);
+    const bad = await s.rpc.handle({ id: 3, method: "voice.audio", params: { pcmBase64: Buffer.from([1, 2, 3]).toString("base64") } });
+    expect(bad.result).toEqual({ ok: false, code: "invalid_pcm" });
+    expect(s.voice.sendAudio).not.toHaveBeenCalled();
+    const good = await s.rpc.handle({ id: 4, method: "voice.audio", params: { pcmBase64: Buffer.from([1, 2]).toString("base64") } });
+    expect(good.result).toEqual({ ok: true });
+    expect(Array.from(s.voice.sendAudio.mock.calls[0][0])).toEqual([1, 2]);
     s.vh().events.onAudio(new Uint8Array([9]));
     s.vh().events.onInterrupted();
     expect(s.events.map((e) => e.event).filter((e) => e !== "activity")).toEqual(["voice.audio", "voice.interrupted"]);

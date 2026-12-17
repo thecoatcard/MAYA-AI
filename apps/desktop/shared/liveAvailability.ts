@@ -3,7 +3,10 @@ export const LIVE_UNAVAILABLE = "AiMagic Live isn’t available in this build. T
 export async function unavailableDesktopLive(): Promise<never> {
   throw new Error(LIVE_UNAVAILABLE);
 }
-export function voiceDisconnectNotice(kind: unknown) {
+export const LIVE_DRAINING = "AiMagic Live is restarting. Wait a moment, then start Voice again.";
+export function voiceDisconnectNotice(kind: unknown, code?: unknown) {
+  if (code === "draining") return LIVE_DRAINING;
+  if (code === "backpressure") return "Live Voice could not keep up with the connection. Check your network and start Voice again.";
   if (kind === "auth" || kind === "models_auth") return "Live Voice sign-in expired. Sign in again in Settings > Connections.";
   if (kind === "models_quota") return "Live Voice reached your AiMagic limit. Check your quota in Settings > Connections.";
   if (kind === "network") return "Live Voice lost its connection. Check your internet and start Voice again.";
@@ -22,7 +25,7 @@ export function liveStartNotice(error: unknown, connected: boolean): string {
       return "The microphone took too long to start. Reconnect it and try again.";
     return "Couldn't start microphone audio processing. Start Voice again.";
   }
-  return error instanceof Error && error.message === LIVE_UNAVAILABLE
-    ? LIVE_UNAVAILABLE
+  return error instanceof Error && (error.message === LIVE_UNAVAILABLE || error.message === LIVE_DRAINING)
+    ? error.message
     : "Couldn’t connect to AiMagic Live. Try again later.";
 }

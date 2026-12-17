@@ -5,6 +5,7 @@ const DEFAULT_SAMPLE_RATE = 24_000;
 const MAX_AUDIO_SECONDS = 180;
 const BYTES_PER_SAMPLE = 2;
 const MAX_PCM_BASE64 = Math.ceil(MAX_SAMPLE_RATE * BYTES_PER_SAMPLE * MAX_AUDIO_SECONDS / 3) * 4;
+const MAX_SPEECH_BODY = MAX_PCM_BASE64 + 65536; // allow ordinary JSON metadata, not an unbounded body
 
 const UNAVAILABLE = "Speech synthesis is unavailable right now. Try again later.";
 const INVALID_AUDIO = "AiMagic did not return playable speech audio.";
@@ -16,6 +17,45 @@ const NETWORK = "Could not reach AiMagic for text-to-speech. Check your connecti
 export interface SpeechAudio {
   pcmBase64: string;
   sampleRate: number;
+}
+
+async function readSpeechJson(response: Response, signal: AbortSignal): Promise<{ audio?: unknown; mimeType?: string }> {
+  const length = Number(response.headers.get("content-length"));
+  if (Number.isFinite(length) && length > MAX_SPEECH_BODY) {
+    void response.body?.cancel().catch(() => {});
+    throw new Error(INVALID_AUDIO);
+  }
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error(INVALID_AUDIO);
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    signal.throwIfAborted();
+    let total = 0;
+    let bytes = new Uint8Array(8192);
+    while (true) {
+      const { value, done } = await reader.read();
+      signal.throwIfAborted();
+      if (done) break;
+      const next = total + value.byteLength;
+      if (next > MAX_SPEECH_BODY) throw new Error(INVALID_AUDIO);
+      if (next > bytes.byteLength) {
+        // Geometric growth bounds overhead even if a reader yields very small chunks.
+        const grown = new Uint8Array(Math.min(MAX_SPEECH_BODY, Math.max(next, bytes.byteLength * 2)));
+        grown.set(bytes.subarray(0, total));
+        bytes = grown;
+      }
+      bytes.set(value, total);
+      total = next;
+    }
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, total)));
+  } catch (error) {
+    cancel();
+    throw error;
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    reader.releaseLock();
+  }
 }
 
 /** One-shot speech synthesis routed through AiMagic Backend (`POST /v1/generate` with AUDIO modality). */
@@ -43,12 +83,13 @@ export async function synthesizeSpeech(text: string, env: NodeJS.ProcessEnv, sig
     throw new Error(NETWORK);
   }
 
+  signal.throwIfAborted();
   if (response.status === 401 || response.status === 403) throw new Error(ACCESS);
   if (response.status === 429) throw new Error(QUOTA);
   if (!response.ok) throw new Error(UNAVAILABLE);
 
   try {
-    const result = (await response.json()) as { audio?: unknown; mimeType?: string };
+    const result = await readSpeechJson(response, signal);
     const data = result?.audio;
     const [mimeType, ...params] = (result?.mimeType ?? "").toLowerCase().split(";").map((part) => part.trim());
     // The desktop player consumes one mono stream. Reject ambiguous or non-mono
@@ -69,13 +110,14 @@ export async function synthesizeSpeech(text: string, env: NodeJS.ProcessEnv, sig
     }
     const pcm = Buffer.from(data, "base64");
     if (
-      !pcm.length || pcm.length % BYTES_PER_SAMPLE !== 0 ||
+      !pcm.length || pcm.length % BYTES_PER_SAMPLE !== 0 || pcm.toString("base64") !== data ||
       pcm.length > sampleRate * BYTES_PER_SAMPLE * MAX_AUDIO_SECONDS
     ) {
       throw new Error();
     }
     return { pcmBase64: data, sampleRate };
   } catch (error) {
+    signal.throwIfAborted();
     if (error instanceof UnsupportedChannelsError) throw error;
     throw new Error(INVALID_AUDIO);
   }

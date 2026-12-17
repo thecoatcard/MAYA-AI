@@ -14,7 +14,7 @@ class SocketFixture extends EventTarget {
 const site = "https://aimagicbackend.onrender.com";
 const identity = { installationId: "fixture-device", accessToken: "fixture-native-token" };
 const ticket = {
-  installation_id: identity.installationId, session_id: "fixture-session", ticket: "fixture-single-use-secret",
+  installation_id: identity.installationId, session_id: "d27f4203-3951-4ab0-92a6-29fd7d111434", ticket: "fixture-single-use-secret",
   ticket_expires_at: new Date(Date.now() + 65_000).toISOString(), connect_path: "/v1/ai/live/connect",
   subprotocol: "aimagic-live.v1", limits: { max_audio_frame_bytes: 4096, max_message_bytes: 65_536 },
 };
@@ -22,12 +22,71 @@ const setup = () => {
   const ws = new SocketFixture();
   const socket = vi.fn(() => ws);
   const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json(ticket, { status: 201 }));
-  const events = { onAudio: vi.fn(), onText: vi.fn(), onClose: vi.fn(), onInterrupted: vi.fn(), onAuthExpiring: vi.fn() };
+  const events = { onAudio: vi.fn(), onText: vi.fn(), onClose: vi.fn(), onInterrupted: vi.fn(), onAuthExpiring: vi.fn(), onCaption: vi.fn(), onTurnComplete: vi.fn() };
   const cancel = new AbortController();
   return { ws, socket, fetch, events, cancel, args: { identity, fetch, socket, events, signal: cancel.signal } };
 };
 
 describe("Coatcard native Live client", () => {
+  it("V14 only releases a verified owned UUID on abandonment", async () => {
+    const bad = setup();
+    bad.fetch.mockResolvedValueOnce(Response.json({ ...ticket, session_id: "unowned-invalid-handle" }, { status: 201 }));
+    await expect(startCoatcardLive(bad.args)).rejects.toThrow("invalid connection");
+    expect(bad.fetch).toHaveBeenCalledOnce();
+    expect(bad.socket).not.toHaveBeenCalled();
+    const s = setup();
+    const pending = startCoatcardLive(s.args);
+    const rejected = expect(pending).rejects.toThrow("cancelled fixture");
+    await vi.waitFor(() => expect(s.socket).toHaveBeenCalledOnce());
+    s.cancel.abort(new Error("cancelled fixture"));
+    await rejected;
+    await vi.waitFor(() => expect(s.fetch).toHaveBeenCalledTimes(2));
+    expect(s.fetch.mock.calls[1]).toEqual([site + "/v1/ai/live/sessions/" + ticket.session_id,
+      expect.objectContaining({ method: "DELETE", headers: { Authorization: "Bearer fixture-native-token" } })]);
+    s.ws.dispatchEvent(new Event("close"));
+    expect(s.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("V15/V16 splits bounded PCM without gaps and checks prospective queued bytes", async () => {
+    const s = setup();
+    s.fetch.mockResolvedValueOnce(Response.json({ ...ticket, limits: { max_audio_frame_bytes: 641, max_message_bytes: 2000 } }, { status: 201 }));
+    const opening = startCoatcardLive(s.args);
+    await vi.waitFor(() => expect(s.socket).toHaveBeenCalledOnce());
+    s.ws.dispatchEvent(new Event("open"));
+    s.ws.frame(JSON.stringify({ type: "ready", session_id: ticket.session_id }));
+    const session = await opening;
+    s.ws.send.mockClear();
+    const pcm = Uint8Array.from({ length: 1284 }, (_, i) => i % 251);
+    expect(session.sendAudio(pcm)).toBe(true);
+    expect(s.ws.send.mock.calls.map(([part]) => part.byteLength)).toEqual([640, 640, 4]);
+    expect(Buffer.concat(s.ws.send.mock.calls.map(([part]) => Buffer.from(part)))).toEqual(Buffer.from(pcm));
+    session.endAudio?.();
+    expect(s.ws.send).toHaveBeenLastCalledWith('{"type":"audio_end"}');
+    s.ws.bufferedAmount = 1999;
+    expect(session.sendAudio(new Uint8Array(2))).toBe(false);
+    expect(s.ws.send).toHaveBeenCalledTimes(4);
+    expect(s.events.onClose).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("keep up"), "backpressure");
+  });
+
+  it("V18/V20 dispatches interim independently, accepts final, and names draining without leaking provider details", async () => {
+    const s = setup();
+    const opening = startCoatcardLive(s.args);
+    await vi.waitFor(() => expect(s.socket).toHaveBeenCalledOnce());
+    s.ws.dispatchEvent(new Event("open"));
+    s.ws.frame(JSON.stringify({ type: "ready", session_id: ticket.session_id }));
+    await opening;
+    s.ws.frame(JSON.stringify({ type: "transcript", role: "input", text: "par", final: false }));
+    expect(s.events.onCaption).toHaveBeenCalledExactlyOnceWith("par", "user");
+    expect(s.events.onText).not.toHaveBeenCalled();
+    s.ws.frame(JSON.stringify({ type: "transcript", role: "input", text: "complete words", final: true }));
+    expect(s.events.onText).toHaveBeenCalledExactlyOnceWith("complete words", "user");
+    s.ws.frame(JSON.stringify({ type: "turn_complete" }));
+    expect(s.events.onTurnComplete).toHaveBeenCalledOnce();
+    s.ws.frame(JSON.stringify({ type: "warning", code: "DRAINING", message: "fixture-only diagnostic" }));
+    expect(s.events.onClose).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("restarting"), "draining");
+    expect(s.fetch).toHaveBeenCalledOnce();
+  });
+
   it("V17 rejects oversized UTF-8, unavailable socket, and thrown send without marking acceptance", async () => {
     const s = setup();
     const opening = startCoatcardLive(s.args);
@@ -93,9 +152,9 @@ describe("Coatcard native Live client", () => {
     s.ws.frame(pcm.buffer);
     expect(s.events.onAudio).not.toHaveBeenCalled();
     s.ws.dispatchEvent(new Event("open"));
-    expect(JSON.parse(s.ws.send.mock.calls[0][0])).toEqual({ type: "hello", session_id: "fixture-session", installation_id: "fixture-device" });
+    expect(JSON.parse(s.ws.send.mock.calls[0][0])).toEqual({ type: "hello", session_id: "d27f4203-3951-4ab0-92a6-29fd7d111434", installation_id: "fixture-device" });
     expect(complete).not.toHaveBeenCalled();
-    s.ws.frame(JSON.stringify({ type: "ready", session_id: "fixture-session" }));
+    s.ws.frame(JSON.stringify({ type: "ready", session_id: "d27f4203-3951-4ab0-92a6-29fd7d111434" }));
     const session = await opening;
     session.sendAudio(pcm);
     expect(s.ws.send).toHaveBeenLastCalledWith(pcm);
@@ -134,7 +193,7 @@ describe("Coatcard native Live client", () => {
     s.cancel.abort(new Error("stop fixture"));
     await rejected;
     s.ws.dispatchEvent(new Event("open"));
-    s.ws.frame(JSON.stringify({ type: "ready", session_id: "fixture-session" }));
+    s.ws.frame(JSON.stringify({ type: "ready", session_id: "d27f4203-3951-4ab0-92a6-29fd7d111434" }));
     s.ws.frame(new ArrayBuffer(2));
     expect(s.ws.close).toHaveBeenCalledOnce();
     expect(s.ws.send).not.toHaveBeenCalled();

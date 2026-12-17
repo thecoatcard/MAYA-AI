@@ -27,13 +27,13 @@ interface Props {
   jobs: ReturnType<typeof useJobs>;
   workspaceName?: string; onManage: () => void;
   onNewConversation: () => void;
-  voiceOn: boolean; voiceLive: boolean; voiceMicActive: boolean; voiceStatus: string; onToggleVoice: () => void; muted: boolean; onToggleMute: () => void;
+  voiceOn: boolean; voiceLive: boolean; voiceMicActive: boolean; voiceStatus: string; voiceCaption?: { text: string; role: "user" | "model" } | null; onToggleVoice: () => void; muted: boolean; onToggleMute: () => void;
   onRunTask: (text: string, images?: PendingImage[]) => void;
   /** The Chat view stays mounted while another activity is shown. Hidden = no list updates (streaming text keeps accumulating in the store, it is just not rendered). */
   hidden?: boolean;
 }
 
-export function ChatView({ chat, mode, jobs, workspaceName, onManage, onNewConversation, voiceOn, voiceLive, voiceMicActive, voiceStatus, onToggleVoice, muted, onToggleMute, onRunTask, hidden = false }: Props) {
+export function ChatView({ chat, mode, jobs, workspaceName, onManage, onNewConversation, voiceOn, voiceLive, voiceMicActive, voiceStatus, voiceCaption, onToggleVoice, muted, onToggleMute, onRunTask, hidden = false }: Props) {
   const { draftScope, conversationSwitching } = useWorkbench();
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const draft = drafts[draftScope] ?? "";
@@ -79,6 +79,9 @@ export function ChatView({ chat, mode, jobs, workspaceName, onManage, onNewConve
           )}
           {chat.filePilotReceipt && <div className="dock-blocks">
             <span>Edited {chat.filePilotReceipt.path}</span>
+          </div>}
+          {voiceLive && voiceCaption && <div className="dock-blocks" aria-label="Live caption, not yet final">
+            <p className="hint"><strong>{voiceCaption.role === "user" ? "You, live: " : "Assistant, live: "}</strong>{voiceCaption.text}</p>
           </div>}
           <TodoPanel todos={chat.todos} inPanel={planInPanel} />
           <Composer draftScope={draftScope} submissionBlocked={conversationSwitching} value={draft} onChange={setDraft} workspaceName={workspaceName} onManage={onManage}

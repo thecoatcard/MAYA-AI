@@ -1,5 +1,6 @@
 import { isUnsupported, RpcError, type Transport } from "../transport.js";
 import { APP_NAME } from "./appName.js";
+import { parseBlocks, type Block, type Inline } from "./markdown.js";
 
 export const speechSupported = () => typeof AudioContext !== "undefined";
 
@@ -13,18 +14,32 @@ export function stopSpeaking() {
   playback?.abort();
 }
 
+function inlineText(parts: Inline[]): string {
+  return parts.map((p) => {
+    switch (p.t) {
+      case "text": case "math": case "code": return p.v;
+      case "img": return p.alt;
+      default: return inlineText(p.c);
+    }
+  }).join("");
+}
+
+function blockText(blocks: Block[]): string {
+  return blocks.map((b) => {
+    switch (b.t) {
+      case "p": case "h": return inlineText(b.c);
+      case "quote": return blockText(b.blocks);
+      case "callout": return [b.title ? inlineText(b.title) : "", blockText(b.blocks)].join(" ");
+      case "list": return b.items.map((item) => blockText(item.blocks)).join(" ");
+      case "table": return [b.head, ...b.rows].flat().map(inlineText).join(" ");
+      case "math": return b.tex;
+      case "code": case "hr": return "";
+    }
+  }).join(" ");
+}
+
 export function stripMarkdown(md: string): string {
-  return md
-    .replace(/```[\s\S]*?```/g, " ")
-    .replace(/`([^`]*)`/g, "$1")
-    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
-    .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
-    .replace(/^\s{0,3}#{1,6}\s+/gm, "")
-    .replace(/^\s*>\s?/gm, "")
-    .replace(/^\s*([-*+]|\d+\.)\s+/gm, "")
-    .replace(/(\*\*|__|\*|_|~~)/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
+  return blockText(parseBlocks(md)).replace(/\s+/g, " ").trim();
 }
 
 /** Prefer sentence boundaries, then word boundaries, without splitting Unicode surrogate pairs. */
@@ -52,12 +67,12 @@ export function speechProblem(error: unknown, requesting: boolean): string {
   if (!requesting) return `${APP_NAME} couldn’t play the speech audio. Check your audio output and try again.`;
   if (isUnsupported(error)) return `Restart ${APP_NAME} to update the Speak backend, then try again.`;
   const message = error instanceof RpcError ? error.message : "";
-  if (/quota|rate limit/i.test(message)) return "Gemini text-to-speech hit a usage limit. Wait and retry, or check your Gemini project’s quota.";
-  if (/API key|denied access/i.test(message)) return "Gemini text-to-speech needs an active key with access to speech models. Check Settings → Plugin Marketplace.";
-  if (/timed out|too long|did not respond in time/i.test(message)) return "Gemini took too long to generate speech. Try again.";
-  if (/playable speech audio/i.test(message)) return `Gemini returned audio that ${APP_NAME} couldn’t play. Try Speak again.`;
-  if (/could not reach Gemini|offline|connection dropped/i.test(message)) return `${APP_NAME} couldn’t connect to Gemini for speech. Check your connection and try again.`;
-  return "Gemini text-to-speech is temporarily unavailable. Try Speak again in a moment.";
+  if (/quota|rate limit/i.test(message)) return "Speak reached your AiMagic usage limit. Check your AiMagic quota in Settings > Connections, or wait and try again.";
+  if (/sign in to aimagic|aiMagic.*sign.in|session.*expired/i.test(message)) return "Sign in to AiMagic in Settings > Connections to use Speak.";
+  if (/timed out|too long|did not respond in time/i.test(message)) return "AiMagic took too long to generate speech. Try again.";
+  if (/playable speech audio/i.test(message)) return `AiMagic returned audio that ${APP_NAME} couldn't play. Try Speak again.`;
+  if (/could not reach AiMagic|offline|connection dropped/i.test(message)) return `${APP_NAME} couldn't connect to AiMagic for speech. Check your connection and try again.`;
+  return "AiMagic text-to-speech is temporarily unavailable. Try Speak again in a moment.";
 }
 
 function decode(ctx: AudioContext, audio: SpeechAudio): AudioBuffer {
@@ -83,47 +98,75 @@ export function startSpeech(tp: Transport, chunks: Iterable<string>, onPlaying: 
   active = play;
   const { signal } = play;
   let ctx: AudioContext | undefined;
-  let requestId: string | undefined;
-  let endChunk: (() => void) | undefined;
-  const cancelRequest = () => {
+  let pendingId: string | undefined;
+  let stopChunk: (() => void) | undefined;
+  const cancelPending = () => {
+    const requestId = pendingId;
+    pendingId = undefined;
     if (requestId) void tp.request("speech.cancel", { requestId }).catch(() => {});
   };
-  play.signal.addEventListener("abort", () => {
-    cancelRequest();
-    endChunk?.();
+  signal.addEventListener("abort", () => {
+    cancelPending();
+    stopChunk?.();
     void ctx?.close().catch(() => {});
     onFinish();
   }, { once: true });
 
+  type Result = { audio: SpeechAudio; ok: true } | { error: unknown; ok: false };
+  const chunkIterator = chunks[Symbol.iterator]();
+  function nextAudio(): Promise<Result> | undefined {
+    if (signal.aborted) return;
+    const next = chunkIterator.next();
+    if (next.done) return;
+    const requestId = crypto.randomUUID();
+    pendingId = requestId;
+    // Handle errors immediately, including while preceding audio is still playing.
+    return tp.request<SpeechAudio>("speech.synthesize", { text: next.value, requestId }, REQUEST_TIMEOUT_MS)
+      .then<Result, Result>((audio) => ({ audio, ok: true }), (error) => ({ error, ok: false }))
+      .finally(() => { if (pendingId === requestId) pendingId = undefined; });
+  }
+
   void (async () => {
     let problem: string | undefined;
+    let requesting = false;
     try {
       const context = ctx = new AudioContext();
       await context.resume();
-      for (const text of chunks) {
+      let pending = nextAudio();
+      while (!signal.aborted && pending) {
+        requesting = true;
+        const value = await pending;
         if (signal.aborted) break;
-        requestId = crypto.randomUUID();
-        const audio = await tp.request<SpeechAudio>("speech.synthesize", { text, requestId }, REQUEST_TIMEOUT_MS);
-        requestId = undefined;
-        if (signal.aborted) break;
+        if (!value.ok) throw value.error;
+        requesting = false;
         const source = context.createBufferSource();
-        source.buffer = decode(context, audio);
+        source.buffer = decode(context, value.audio);
         source.connect(context.destination);
-        await new Promise<void>((resolve, reject) => {
-          source.onended = endChunk = () => resolve();
-          try { source.start(); onPlaying(); } catch (error) { reject(error); }
-        });
-        endChunk = undefined;
-        source.disconnect();
+        try {
+          let started = false;
+          const playing = new Promise<void>((resolve, reject) => {
+            source.onended = () => resolve();
+            stopChunk = () => { try { source.stop(); } catch { /* already ended */ } resolve(); };
+            try { source.start(); onPlaying(); started = true; } catch (error) { reject(error); }
+          });
+          // Only one future chunk is allowed, and never start it if playback was stopped synchronously.
+          if (!signal.aborted && started) pending = nextAudio();
+          await playing;
+        } finally {
+          stopChunk = undefined;
+          source.onended = null;
+          source.disconnect();
+        }
       }
     } catch (error) {
-      problem = speechProblem(error, requestId !== undefined);
-      if (!signal.aborted) cancelRequest();
+      problem = speechProblem(error, requesting);
+      cancelPending();
     } finally {
+      chunkIterator.return?.();
       if (ctx && ctx.state !== "closed") await ctx.close().catch(() => {});
       if (active === play) active = undefined;
       queueMicrotask(() => { if (!signal.aborted) onFinish(problem); });
     }
   })();
-  return () => play.abort();
+  return () => { if (active === play) play.abort(); };
 }

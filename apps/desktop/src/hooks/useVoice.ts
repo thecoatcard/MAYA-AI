@@ -28,6 +28,7 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
   const [muted, setMuted] = useState(false);
   const [pttHeld, setPttHeld] = useState(false);
   const [status, setStatus] = useState("idle");
+  const [caption, setCaption] = useState<{ text: string; role: "user" | "model" } | null>(null);
   const liveRef = useRef(false);
   const sessionEpoch = useRef(0);
   const handsFreeRef = useRef(false);
@@ -68,24 +69,30 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
         notify.push({ tone: "error", key: "voice-playback", text: "Couldn’t play voice audio. Check your audio output." });
       });
     }
-    else if (ev === "voice.transcript") { if (tp.mock && d.role !== "user") sim.current.speakUntil = performance.now() + 2400; onT.current(d.role === "user" ? "user" : "model", String(d.text ?? "")); }
-    else if (ev === "voice.turnComplete") { if (!audio.hasPlayback) setStatus("listening"); }
-    else if (ev === "voice.interrupted") { audio.flush(); setStatus("listening"); }
+    else if (ev === "voice.caption") {
+      const text = typeof d?.text === "string" ? d.text.slice(0, 500) : "";
+      setCaption(text.trim() ? { text, role: d.role === "user" ? "user" : "model" } : null);
+    }
+    else if (ev === "voice.transcript") { setCaption(null); if (tp.mock && d.role !== "user") sim.current.speakUntil = performance.now() + 2400; onT.current(d.role === "user" ? "user" : "model", String(d.text ?? "")); }
+    else if (ev === "voice.turnComplete") { setCaption(null); if (!audio.hasPlayback) setStatus("listening"); }
+    else if (ev === "voice.interrupted") { setCaption(null); audio.flush(); setStatus("listening"); }
     else if (ev === "voice.authExpiring") notify.push({ tone: "info", key: "voice-auth-expiring", text: "Live Voice authorization is nearing expiry. Finish your turn and restart voice when it disconnects." });
     else if (ev === "voice.reconnect") setStatus(`reconnecting ${d.from} -> ${d.to}`);
     else if (ev === "voice.closed" || ev === "sidecar.disconnected") {
       sessionEpoch.current++;
+      setCaption(null);
       attempt.current?.abort();
       starting.current = null;
       talkRequested.current = false; pttRequested.current = false;
       liveRef.current = false; handsFreeRef.current = false;
       setLive(false); setTalking(false); setHandsFree(false); setMuted(false); setPttHeld(false); audio.close(); setStatus("disconnected");
-      if (!tp.mock) notify.push({ tone: "error", key: "voice-disconnected", text: voiceDisconnectNotice(d?.error?.kind) });
+      if (!tp.mock) notify.push({ tone: "error", key: "voice-disconnected", text: voiceDisconnectNotice(d?.error?.kind, d?.code) });
     }
   }), [tp, audio]);
 
   const stopSession = useCallback(() => {
     sessionEpoch.current++;
+    setCaption(null);
     attempt.current?.abort();
     starting.current = null;
     talkRequested.current = false; pttRequested.current = false;
@@ -100,6 +107,7 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
     if (starting.current) return starting.current.promise;
     const controller = new AbortController();
     attempt.current = controller;
+    setCaption(null);
     setStatus("connecting");
     const promise = Promise.resolve().then(async () => {
       let connected = false;
@@ -218,5 +226,5 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
 
   // Expose the already-enforced gate to the renderer, including temporary unmute for push-to-talk.
   const micActive = live && micOpen({ talking, userMuted: muted, handsFree, pttHeld });
-  return { live, talking, voiceOn, handsFree, muted, micActive, status, toggleVoice, toggleMute, stopSession, pushToTalk: open, liveRef };
+  return { live, talking, voiceOn, handsFree, muted, micActive, status, caption, toggleVoice, toggleMute, stopSession, pushToTalk: open, liveRef };
 }
