@@ -2,6 +2,8 @@ import type { Message, ModelProvider, Part } from "./types.js";
 import { redactSecrets } from "./redact.js";
 import { SKILL_NOTICE } from "./skills.js";
 
+export const DEFAULT_CONTEXT_TOKENS = 80_000;
+
 export interface CompactionOptions {
   /** Estimated-token threshold (chars/4) above which older turns are summarized. Default 80000 (history + overheadTokens). */
   thresholdTokens?: number;
@@ -81,6 +83,7 @@ function boundedList(items: string[], count: number, chars: number): string {
 export function continuationRecord(messages: Message[], opts?: { tainted?: boolean }): string {
   const goals: string[] = [], files: string[] = [], failures: string[] = [], questions: string[] = [];
   const asked = new Map<string, string>();
+  const pendingTodo = new Map<string, { name: string; value: unknown }>();
   let todos: unknown;
   let tainted = opts?.tainted === true;
   const clip = (text: string, chars: number) => redactSecrets(text).replace(/\s+/g, " ").trim().slice(0, chars);
@@ -100,12 +103,20 @@ export function continuationRecord(messages: Message[], opts?: { tainted?: boole
       const a = p.args;
       const add = (v: unknown) => { if (typeof v === "string") files.push(redactSecrets(v).slice(0, 300)); else if (Array.isArray(v)) v.forEach(add); };
       for (const [key, value] of Object.entries(a)) if (/(?:path|file)/i.test(key)) add(value);
-      if (p.name === "todo_write") todos = a.todos;
-      if (p.name === "exit_plan_mode" && typeof a.plan === "string") todos = `Plan: ${redactSecrets(a.plan).slice(0, 1400)}`;
+      if (p.name === "todo_write" && Array.isArray(a.todos)) pendingTodo.set(p.id, { name: p.name, value: a.todos });
+      if (p.name === "exit_plan_mode" && typeof a.plan === "string") pendingTodo.set(p.id, { name: p.name, value: `Plan: ${clip(a.plan, 1400)}` });
       if (p.name === "ask_user" && typeof a.question === "string") asked.set(p.id, clip(a.question, 300));
     }
     if (p.type === "result") {
       if (p.name === "ask_user" && !p.isError) asked.delete(p.id);
+      const mutation = pendingTodo.get(p.id);
+      if (mutation?.name === p.name) {
+        pendingTodo.delete(p.id);
+        // A review can complete successfully while the user declines or requests revisions.
+        if (!p.isError && (p.name === "todo_write" || p.output.startsWith("The user approved the plan. Plan mode is over:"))) {
+          todos = mutation.value;
+        }
+      }
       if (p.isError) failures.push(clip(`${p.name}: ${p.output}`, 250));
       if (!p.isError && (p.name === "web_search" || p.name === "web_fetch" || p.name === "read_document" || p.name.startsWith("mcp__") || p.name.startsWith("composio_"))) {
         tainted = true;
@@ -113,8 +124,26 @@ export function continuationRecord(messages: Message[], opts?: { tainted?: boole
     }
   }
   questions.push(...asked.values());
-  const todoJson = JSON.stringify(todos ?? null, (_key, value: unknown) => typeof value === "string" ? redactSecrets(value) : value);
-  const todo = todoJson.length <= 1500 ? todoJson : JSON.stringify(todoJson.slice(0, 700) + "…");
+  let todo: string = "null";
+  if (Array.isArray(todos)) {
+    const entries: string[] = [];
+    let budget = 1498; // leave the opening and closing brackets
+    for (const entry of todos) {
+      if (!entry || typeof entry.content !== "string" || !["pending", "in_progress", "completed"].includes(entry.status)) continue;
+      const content = clip(entry.content, 220);
+      if (!content) continue;
+      const item = JSON.stringify({ content, status: entry.status });
+      const cost = item.length + (entries.length ? 1 : 0);
+      if (cost > budget) continue;
+      entries.push(item);
+      budget -= cost;
+    }
+    todo = `[${entries.join(",")}]`;
+  } else if (typeof todos === "string") {
+    let plan = clip(todos, 1400);
+    while (JSON.stringify(plan).length > 1500) plan = plan.slice(0, Math.floor(plan.length * 0.8));
+    todo = JSON.stringify(plan);
+  }
   return [RECORD_HEADER, GOALS + boundedList(goals, 12, 1500), FILES + boundedList(files, 50, 1000),
     FAILURES + boundedList(failures, 10, 750), TODO + todo, QUESTIONS + boundedList(questions, 10, 750),
     TAINTED + JSON.stringify(tainted)].join("\n");
@@ -169,7 +198,7 @@ function findCut(history: Message[], keep: number): number {
  * Returns true if compaction happened.
  */
 export async function compactHistory(history: Message[], model: ModelProvider, o: CompactionOptions = {}, signal?: AbortSignal): Promise<boolean> {
-  if (estimateTokens(history) + (o.overheadTokens ?? 0) <= (o.thresholdTokens ?? 80_000)) return false;
+  if (estimateTokens(history) + (o.overheadTokens ?? 0) <= (o.thresholdTokens ?? DEFAULT_CONTEXT_TOKENS)) return false;
   const keep = Math.max(1, o.keepTurns ?? 4);
   const cut = findCut(history, keep);
   if (cut <= 0) return false;

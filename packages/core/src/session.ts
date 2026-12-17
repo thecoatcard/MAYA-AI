@@ -1,4 +1,5 @@
-import { mkdir, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { Message } from "./types.js";
 import { repairHistory } from "./repair.js";
@@ -26,7 +27,7 @@ const safeId = (id: string) => {
   return id;
 };
 
-export const newSessionId = (d = new Date()) => d.toISOString().replace(/[:.]/g, "-");
+export const newSessionId = (d = new Date()) => `${d.toISOString().replace(/[:.]/g, "-")}-${randomUUID()}`;
 
 const stripRaw = (h: Message[]): Message[] => h.map(({ raw, ...m }) => m);
 const titleOf = (h: Message[]) => {
@@ -79,9 +80,18 @@ export function renameSession(cwd: string, id: string, title: string): Promise<v
 export async function deleteSession(cwd: string, id: string): Promise<void> {
   const file = join(dir(cwd), `${safeId(id)}.json`);
   await enqueue(file, async () => {
-    try { await unlink(file); } catch (e: any) { if (e?.code === "ENOENT") throw new Error(`No such session: ${id}`); throw e; }
+    try {
+      if (!(await stat(file)).isFile()) throw new Error("The conversation path is not a regular file. Nothing was removed.");
+    } catch (e: any) {
+      if (e?.code === "ENOENT") throw new Error(`No such session: ${id}`);
+      throw e;
+    }
+    // If attachment removal is partial, keep the conversation so deletion can be retried.
+    await deleteAttachments(cwd, id, { strict: true });
+    try { await unlink(file); } catch {
+      throw new Error("Could not remove the conversation file. Its attachments may already be removed. Try deleting again.");
+    }
     generations.set(keyOf(file), null);
-    await deleteAttachments(cwd, id);
   });
 }
 
@@ -104,7 +114,16 @@ function writeSession(cwd: string, id: string, history?: Message[], renameTo?: s
     await mkdir(dir(cwd), { recursive: true });
     let createdAt = new Date().toISOString();
     let prev: Partial<SessionData> = {};
-    try { prev = JSON.parse(await readFile(file, "utf8")); createdAt = prev.createdAt ?? createdAt; } catch {}
+    try {
+      const stored: unknown = JSON.parse(await readFile(file, "utf8"));
+      if (!validSession(stored, id)) throw new Error("Invalid session data");
+      prev = stored;
+      createdAt = stored.createdAt;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        throw new Error("The existing conversation could not be read. It was not changed.");
+      }
+    }
     if (!history) {
       if (!Array.isArray(prev.history)) throw new Error(`No such session: ${id}`);
       history = prev.history;
@@ -124,6 +143,14 @@ function writeSession(cwd: string, id: string, history?: Message[], renameTo?: s
 
 const validMessage = (m: any) =>
   m && (m.role === "user" || m.role === "model") && Array.isArray(m.parts) && m.parts.every((p: any) => p && typeof p.type === "string");
+
+const validDate = (value: unknown): value is string => typeof value === "string" && Number.isFinite(Date.parse(value));
+const validSession = (value: unknown, id: string): value is SessionData => {
+  if (!value || typeof value !== "object") return false;
+  const session = value as Partial<SessionData>;
+  return session.id === id && validDate(session.createdAt) && validDate(session.updatedAt) &&
+    typeof session.title === "string" && Array.isArray(session.history) && session.history.every(validMessage);
+};
 
 /** Load a session; `raw` is absent because provider-native data isn't portable across models. Unanswered tool calls are repaired. */
 export async function loadSession(cwd: string, id: string): Promise<SessionData> {
@@ -146,12 +173,13 @@ export async function listSessions(cwd: string): Promise<SessionInfo[]> {
   const out: SessionInfo[] = [];
   for (const f of files) {
     try {
-      const { history, ...rest } = JSON.parse(await readFile(join(dir(cwd), f), "utf8")) as SessionData;
-      if (!Array.isArray(history)) continue;
+      const value: unknown = JSON.parse(await readFile(join(dir(cwd), f), "utf8"));
+      if (!validSession(value, f.slice(0, -5))) continue;
+      const { history, ...rest } = value;
       out.push({ ...rest, messages: history.length });
     } catch {}
   }
-  return out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  return out.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt) || a.id.localeCompare(b.id));
 }
 
 export async function latestSessionId(cwd: string): Promise<string | undefined> {

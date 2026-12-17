@@ -32,6 +32,17 @@ describe("compaction", () => {
 });
 
 describe("agent features", () => {
+  it("refuses an oversized indivisible user turn before any provider request", async () => {
+    let calls = 0;
+    const model: ModelProvider = { generate: async () => { calls++; return txt("model", "done"); } };
+    const agent = new Agent({ model, tools: new ToolRegistry(), permissions: perms(), system: "", ctx: { cwd: "." }, compaction: { thresholdTokens: 5 } });
+    await expect(agent.send("x".repeat(320_004))).rejects.toMatchObject({ code: "CONTEXT_TOO_LARGE", message: expect.stringContaining("Shorten the latest message") });
+    expect(calls).toBe(0);
+    const small = new Agent({ model, tools: new ToolRegistry(), permissions: perms(), system: "", ctx: { cwd: "." }, compaction: { thresholdTokens: 5 } });
+    await expect(small.send("x".repeat(100))).resolves.toBe("done");
+    expect(calls).toBe(1);
+  });
+
   it("todo_write updates state and calls onTodos", async () => {
     let n = 0;
     let seen: any;

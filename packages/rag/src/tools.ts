@@ -189,7 +189,9 @@ export function ragTools(opts: RagToolsOptions = {}): Tool[] {
       if (!sess) return `No session scope is configured; search is stateless for workspace ${ws.cwd}.`;
       if (a.enabled !== undefined) sess.enabled = a.enabled;
       if (a.forget) sess.seen = {};
-      if (a.enabled !== undefined || a.forget) saveSession(ws.cwd, sess, opts.maxSessions);
+      if ((a.enabled !== undefined || a.forget) && !saveSession(ws.cwd, sess, opts.maxSessions)) {
+        throw new Error("Could not save this session's search settings. The change was not saved.");
+      }
       return `workspace: ${ws.cwd}\nsession: ${sess.id}, search ${sess.enabled ? "on" : "off"}, ${Object.keys(sess.seen).length} files already retrieved`;
     },
   };

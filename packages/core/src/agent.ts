@@ -5,7 +5,7 @@ import type { ApprovedBy, Permissions } from "./permissions.js";
 import { TOOL_DENIED_MESSAGE, ToolExecutor, type ToolExecution } from "./tool-executor.js";
 import { repairHistory } from "./repair.js";
 import { redactSecrets } from "./redact.js";
-import { compactHistory, type CompactionOptions } from "./compaction.js";
+import { compactHistory, DEFAULT_CONTEXT_TOKENS, estimateTokens, type CompactionOptions } from "./compaction.js";
 import { isSmallTalk, looksComplex, truncateOutput } from "./prompt.js";
 import { forModel, type ImagePart } from "./images.js";
 
@@ -164,9 +164,22 @@ export class Agent {
       const system = this.o.system;
       const all = this.allSpecs();
       const fast = step === 0 && this.o.fastPath !== false && isSmallTalk(userText, this.history.slice(0, -1));
+      const overheadTokens = Math.ceil(system.length / 4) + (fast ? 0 : all.tokens);
+      const compaction = this.o.compaction || {};
+      // A low compaction trigger is not necessarily the context limit. Reject rather than truncating a turn.
+      const sendLimit = Math.max(DEFAULT_CONTEXT_TOKENS, compaction.thresholdTokens ?? 0);
+      const ensureFits = (messages: Message[]) => {
+        if (estimateTokens(messages) + overheadTokens > sendLimit) {
+          throw Object.assign(new Error("This conversation is too large to send. Shorten the latest message or start a new conversation."), { code: "CONTEXT_TOO_LARGE" });
+        }
+      };
+      if (step === 0) ensureFits(forModel(this.history.slice(-1)));
       if (this.o.compaction !== false) {
-        await compactHistory(this.history, model, { overheadTokens: Math.ceil(system.length / 4) + (fast ? 0 : all.tokens), ...(this.o.compaction || {}) }, signal);
+        await compactHistory(this.history, model, { overheadTokens, ...compaction }, signal);
       }
+      check();
+      const messages = this.requestMessages();
+      ensureFits(messages);
       const asked = thinkingOpt ?? (typeof this.o.thinking === "function" ? this.o.thinking() : this.o.thinking);
       // HIGH only when asked for or clearly complex; everything else gets the cheap budget.
       const auto = this.o.autoThinking !== false;
@@ -176,7 +189,7 @@ export class Agent {
       const t0 = Date.now();
       const req = {
         system,
-        messages: this.requestMessages(),
+        messages,
         tools: fast ? [] : all.specs,
         signal,
         ...(th !== undefined ? { thinking: th } : {}),
