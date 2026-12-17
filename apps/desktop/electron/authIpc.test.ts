@@ -8,7 +8,7 @@ const origin = "https://aimagicbackend.onrender.com";
 function setup(env: Record<string, string> = {}) {
   const callbacks = new Map<string, (...a: any[]) => unknown>();
   vi.stubEnv("AIMAGIC_EMAIL", "");
-  const store = { env: () => env, set: vi.fn(async (_provider: string, updated: { token?: string | null; email?: string | null }) => {
+  const store = { status: vi.fn(() => ({ available: true })), env: () => env, set: vi.fn(async (_provider: string, updated: { token?: string | null; email?: string | null }) => {
     if ("token" in updated) env.AIMAGIC_TOKEN = updated.token ?? "";
     if ("email" in updated) env.AIMAGIC_EMAIL = updated.email ?? "";
   }) };
@@ -153,5 +153,55 @@ describe("legacy AiMagic session contracts", () => {
     expect(await call("auth_logout")).toMatchObject({ ok: false, error: expect.stringContaining("Try again") });
     expect(apply).not.toHaveBeenCalled();
     expect(notifySession).not.toHaveBeenCalled();
+  });
+});
+
+describe("5B auth status and code delivery", () => {
+  const form = { email: "fixture@example.test" };
+  const zero = { plan: "free", used_today: 0, limit: 0, remaining: 0, reset_in_seconds: 0 };
+  it("verifies identity despite an independently unavailable quota and rejects malformed quota", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url) => url.endsWith("/me")
+      ? Response.json({ email: form.email }) : new Response("<html>fixture</html>")));
+    const { call, store } = setup({ AIMAGIC_TOKEN: "synthetic-token" });
+    expect(await call("auth_status")).toMatchObject({ authenticated: true, quota: null });
+    expect(await call("auth_quota")).toMatchObject({ ok: false, code: "QUOTA_UNAVAILABLE" });
+    expect(store.set).not.toHaveBeenCalled();
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json(zero)));
+    expect(await call("auth_quota")).toMatchObject({ ok: true, quota: zero });
+  });
+  it("does not request or verify an OTP without available secure storage", async () => {
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    const { call, store } = setup();
+    store.status.mockReturnValue({ available: false });
+    expect(await call("auth_request_otp", form)).toMatchObject({ ok: false, code: "STORAGE_UNAVAILABLE" });
+    expect(await call("auth_verify_otp", { ...form, otp: "000000" })).toMatchObject({ ok: false, code: "STORAGE_UNAVAILABLE" });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+  it("distinguishes delivery acknowledgement from malformed and non-JSON 2xx", async () => {
+    const fetch = vi.fn().mockResolvedValueOnce(new Response("<html>fixture</html>"))
+      .mockResolvedValueOnce(Response.json({ message: 32 }))
+      .mockResolvedValueOnce(Response.json({ message: "Synthetic delivery confirmed" }));
+    vi.stubGlobal("fetch", fetch);
+    const { call } = setup();
+    expect(await call("auth_request_otp", form)).toMatchObject({ ok: false, code: "OTP_DELIVERY_UNCONFIRMED" });
+    expect(await call("auth_request_otp", form)).toMatchObject({ ok: false, code: "OTP_DELIVERY_UNCONFIRMED" });
+    expect(await call("auth_request_otp", form)).toMatchObject({ ok: true, message: "Synthetic delivery confirmed" });
+  });
+  it("exposes normalized delta/date retry timings and omits missing or invalid headers", async () => {
+    const until = new Date(Math.ceil(Date.now() / 1000) * 1000 + 60000);
+    const fake = (value?: string) => Response.json({}, {status: 429, headers: value ? {"Retry-After": value} : {}});
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(fake("30")).mockResolvedValueOnce(fake(until.toUTCString()))
+      .mockResolvedValueOnce(fake()).mockResolvedValueOnce(fake("12h")));
+    const { call } = setup();
+    const before = Date.now();
+    const result = await call("auth_request_otp", form);
+    expect(result).toMatchObject({ ok: false, retryAt: expect.any(Number) });
+    const retryAt = (result as {retryAt: number}).retryAt;
+    expect(retryAt).toBeGreaterThanOrEqual(before + 30000);
+    expect(retryAt).toBeLessThanOrEqual(Date.now() + 30000);
+    expect(await call("auth_request_otp", form)).toMatchObject({ ok: false, retryAt: until.valueOf() });
+    expect(await call("auth_request_otp", form)).not.toHaveProperty("retryAt");
+    expect(await call("auth_request_otp", form)).not.toHaveProperty("retryAt");
   });
 });

@@ -29,8 +29,25 @@ async function backendFetch(baseUrl, path, { method = "GET", token, body, timeou
   });
   let data = null;
   try { data = await res.json(); } catch { data = null; }
-  return { status: res.status, ok: res.ok, data };
+  return { status: res.status, ok: res.ok, data, retryAt: res.status === 429 ? safeRetryAt(res.headers.get("Retry-After")) : undefined };
 }
+
+function safeRetryAt(value) {
+  if (!value) return undefined;
+  const now = Date.now();
+  const trimmed = value.trim();
+  const at = /^\d+$/.test(trimmed) ? now + Number(trimmed) * 1000 : /^[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(trimmed) ? Date.parse(trimmed) : NaN;
+  return Number.isFinite(at) && at > now && at - now <= 86_400_000 ? at : undefined;
+}
+
+const counter = z.number().int().nonnegative();
+const quotaSchema = z.object({
+  plan: z.string().trim().min(1),
+  used_today: counter,
+  limit: counter.nullable(),
+  remaining: counter.nullable(),
+  reset_in_seconds: counter.nullable(),
+}).passthrough();
 
 function friendlyError(status, data, fallback) {
   if (typeof data?.error === "string" && data.error.trim()) return data.error.trim();
@@ -123,8 +140,9 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession })
       }
       if (meRes?.status === 403 || quotaRes?.status === 403) return signedOut(baseUrl, { verification: "denied", email: email || null });
       const user = meRes?.ok ? meRes.data : null;
-      if (!user || typeof user.email !== "string" || !user.email.trim() || !quotaRes?.ok) throw new Error("AiMagic session check incomplete.");
-      const quota = quotaRes.ok ? quotaRes.data : null;
+      if (!user || typeof user.email !== "string" || !user.email.trim()) throw new Error("AiMagic session check incomplete.");
+      const parsedQuota = quotaSchema.safeParse(quotaRes?.ok ? quotaRes.data : null);
+      const quota = parsedQuota.success ? parsedQuota.data : null;
       return {
         authenticated: true, verification: "verified", sidecarSync,
         email: user?.email || email || null,
@@ -152,12 +170,14 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession })
     if (!parsed.success) return { ok: false, error: "Enter a valid email address." };
     try {
       const baseUrl = normalizeBaseUrl(parsed.data.baseUrl || readAuthEnv().baseUrl);
+      if (store.status().available !== true) return { ok: false, error: "Secure storage is unavailable. Restore it before requesting a code.", code: "STORAGE_UNAVAILABLE" };
       const res = await backendFetch(baseUrl, "/auth/login", {
         method: "POST",
         body: { email: parsed.data.email },
       });
-      if (!res.ok) return { ok: false, error: friendlyError(res.status, res.data, "Could not send verification code."), code: res.data?.code };
-      return { ok: true, email: parsed.data.email, message: res.data?.message || "Code sent to your email." };
+      if (!res.ok) return { ok: false, error: friendlyError(res.status, res.data, "Could not send verification code."), code: res.data?.code, ...(res.retryAt ? { retryAt: res.retryAt } : {}) };
+      if (typeof res.data?.message !== "string" || !res.data.message.trim()) return { ok: false, error: "AiMagic did not confirm delivery. Check your inbox before requesting another code.", code: "OTP_DELIVERY_UNCONFIRMED" };
+      return { ok: true, email: parsed.data.email, message: res.data.message };
     } catch (err) {
       return { ok: false, error: err instanceof AiMagicOriginError ? err.message : "Could not reach AiMagic backend. Check your internet connection." };
     }
@@ -169,6 +189,7 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession })
     if (!parsed.success) return { ok: false, error: "Enter a valid email and 6-digit code." };
     try {
       const baseUrl = normalizeBaseUrl(parsed.data.baseUrl || readAuthEnv().baseUrl);
+      if (store.status().available !== true) return { ok: false, error: "Secure storage is unavailable. Restore it before verifying the code.", code: "STORAGE_UNAVAILABLE" };
       const body = { email: parsed.data.email, otp: parsed.data.otp };
       if (parsed.data.referralCode) body.referralCode = parsed.data.referralCode;
       const res = await backendFetch(baseUrl, "/auth/verify", { method: "POST", body });
@@ -229,7 +250,11 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession })
         return { ok: false, error: "Your session has expired. Please sign in again.", code: "UNAUTHORIZED" };
       }
       if (!res.ok) return { ok: false, error: friendlyError(res.status, res.data, "Could not load quota.") };
-      return { ok: true, quota: res.data };
+      const current = readAuthEnv();
+      if (current.token !== token || current.baseUrl !== baseUrl) return { ok: false, error: "The session changed while loading quota. Refresh to try again.", code: "STALE_SESSION" };
+      const parsedQuota = quotaSchema.safeParse(res.data);
+      if (!parsedQuota.success) return { ok: false, error: "AiMagic returned unusable quota data. Try refreshing again.", code: "QUOTA_UNAVAILABLE" };
+      return { ok: true, quota: parsedQuota.data };
     } catch {
       return { ok: false, error: "Could not reach AiMagic backend." };
     }
