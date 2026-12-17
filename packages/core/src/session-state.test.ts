@@ -60,3 +60,23 @@ describe("session metadata and partial cleanup", () => {
     } finally { fixture.blocked = false; await rm(cwd, { recursive: true, force: true }); }
   });
 });
+
+it("round-trips the optional CLI checklist without changing legacy session and listing behavior", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "cc-cli-todos-"));
+  try {
+    const todos = [{ content: "First fixture", status: "in_progress" as const }, { content: "Second fixture", status: "completed" as const }];
+    await saveSession(cwd, "old", h);
+    await saveSession(cwd, "with-todos", h, { todos });
+    expect((await loadSession(cwd, "old")).todos).toBeUndefined();
+    expect((await loadSession(cwd, "with-todos")).todos).toEqual(todos);
+    expect(await listSessions(cwd)).not.toEqual(expect.arrayContaining([expect.objectContaining({ todos })]));
+    await saveSession(cwd, "with-todos", h);
+    expect((await loadSession(cwd, "with-todos")).todos).toEqual(todos);
+    await saveSession(cwd, "with-todos", h, { todos: [] });
+    expect((await loadSession(cwd, "with-todos")).todos).toEqual([]);
+    const file = join(cwd, ".coatcard", "sessions", "with-todos.json");
+    const record = JSON.parse(await readFile(file, "utf8"));
+    await writeFile(file, JSON.stringify({ ...record, todos: [{ content: "invalid", status: "wrong" }] }));
+    expect((await loadSession(cwd, "with-todos")).todos).toEqual([]);
+  } finally { await rm(cwd, { recursive: true, force: true }); }
+});

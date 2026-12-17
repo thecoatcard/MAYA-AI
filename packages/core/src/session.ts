@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { Message } from "./types.js";
+import type { Todo } from "./agent.js";
 import { repairHistory } from "./repair.js";
 import { deleteAttachments, hydrateImages, persistImages } from "./images.js";
 
@@ -18,8 +19,10 @@ export interface SessionData {
   /** Additive: reasons why the session was marked tainted. */
   taintReasons?: string[];
   history: Message[];
+  /** Optional CLI checklist, stored with its own conversation only. */
+  todos?: Todo[];
 }
-export type SessionInfo = Omit<SessionData, "history"> & { messages: number };
+export type SessionInfo = Omit<SessionData, "history" | "todos"> & { messages: number };
 
 const dir = (cwd: string) => join(cwd, ".coatcard", "sessions");
 const safeId = (id: string) => {
@@ -39,7 +42,13 @@ const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const queues = new Map<string, Promise<unknown>>();
 const generations = new Map<string, symbol | null>();
 const keyOf = (file: string) => process.platform === "win32" ? resolve(file).toLowerCase() : resolve(file);
-type SaveOptions = { tainted?: boolean; taintReasons?: string[]; generation?: symbol };
+type SaveOptions = { tainted?: boolean; taintReasons?: string[]; generation?: symbol; todos?: Todo[] };
+function validTodos(raw: unknown): Todo[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw.filter((item): item is Todo => item && typeof item.content === "string" &&
+    (item.status === "pending" || item.status === "in_progress" || item.status === "completed"))
+    .map(({ content, status }) => ({ content, status }));
+}
 function enqueue<T>(file: string, execute: () => Promise<T>): Promise<T> {
   const key = keyOf(file);
   const job = (queues.get(key) ?? Promise.resolve()).catch(() => {}).then(execute);
@@ -136,6 +145,8 @@ function writeSession(cwd: string, id: string, history?: Message[], renameTo?: s
       : undefined;
     const title = renameTo ?? (prev.renamed === true && typeof prev.title === "string" ? prev.title : titleOf(history));
     const data: SessionData = { id, createdAt, updatedAt: renameTo !== undefined && prev.updatedAt ? prev.updatedAt : new Date().toISOString(), title, ...(renamed ? { renamed: true } : {}), ...(tainted ? { tainted: true } : {}), ...(taintReasons?.length ? { taintReasons } : {}), history: stripRaw(await persistImages(cwd, id, history)) }; // image bytes live under .coatcard/attachments, never in this JSON
+    const todos = validTodos(opts?.todos === undefined ? prev.todos : opts.todos);
+    if (todos !== undefined) data.todos = todos;
     await atomicWrite(file, JSON.stringify(data, null, 1));
     if (recreate) generations.set(key, opts!.generation!);
   });
@@ -163,7 +174,9 @@ export async function loadSession(cwd: string, id: string): Promise<SessionData>
     throw new Error(`Session ${id} is unreadable or corrupted (${file})`);
   }
   if (!data || !Array.isArray(data.history) || !data.history.every(validMessage)) throw new Error(`Session ${id} is corrupted (bad history)`);
-  return { ...data, history: repairHistory(await hydrateImages(cwd, id, stripRaw(data.history))) };
+  const { todos: rawTodos, ...rest } = data;
+  const todos = validTodos(rawTodos);
+  return { ...rest, ...(todos !== undefined ? { todos } : {}), history: repairHistory(await hydrateImages(cwd, id, stripRaw(data.history))) };
 }
 
 /** Sessions, most recently updated first. Unreadable files are skipped. */
@@ -175,7 +188,7 @@ export async function listSessions(cwd: string): Promise<SessionInfo[]> {
     try {
       const value: unknown = JSON.parse(await readFile(join(dir(cwd), f), "utf8"));
       if (!validSession(value, f.slice(0, -5))) continue;
-      const { history, ...rest } = value;
+      const { history, todos: _todos, ...rest } = value;
       out.push({ ...rest, messages: history.length });
     } catch {}
   }
