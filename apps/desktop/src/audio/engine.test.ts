@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { AudioEngine } from "./engine.js";
+import { AudioEngine, MAX_PLAYBACK_SAMPLES } from "./engine.js";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { voiceDisconnectNotice } from "../../shared/liveAvailability.js";
@@ -140,4 +140,67 @@ it("V10 shows allowlisted recovery and never reflects arbitrary close text", () 
   expect(voiceDisconnectNotice("models_quota")).toMatch(/quota/);
   expect(voiceDisconnectNotice("network")).toMatch(/Check your internet/);
   expect(voiceDisconnectNotice("untrusted fixture message")).not.toMatch(/fixture/);
+});
+
+it("V02 times out a hung microphone resume and permits a fresh take", async () => {
+  vi.useFakeTimers();
+  try {
+    const f = fakeCapture();
+    vi.stubGlobal("AudioContext", function () {
+      return { audioWorklet: { addModule: async () => {} }, state: "suspended",
+        resume: () => new Promise(() => {}), close: f.close };
+    });
+    const engine = new AudioEngine();
+    const expected = expect(engine.startMic(vi.fn())).rejects.toMatchObject({ name: "TimeoutError" });
+    await vi.advanceTimersByTimeAsync(3001);
+    await expected;
+    expect(f.track.stop).toHaveBeenCalledOnce();
+    const next = fakeCapture();
+    await engine.startMic(vi.fn());
+    expect(next.ctx).toHaveBeenCalledOnce();
+    engine.close();
+  } finally { vi.useRealTimers(); }
+});
+
+it("V07/V09 bounds queued playback and resets only after current audio drains", async () => {
+  const postMessage = vi.fn();
+  const port: { postMessage: typeof postMessage; onmessage?: (e: any) => void } = { postMessage };
+  vi.stubGlobal("AudioContext", function () {
+    return { audioWorklet: { addModule: async () => {} }, destination: {}, state: "running",
+      createAnalyser: () => ({}), close: async () => {} };
+  });
+  vi.stubGlobal("AudioWorkletNode", function () { return { port, connect() {} }; });
+  const engine = new AudioEngine();
+  const drained = engine.onPlaybackDrained = vi.fn();
+  const frame = Buffer.alloc(MAX_PLAYBACK_SAMPLES * 2).toString("base64");
+  await engine.enqueue(frame);
+  const first = postMessage.mock.calls[0][0] as any;
+  expect(engine.hasPlayback).toBe(true);
+  await expect(engine.enqueue("AAA=")).rejects.toThrow("backlog");
+  expect(postMessage).toHaveBeenCalledOnce();
+  port.onmessage?.({ data: { epoch: first.epoch - 1, samples: MAX_PLAYBACK_SAMPLES } });
+  expect(drained).not.toHaveBeenCalled();
+  port.onmessage?.({ data: { epoch: first.epoch, samples: MAX_PLAYBACK_SAMPLES } });
+  expect(drained).toHaveBeenCalledOnce();
+  expect(engine.hasPlayback).toBe(false);
+  await expect(engine.enqueue("AAA=")).resolves.toBe(true);
+  engine.close();
+});
+
+it("V07 playback worklet bounds its own sample queue and acknowledges only consumed chunks", () => {
+  let Playback: any;
+  const messages: unknown[] = [];
+  runInNewContext(readFileSync(new URL("../../public/playback-worklet.js", import.meta.url), "utf8"), {
+    Float32Array, AudioWorkletProcessor: class { port = { postMessage: (p: unknown) => messages.push(p) }; },
+    registerProcessor: (_name: string, type: unknown) => { Playback = type; },
+  });
+  const w = new Playback();
+  w.port.onmessage({ data: { epoch: 1, pcm: new Float32Array(MAX_PLAYBACK_SAMPLES).fill(0.5) } });
+  w.port.onmessage({ data: { epoch: 1, pcm: Float32Array.of(0.9) } });
+  const first = new Float32Array(1);
+  w.process([], [[first]]);
+  expect(first[0]).toBe(0.5);
+  expect(messages).toEqual([{ epoch: 1, samples: 1, overflow: true }]);
+  w.process([], [[new Float32Array(MAX_PLAYBACK_SAMPLES - 1)]]);
+  expect(messages.at(-1)).toEqual({ epoch: 1, samples: MAX_PLAYBACK_SAMPLES });
 });

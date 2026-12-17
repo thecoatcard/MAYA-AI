@@ -10,7 +10,18 @@ export function voiceDisconnectNotice(kind: unknown) {
   return "Live Voice disconnected. Start Voice again to reconnect.";
 }
 export function liveStartNotice(error: unknown, connected: boolean): string {
-  if (connected) return "Couldn’t start your microphone. Check microphone permissions and try again.";
+  if (connected) {
+    const name = typeof error === "object" && error ? (error as { name?: unknown }).name : undefined;
+    if (name === "NotAllowedError" || name === "SecurityError")
+      return "Microphone permission was denied. Allow microphone access in system settings and start Voice again.";
+    if (name === "NotFoundError" || name === "OverconstrainedError")
+      return "No supported microphone was found. Connect or select an input in system settings and start Voice again.";
+    if (name === "NotReadableError")
+      return "The microphone could not be opened. Close other apps using it or reconnect the device, then start Voice again.";
+    if (name === "TimeoutError")
+      return "The microphone took too long to start. Reconnect it and try again.";
+    return "Couldn't start microphone audio processing. Start Voice again.";
+  }
   return error instanceof Error && error.message === LIVE_UNAVAILABLE
     ? LIVE_UNAVAILABLE
     : "Couldn’t connect to AiMagic Live. Try again later.";

@@ -1,0 +1,99 @@
+import { afterEach, expect, it, vi } from "vitest";
+
+const harness = vi.hoisted(() => ({
+  i: 0, slots: [] as any[], active: "chat", modal: false, prepare: vi.fn(),
+  audio: null as any,
+}));
+vi.mock("react", () => ({
+  useRef: (value: unknown) => (harness.slots[harness.i++] ??= { current: value }),
+  useState: (value: unknown) => {
+    const index = harness.i++;
+    if (!(index in harness.slots)) harness.slots[index] = value;
+    return [harness.slots[index], (next: any) => { harness.slots[index] = typeof next === "function" ? next(harness.slots[index]) : next; }];
+  },
+  useMemo: (fn: () => unknown) => (harness.slots[harness.i++] ??= fn()),
+  useCallback: (fn: unknown) => fn,
+  useEffect: (fn: () => unknown) => { const index = harness.i++; if (!(index in harness.slots)) harness.slots[index] = fn(); },
+}));
+vi.mock("../audio/engine.js", () => ({ AudioEngine: class {
+  muted = true;
+  hasPlayback = false;
+  onPlaybackDrained?: () => void;
+  constructor() { harness.audio = this; }
+  setOpen = async () => {};
+  startMic = async () => {};
+  enqueue = async () => { this.hasPlayback = true; return true; };
+  flush = () => { this.hasPlayback = false; };
+  close = () => this.flush();
+}}));
+vi.mock("../lib/auth.js", () => ({ getAuthApi: () => ({ livePrepare: harness.prepare, liveCancel: async () => {} }) }));
+vi.mock("../lib/layout/store.js", () => ({ layoutStore: { getState: () => ({ activityBar: { active: harness.active } }) } }));
+vi.mock("../lib/workbench/notify.js", () => ({ notify: { push: vi.fn() } }));
+import { useVoice } from "./useVoice.js";
+
+afterEach(() => vi.unstubAllGlobals());
+
+function fixture() {
+  harness.slots = [];
+  harness.active = "chat";
+  harness.modal = false;
+  harness.prepare.mockReset();
+  const handlers = new Map<string, (e: any) => void>();
+  vi.stubGlobal("window", { addEventListener: (name: string, fn: (e: any) => void) => handlers.set(name, fn) });
+  vi.stubGlobal("document", { querySelector: () => harness.modal ? {} : null });
+  let event!: (name: string, payload?: unknown) => void;
+  const tp = { request: vi.fn(async () => ({ ok: true })), call: vi.fn(), onEvent: (fn: typeof event) => { event = fn; } };
+  const render = () => { harness.i = 0; return useVoice(tp as any, () => {}); };
+  const key = (target: unknown = null) => {
+    const preventDefault = vi.fn();
+    handlers.get("keydown")!({ code: "KeyM", target, preventDefault });
+    return preventDefault;
+  };
+  return { tp, render, key, event: (name: string, payload?: unknown) => event(name, payload) };
+}
+
+it("V11 starts a fresh attempt while canceled startup is pending and ignores its late result", async () => {
+  const f = fixture();
+  let late!: (response: unknown) => void;
+  harness.prepare.mockImplementationOnce(() => new Promise(resolve => { late = resolve; })).mockResolvedValueOnce({ ok: true });
+  const first = f.render().toggleVoice();
+  await Promise.resolve();
+  f.render().stopSession();
+  await f.render().toggleVoice();
+  expect(f.render().live).toBe(true);
+  late({ ok: true });
+  await first;
+  expect(f.tp.request).toHaveBeenCalledTimes(1);
+  expect(f.render().live).toBe(true);
+});
+
+it("V12 ignores mute outside a live, unobstructed Chat and on interactive controls", async () => {
+  const f = fixture();
+  harness.prepare.mockResolvedValue({ ok: true });
+  f.render();
+  expect(f.key()).not.toHaveBeenCalled();
+  await f.render().toggleVoice();
+  harness.modal = true;
+  expect(f.key()).not.toHaveBeenCalled();
+  harness.modal = false;
+  harness.active = "settings";
+  expect(f.key()).not.toHaveBeenCalled();
+  harness.active = "chat";
+  expect(f.key({ closest: () => ({}) })).not.toHaveBeenCalled();
+  expect(f.key()).toHaveBeenCalledOnce();
+  expect(f.render().muted).toBe(true);
+});
+
+it("V09 keeps Speaking through turnComplete until local playback drains", async () => {
+  const f = fixture();
+  harness.prepare.mockResolvedValue({ ok: true });
+  await f.render().toggleVoice();
+  f.event("voice.audio", { pcmBase64: "AAA=" });
+  await Promise.resolve();
+  expect(f.render().status).toBe("speaking");
+  f.event("voice.turnComplete");
+  expect(f.render().status).toBe("speaking");
+  harness.audio.hasPlayback = false;
+  harness.audio.onPlaybackDrained();
+  expect(f.render().status).toBe("listening");
+});

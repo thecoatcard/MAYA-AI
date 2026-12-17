@@ -3,6 +3,8 @@ import { rmsToLevel } from "../lib/motionPref.js";
 import { base64ToBytes, bytesToBase64, bytesToInt16, floatToInt16, int16ToBytes, int16ToFloat, resample } from "./pcm.js";
 
 type Playback = { ctx: AudioContext; node: AudioWorkletNode };
+export const MAX_PLAYBACK_SAMPLES = 24_000 * 5;
+const MIC_RESUME_TIMEOUT_MS = 3_000;
 
 /** Mic capture (-> 16kHz int16 base64 chunks) and 24kHz playback with barge-in flush. */
 export class AudioEngine {
@@ -10,6 +12,9 @@ export class AudioEngine {
   private play?: Playback;
   private playStarting?: Promise<Playback | undefined>;
   private playEpoch = 0;
+  private queuedPlayback = 0;
+  onPlaybackDrained?: () => void;
+  get hasPlayback() { return this.queuedPlayback > 0; }
   private closeEpoch = 0;
   private micOwner?: AbortController;
   private gateEpoch = 0;
@@ -79,7 +84,14 @@ export class AudioEngine {
       for (const track of tracks) track.addEventListener?.("ended", ended, { once: true });
       const ctx = context = new AudioContext();
       await Promise.race([ctx.audioWorklet.addModule("/capture-worklet.js"), cancelled]);
-      if (ctx.state === "suspended") await Promise.race([ctx.resume(), cancelled]);
+      if (ctx.state === "suspended") {
+        let deadline: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([ctx.resume(), cancelled, new Promise<never>((_, reject) => {
+            deadline = setTimeout(() => reject(Object.assign(new Error("Microphone audio startup timed out"), { name: "TimeoutError" })), MIC_RESUME_TIMEOUT_MS);
+          })]);
+        } finally { clearTimeout(deadline); }
+      }
       scope.throwIfAborted();
       if (ctx.state !== "running") throw new Error("Microphone audio could not start");
       const current = node = new AudioWorkletNode(ctx, "capture");
@@ -135,6 +147,12 @@ export class AudioEngine {
         await ctx.audioWorklet.addModule("/playback-worklet.js");
         if (epoch !== this.closeEpoch) { await ctx.close(); return; }
         const node = new AudioWorkletNode(ctx, "playback");
+        node.port.onmessage = ({ data }) => {
+          if (this.play?.node !== node || data.epoch !== this.playEpoch || !Number.isSafeInteger(data.samples) ||
+              data.samples < 1 || data.samples > this.queuedPlayback) return;
+          this.queuedPlayback -= data.samples;
+          if (!this.hasPlayback) this.onPlaybackDrained?.();
+        };
         node.connect(ctx.destination);
         this.tap("play", ctx, node);
         return (this.play = { ctx, node });
@@ -148,6 +166,8 @@ export class AudioEngine {
     finally { if (this.playStarting === pending) this.playStarting = undefined; }
   }
   async enqueue(pcmBase64: string) {
+    if (typeof pcmBase64 !== "string" || pcmBase64.length > Math.ceil(MAX_PLAYBACK_SAMPLES * 2 / 3) * 4)
+      throw new Error("Playback backlog is full");
     const epoch = this.playEpoch;
     const p = await this.ensurePlayback();
     if (!p || epoch !== this.playEpoch) return false;
@@ -156,10 +176,13 @@ export class AudioEngine {
     if (p.ctx.state !== "running") throw new Error("Playback could not start");
     const bytes = base64ToBytes(pcmBase64);
     if (!bytes.length || bytes.length % 2) throw new Error("Invalid playback audio");
-    p.node.port.postMessage(int16ToFloat(bytesToInt16(bytes)));
+    const samples = bytes.length / 2;
+    if (samples + this.queuedPlayback > MAX_PLAYBACK_SAMPLES) throw new Error("Playback backlog is full");
+    p.node.port.postMessage({ epoch, pcm: int16ToFloat(bytesToInt16(bytes)) });
+    this.queuedPlayback += samples;
     return true;
   }
-  flush() { this.playEpoch++; this.play?.node.port.postMessage("flush"); }
+  flush() { this.playEpoch++; this.queuedPlayback = 0; this.play?.node.port.postMessage("flush"); }
   close() {
     this.flush(); this.closeEpoch++; this.playStarting = undefined;
     this.stopMic(); void this.play?.ctx.close().catch(() => {}); this.play = undefined;
