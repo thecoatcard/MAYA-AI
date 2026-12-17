@@ -6,7 +6,7 @@ import { ConnectionsSection } from "./ConnectionsSection.js";
 const fixture = vi.hoisted(() => ({
   slot: 0,
   state: new Map<number, unknown>(),
-  logout: vi.fn(), status: vi.fn(), requestOtp: vi.fn(), verifyOtp: vi.fn(), quota: vi.fn(), sec: vi.fn(), request: vi.fn(),
+  logout: vi.fn(), status: vi.fn(), requestOtp: vi.fn(), verifyOtp: vi.fn(), quota: vi.fn(), sec: vi.fn(), request: vi.fn(), liveStatus: vi.fn(), liveEnroll: vi.fn(), save: vi.fn(),
   refs: new Map<number, {current: unknown}>(), refSlot: 0,
   effects: [] as (() => unknown)[], nodes: [] as {type: unknown; props: any}[],
   event: undefined as ((s: any) => void) | undefined,
@@ -61,11 +61,11 @@ vi.mock("../../hooks/useTransport.js", () => ({
 }));
 vi.mock("../../lib/auth.js", async (original) => ({
   ...await original<typeof import("../../lib/auth.js")>(),
-  getAuthApi: () => ({ logout: fixture.logout, status: fixture.status, requestOtp: fixture.requestOtp, verifyOtp: fixture.verifyOtp, quota: fixture.quota, onSessionChanged: (fn: (s: unknown) => void) => { fixture.event = fn; return () => {fixture.event = undefined;}; } }),
+  getAuthApi: () => ({ logout: fixture.logout, status: fixture.status, requestOtp: fixture.requestOtp, verifyOtp: fixture.verifyOtp, quota: fixture.quota, liveStatus: fixture.liveStatus, liveEnroll: fixture.liveEnroll, onSessionChanged: (fn: (s: unknown) => void) => { fixture.event = fn; return () => {fixture.event = undefined;}; } }),
 }));
 vi.mock("../../lib/secrets.js", async (original) => ({
   ...await original<typeof import("../../lib/secrets.js")>(),
-  getSecretsApi: () => ({status: fixture.sec}),
+  getSecretsApi: () => ({status: fixture.sec, set: fixture.save}),
 }));
 vi.mock("./ComposioSection.js", () => ({ ComposioSection: () => null }));
 
@@ -84,6 +84,7 @@ beforeEach(() => {
   fixture.state.clear(); fixture.refs.clear(); fixture.event = undefined; fixture.reload.mockClear(); fixture.click = undefined;
   fixture.status.mockReset().mockResolvedValue({authenticated:false, verification:"signed-out", quota:null});
   fixture.sec.mockReset().mockResolvedValue({available:true, services:{}});
+  fixture.liveStatus.mockReset().mockResolvedValue({available:false,enrolled:false}); fixture.liveEnroll.mockReset(); fixture.save.mockReset();
   fixture.requestOtp.mockReset(); fixture.verifyOtp.mockReset(); fixture.request.mockReset(); fixture.quota.mockReset();
 });
 
@@ -155,4 +156,43 @@ it("marks last-known quota stale and scopes connection test outcomes to the curr
   fixture.event?.({...signedIn,email:"other@example.test"});
   expect(render()).not.toContain("Showing last known quota");
   expect(render()).not.toContain("Connection timed out");
+});
+it("discards old voice state after account change and shows safe storage guidance", async () => {
+  let complete!: (value: unknown)=>void;
+  fixture.status.mockResolvedValue(signedIn);
+  fixture.liveStatus.mockReturnValueOnce(new Promise(resolve=>{complete=resolve;}))
+    .mockResolvedValueOnce({available:false,enrolled:false,reason:"storage",error:"raw native diagnostic"});
+  await mount();
+  click("Check Live Voice setup");
+  expect(fixture.liveStatus).toHaveBeenCalledOnce();
+  fixture.event?.({...signedIn,email:"other@example.test"});
+  render(); click("Check Live Voice setup"); await settle();
+  complete({available:true,enrolled:true}); await settle();
+  expect(render()).toContain("Restore your system");
+  expect(render()).not.toContain("is enrolled");
+  expect(render()).not.toContain("raw native diagnostic");
+});
+
+it("exposes a revoked recovery button only on relevant status, and never enrolls automatically", async () => {
+  fixture.status.mockResolvedValue(signedIn);
+  fixture.liveStatus.mockResolvedValue({available:true,enrolled:false,reason:"revoked"});
+  fixture.liveEnroll.mockResolvedValue({ok:false,cancelled:true});
+  await mount(); click("Check Live Voice setup"); await settle();
+  expect(render()).toContain("Review and re-enroll Live Voice");
+  expect(fixture.liveEnroll).not.toHaveBeenCalled();
+  click("Review and re-enroll Live Voice");
+  await settle();
+  expect(fixture.liveEnroll).toHaveBeenCalledOnce();
+});
+
+it("does not validate or write obsolete Live overrides when saving models", async () => {
+  fixture.sec.mockResolvedValue({available:true,services:{aimagic:{models:[],liveModels:["!obsolete invalid model!!"],decisionModel:null}}});
+  fixture.save.mockResolvedValue({ok:true});
+  await mount(); fixture.effects.at(-1)?.();
+  render();
+  node(n=>n.props.id==="am-models").onChange({target:{value:"fixture-model"}});
+  expect(render()).toContain("The gateway chooses the Live Voice model separately");
+  node(n=>n.type==="form" && n.props["aria-label"]==="AiMagic models").onSubmit({preventDefault(){}});
+  await settle();
+  expect(fixture.save).toHaveBeenCalledExactlyOnceWith({service:"aimagic",fields:{models:["fixture-model"],decisionModel:null}});
 });

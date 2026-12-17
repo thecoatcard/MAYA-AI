@@ -19,13 +19,20 @@ export interface AuthSession {
   offline?: boolean;
 }
 
+export interface LiveSetupStatus {
+  available: boolean;
+  enrolled: boolean;
+  reason?: "sign-in" | "storage" | "unavailable" | "renewal-unknown" | "revoked";
+  error?: string;
+}
+
 export interface AuthApi {
   status(): Promise<AuthSession>;
   requestOtp(req: { email: string; baseUrl?: string }): Promise<{ ok: boolean; email?: string; message?: string; error?: string; code?: string; retryAt?: number }>;
   verifyOtp(req: { email: string; otp: string; referralCode?: string; baseUrl?: string }): Promise<{ ok: boolean; session?: AuthSession; message?: string; error?: string; code?: string }>;
   logout(): Promise<{ ok: boolean; session?: AuthSession; warning?: string; error?: string }>;
   quota(): Promise<{ ok: boolean; quota?: AiMagicQuota; error?: string; code?: string }>;
-  liveStatus?(): Promise<{ available: boolean; enrolled: boolean; error?: string }>;
+  liveStatus?(): Promise<LiveSetupStatus>;
   liveEnroll?(): Promise<{ ok: boolean; error?: string; cancelled?: boolean }>;
   livePrepare?(): Promise<{ ok: boolean; error?: string }>;
   liveCancel?(): Promise<void>;

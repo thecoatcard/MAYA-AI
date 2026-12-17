@@ -219,3 +219,36 @@ describe("explicit Coatcard Live enrollment", () => {
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 });
+
+it("shows authoritative revocation without writing, then requires fresh consent for one recovery", async () => {
+  const s = setup(saved);
+  const preflight = () => s.fetch.mockResolvedValueOnce(response({email})).mockResolvedValueOnce(response({available:true}))
+    .mockResolvedValueOnce(response({error:"installation_revoked"},401));
+  preflight();
+  expect(await s.live.status()).toMatchObject({available:true,enrolled:false,reason:"revoked"});
+  expect(s.confirm).not.toHaveBeenCalled();
+  expect(s.vault.save).not.toHaveBeenCalled();
+  expect(s.vault.clear).not.toHaveBeenCalled();
+  s.fetch.mockResolvedValueOnce(response({email})).mockResolvedValueOnce(response({available:true}));
+  s.confirm.mockResolvedValueOnce(false);
+  expect(await s.live.enroll()).toEqual({ok:false,cancelled:true});
+  expect(s.vault.load()).toEqual(saved);
+  s.fetch.mockResolvedValueOnce(response({email})).mockResolvedValueOnce(response({available:true}))
+    .mockResolvedValueOnce(response({...registration,installation_id:"new-fixture-device"},201));
+  expect(await s.live.enroll()).toEqual({ok:true});
+  expect(s.confirm).toHaveBeenCalledTimes(2);
+  expect(s.fetch.mock.calls.filter(([url])=>String(url).endsWith("/installations/session"))).toHaveLength(1);
+  expect(s.vault.save).toHaveBeenCalledOnce();
+  expect(s.deliver).not.toHaveBeenCalled();
+});
+
+it("does not treat generic auth rejection or temporary outages as revocation", async () => {
+  const s = setup(saved);
+  for (const result of [response({error:"unverified"},401), response({error:"fixture unavailable"},503)]) {
+    s.fetch.mockResolvedValueOnce(response({email})).mockResolvedValueOnce(response({available:true})).mockResolvedValueOnce(result);
+    expect(await s.live.enroll()).toMatchObject({ok:false});
+  }
+  expect(s.confirm).not.toHaveBeenCalled();
+  expect(s.vault.save).not.toHaveBeenCalled();
+  expect(s.vault.clear).not.toHaveBeenCalled();
+});

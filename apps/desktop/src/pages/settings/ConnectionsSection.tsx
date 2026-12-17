@@ -3,7 +3,7 @@ import { useEvent, useRequest, useTransport } from "../../hooks/useTransport.js"
 import { RequestStatus } from "../../components/PageShell.js";
 import { AlertIcon, CheckCircleIcon, ChevronDown, PlugIcon, RefreshIcon } from "../../components/Icons.js";
 import { ENV_NAMES, badgeOf, getSecretsApi, type ConnStatus, type SecretService, type SecretsApi, type SecretsStatus } from "../../lib/secrets.js";
-import { formatResetTime, getAuthApi, type AiMagicQuota, type AuthSession } from "../../lib/auth.js";
+import { formatResetTime, getAuthApi, type AiMagicQuota, type AuthSession, type LiveSetupStatus } from "../../lib/auth.js";
 import { validateDecisionModel, validateModels } from "../../lib/settings/secretsForm.js";
 import { fmtClock } from "../../lib/message.js";
 import { hasUnsavedChanges } from "./formState.js";
@@ -144,33 +144,48 @@ function AiMagicCard({ d, modelDraft }: { d: Data; modelDraft?: ModelDraftSlot }
   const [authBusy, setAuthBusy] = useState(false);
   const [authMsg, setAuthMsg] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
 
-  const [models, setModels] = useState(() => modelDraft?.current.models ?? ""), [live, setLive] = useState(""), [decision, setDecision] = useState(() => modelDraft?.current.decision ?? "");
-  const modelBaseline = useRef({ models: "", live: "", decision: "" });
+  const [models, setModels] = useState(() => modelDraft?.current.models ?? ""), [decision, setDecision] = useState(() => modelDraft?.current.decision ?? "");
+  const modelBaseline = useRef({ models: "", decision: "" });
   const loaded = useRef(false);
-  const [voiceSetup, setVoiceSetup] = useState<{ available: boolean; enrolled: boolean } | null>(null);
+  const voiceScope = session?.authenticated ? JSON.stringify([session.baseUrl, session.email, testEpoch]) : "";
+  const voiceGeneration = useRef(0);
+  const [voiceState, setVoiceState] = useState<{ key: string; result: LiveSetupStatus } | null>(null);
+  const [voicePending, setVoicePending] = useState("");
+  const [voiceMessage, setVoiceMessage] = useState<{ key: string; ok: boolean; text: string } | null>(null);
+  const voiceSetup = voiceState?.key === voiceScope ? voiceState.result : null;
   const refreshVoiceSetup = useCallback(async () => {
-    if (!auth?.liveStatus) return;
-    try { setVoiceSetup(await auth.liveStatus()); }
-    catch { setVoiceSetup({ available: false, enrolled: false }); }
-  }, [auth]);
+    if (!auth?.liveStatus || !voiceScope) return;
+    const gen = ++voiceGeneration.current;
+    const authGen = authRevision.current;
+    let result: LiveSetupStatus;
+    try { result = await auth.liveStatus(); }
+    catch { result = { available: false, enrolled: false, reason: "unavailable" }; }
+    if (gen === voiceGeneration.current && authGen === authRevision.current) setVoiceState({ key: voiceScope, result });
+  }, [auth, voiceScope]);
 
   useEffect(() => {
-    if (session?.authenticated) void refreshVoiceSetup();
-    else setVoiceSetup(null);
-  }, [session?.authenticated, session?.email, refreshVoiceSetup]);
+    setVoicePending("");
+    setVoiceMessage(null);
+    void refreshVoiceSetup();
+    return () => { voiceGeneration.current++; };
+  }, [refreshVoiceSetup]);
 
   const enableLive = async () => {
-    if (!auth?.liveEnroll || authBusy || !voiceSetup?.available || voiceSetup.enrolled) return;
-    setAuthBusy(true); setAuthMsg(null);
+    if (!auth?.liveEnroll || authBusy || voicePending === voiceScope || !voiceSetup?.available || voiceSetup.enrolled) return;
+    const gen = voiceGeneration.current;
+    const authGen = authRevision.current;
+    const current = () => gen === voiceGeneration.current && authGen === authRevision.current;
+    setVoicePending(voiceScope);
+    setVoiceMessage(null);
     try {
       const result = await auth.liveEnroll();
-      if (result.cancelled) return;
-      setAuthMsg(result.ok ? { tone: "ok", text: "This device is enrolled for AiMagic Live." }
-        : { tone: "error", text: result.error || "Could not enable AiMagic Live. Try again." });
+      if (!current() || result.cancelled) return;
+      setVoiceMessage({ key: voiceScope, ok: result.ok, text: result.ok ? "This device is enrolled for AiMagic Live." : result.error || "Could not enable AiMagic Live. Check setup status before trying again." });
+      setVoicePending("");
       await refreshVoiceSetup();
     } catch {
-      setAuthMsg({ tone: "error", text: "Could not enable AiMagic Live. Try again." });
-    } finally { setAuthBusy(false); }
+      if (current()) setVoiceMessage({ key: voiceScope, ok: false, text: "Could not confirm enrollment. Check setup status before trying again." });
+    } finally { if (current()) setVoicePending(""); }
   };
 
   const acceptSession = useCallback((s: AuthSession) => {
@@ -212,10 +227,9 @@ function AiMagicCard({ d, modelDraft }: { d: Data; modelDraft?: ModelDraftSlot }
   useEffect(() => {
     if (!stored || loaded.current) return;
     loaded.current = true;
-    const initial = { models: stored.models.join(", "), live: stored.liveModels.join(", "), decision: stored.decisionModel ?? "" };
+    const initial = { models: stored.models.join(", "), decision: stored.decisionModel ?? "" };
     modelBaseline.current = initial;
     setModels(modelDraft?.current.models ?? initial.models);
-    setLive(initial.live);
     setDecision(modelDraft?.current.decision ?? initial.decision);
   }, [stored, modelDraft]);
 
@@ -280,12 +294,12 @@ function AiMagicCard({ d, modelDraft }: { d: Data; modelDraft?: ModelDraftSlot }
 
   const saveModels = async (e: FormEvent) => {
     e.preventDefault();
-    const m = validateModels(models), l = validateModels(live, "Live models"), dm = validateDecisionModel(decision);
-    const bad = [m, l, dm].find((x) => !x.ok);
+    const m = validateModels(models), dm = validateDecisionModel(decision);
+    const bad = [m, dm].find((x) => !x.ok);
     if (bad && !bad.ok) { saver.setErr(bad.error); return; }
-    if (await saver.run((a) => a.set({ service: "aimagic", fields: { models: m.ok ? m.fields.list : null, liveModels: l.ok ? l.fields.list : null, decisionModel: dm.ok ? dm.fields.value : null } }), "Model settings saved.")) {
+    if (await saver.run((a) => a.set({ service: "aimagic", fields: { models: m.ok ? m.fields.list : null, decisionModel: dm.ok ? dm.fields.value : null } }), "Model settings saved.")) {
       setTestEpoch((x) => x + 1);
-      modelBaseline.current = { models, live, decision };
+      modelBaseline.current = { models, decision };
       if (modelDraft?.current.models === models) delete modelDraft.current.models;
       if (modelDraft?.current.decision === decision) delete modelDraft.current.decision;
     }
@@ -295,7 +309,7 @@ function AiMagicCard({ d, modelDraft }: { d: Data; modelDraft?: ModelDraftSlot }
   const displayEmail = session?.email ?? conn?.user ?? stored?.email ?? null;
   const pct = quota && quota.limit && quota.limit > 0 ? Math.min(100, Math.round((quota.used_today / quota.limit) * 100)) : 0;
   const envModels = d.info.data;
-  const modelsDirty = hasUnsavedChanges({ models, live, decision }, modelBaseline.current);
+  const modelsDirty = hasUnsavedChanges({ models, decision }, modelBaseline.current);
 
   return (
     <Card id="aimagic" icon={<PlugIcon size={18} />} title="AiMagic Account" conn={conn}
@@ -323,11 +337,19 @@ function AiMagicCard({ d, modelDraft }: { d: Data; modelDraft?: ModelDraftSlot }
             )}
           </div>
           {voiceSetup?.available && !voiceSetup.enrolled && (
-            <button type="button" className="btn small" disabled={authBusy} onClick={() => void enableLive()}>Enable Live Voice</button>
+            <button type="button" className="btn small" disabled={authBusy || voicePending === voiceScope} onClick={() => void enableLive()}>{voiceSetup.reason === "revoked" ? "Review and re-enroll Live Voice" : "Enable Live Voice"}</button>
           )}
-          {voiceSetup && <span className="small muted">{voiceSetup.available
-            ? voiceSetup.enrolled ? "Live Voice is enrolled on this device." : "Live Voice requires one-time device enrollment."
-            : "Live Voice is unavailable. Text Chat remains available."}</span>}
+          {voiceSetup && <span role="status" className="small muted">{
+            voiceSetup.reason === "sign-in" ? "Sign in to AiMagic again before enabling Live Voice."
+            : voiceSetup.reason === "storage" ? "Restore your system's secure credential storage, then check Live Voice again."
+            : voiceSetup.reason === "renewal-unknown" ? "Live Voice renewal was not confirmed. Check your AiMagic devices before trying again."
+            : voiceSetup.reason === "revoked" ? "This device was revoked. Text Chat is still available."
+            : !voiceSetup.available ? "Live Voice is unavailable. Text Chat is still available."
+            : voiceSetup.enrolled ? "Live Voice is enrolled on this device." : "Live Voice requires one-time device enrollment."}</span>}
+          {auth?.liveStatus && (!voiceSetup || !voiceSetup.available) && (
+            <button type="button" className="btn small" disabled={authBusy || voicePending === voiceScope} onClick={() => void refreshVoiceSetup()}>Check Live Voice setup</button>
+          )}
+          {voiceMessage?.key === voiceScope && <Banner tone={voiceMessage.ok ? "info" : "error"}>{voiceMessage.text}</Banner>}
           {quotaStale && <p role="status">{quota ? "Showing last known quota. Refresh quota to retry." : "Quota unavailable. Refresh quota to retry."}</p>}
           {quota && (
             <div style={{ display: "grid", gap: 5 }}>
@@ -378,7 +400,7 @@ function AiMagicCard({ d, modelDraft }: { d: Data; modelDraft?: ModelDraftSlot }
             <ChevronDown size={16} aria-hidden="true" />
           </summary>
           <div className="set-conn-disclosure-body">
-            <p className="set-hint">Leave blank to let AiMagic Backend pick the healthiest model automatically.</p>
+            <p className="set-hint">Leave blank to let AiMagic Backend pick the healthiest model automatically. The gateway chooses the Live Voice model separately.</p>
             <form className="set-form" onSubmit={(e) => void saveModels(e)} aria-label="AiMagic models">
               <Row label="Models" htmlFor="am-models" hint={`Optional comma-separated model names. Default: backend auto-routing${envModels?.models?.length ? ` (${envModels.models.join(", ")})` : ""}.`}><Input id="am-models" className="field" value={models} onChange={(e) => { saver.setErr(null); saver.setOk(null); if (modelDraft) modelDraft.current.models = e.target.value; setModels(e.target.value); }} placeholder="Leave empty for auto" /></Row>
               <Row label="Decision model" htmlFor="am-dec" hint="Optional fast model for decision tool calls."><Input id="am-dec" className="field" value={decision} onChange={(e) => { saver.setErr(null); saver.setOk(null); if (modelDraft) modelDraft.current.decision = e.target.value; setDecision(e.target.value); }} placeholder="Leave empty for auto" /></Row>
