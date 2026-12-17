@@ -1,7 +1,7 @@
 ---
 name: docx
 description: Create, read, edit, and validate Word (.docx) documents using Coatcard's pure-JS typed office tools without Python or LibreOffice.
-when_to_use: When creating a new .docx report/memo/document, inspecting or editing an existing .docx file, or validating OOXML document structure.
+when_to_use: Use for Word reports, memos, study notes, guides, tutorials, and inspecting, editing, or structurally validating existing .docx files.
 license: Apache-2.0
 ---
 
@@ -28,6 +28,15 @@ Use `create_docx` for new `.docx` files from structured blocks:
 - **Navigation & polish**: Set `toc: true` for long documents (headings 1–3), `pageNumbers: true` (default) for `Page X of Y` footers, and `header` for a running header.
 - **Avoid raw markdown syntax** in heading or paragraph text (don't write `# Heading`; use `{ type: "heading", level: 1, text: "Heading" }`).
 - **Validate after creation**: Run `validate_document` on the output path to confirm ZIP/OOXML integrity.
+
+#### For study notes, tutorials, and training guides
+
+- A valid file is not a finished guide. Give the reader enough explanation and practice to learn independently; headings or a glossary alone are not teaching. Choose scope from the request. For an open request such as "Java notes", start with a useful beginner-to-intermediate core Java study guide and name the assumed level and Java version. Proceed when a reasonable default is sufficient; ask only if the missing information materially changes the output. Respect a requested quick revision sheet, audience, syllabus, or length instead of forcing a full course.
+- Plan a progression before writing. For a broad Java primer, move from compiling and running a first program to types/control flow and methods, then classes/interfaces, collections/generics, and exceptions. Deepen the central concepts before adding advanced topics. Explain why each idea matters, when it applies, and how it relates to what came before.
+- For each key concept, give a concrete explanation, a compact worked example, what to run and expected output when useful, and a common mistake with its correction. Make runnable examples self-contained (class/file names, needed imports, prerequisites, commands); label snippets or intentionally broken examples. Distinguish expected output from results actually executed. Use real Word code blocks, not screenshot-only examples or prose masquerading as code.
+- Add exercises and answer guidance for a learning guide, proportional to its scope. Include an applied practice task for a longer guide, with hints or an answer key. Use real, relevant official references or exact reference titles where useful; never invent source links or claim references were checked if they were not.
+- Draft substantive sections before invoking `create_docx`. Review the whole plan against the requested topics. Keep structured blocks compact enough for one complete tool call; if necessary create clearly named, independently useful parts with a roadmap and distinct paths. Do not overwrite useful earlier parts, silently drop sections, or call a partial document complete.
+- After reopening the exact output, check representative sections at the beginning, middle, and end against the plan, including an explanation, real code/expected output, and exercises/answer guidance where promised. If text extraction truncates, is unavailable, or skips the expected section, do not infer completeness: verify by smaller independently readable parts or state the limitation. OOXML validity and reopening text do not prove visual readability or code execution.
 
 ### 2. Editing an Existing Document (`read_document` -> `edit_docx` -> `validate_document`)
 

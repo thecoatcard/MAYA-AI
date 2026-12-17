@@ -6,7 +6,7 @@ describe("shared response guidance", () => {
     const prompt = buildSystemPrompt({ cwd: "/workspace" });
     expect(prompt).toContain(RESPONSE_STYLE);
     expect(RESPONSE_STYLE).toContain("Lead with the answer, result, or decision needed");
-    expect(RESPONSE_STYLE).toContain("Simple questions get one or two sentences");
+    expect(RESPONSE_STYLE).toContain("Simple factual questions get one or two sentences");
     expect(RESPONSE_STYLE).toContain("if the surface supports visible updates");
     expect(RESPONSE_STYLE).toContain("Don't narrate routine steps or repeat updates");
   });
@@ -18,6 +18,20 @@ describe("shared response guidance", () => {
     expect(ASK_GUIDANCE).toContain("This never replaces required confirmation");
   });
 
+  it("turns a short study-note request into a substantial, scoped first pass without bypassing confirmation", () => {
+    const { system, dropped } = buildSystemPromptBounded({
+      cwd: "/workspace", persona: "a careful, concise voice-first assistant",
+      guidance: ["Choose tools only if available."], dynamic: ["workspace fixture"],
+    });
+    expect(dropped).toEqual([]);
+    expect(system).toContain("Keep chat updates and delivery messages brief, not the requested notes, guide, or artifact");
+    expect(system).toContain("infer a reasonable audience and scope; state any important assumption in one line");
+    expect(system).toContain("'Java notes' can start with beginner Java fundamentals, explanations, runnable examples, common mistakes, and practice");
+    expect(system).toContain("Follow explicit audience, scope, and length when provided");
+    expect(system).toContain("the action is unsafe to guess or irreversible, or essential source facts remain unavailable");
+    expect(system).toContain("one focused question");
+    expect(system).toContain("Never invent missing facts. This never replaces required confirmation.");
+  });
   it("keeps the common prefix stable, while safety and approval guidance still precede dynamic context", () => {
     const params = { cwd: "/workspace", toolNames: ["gmail_send"], modeNote: "Mode: fixture plan" };
     const a = buildSystemPrompt({ ...params, dynamic: ["first dynamic note"] });

@@ -23,6 +23,41 @@ async function call(name: string, args: unknown, cwd: string) {
 }
 
 describe("lazy local Office skills", () => {
+  it("loads untruncated study-depth guidance and reopens the substantive parts of synthetic Java notes", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "coatcard-office-guide-"));
+    try {
+      const unused = join(cwd, "unused-profile");
+      const card = new SkillManager({ builtinDir: OFFICE_SKILLS_DIR, home: unused, userDir: unused, env: {} }).load(cwd, "docx");
+      expect(card.truncated).toBe(false);
+      for (const cue of ["useful beginner-to-intermediate core Java study guide", "class/file names", "expected output", "exercises and answer guidance", "beginning, middle, and end", "do not infer completeness"]) {
+        expect(card.text).toContain(cue);
+      }
+      const path = "java-fixture.docx";
+      await call("create_docx", { path, title: "Java methods: a practice note", blocks: [
+        { type: "heading", level: 1, text: "1. Return values" },
+        { type: "paragraph", text: "A method returns a value to its caller. Its declared return type controls what kind of value the caller receives." },
+        { type: "heading", level: 1, text: "2. Worked example" },
+        { type: "paragraph", text: "Save as Demo.java. Compile with javac Demo.java, then run java Demo." },
+        { type: "code", text: "public class Demo {\n  static int twice(int number) { return number * 2; }\n  public static void main(String[] args) { System.out.println(twice(6)); }\n}" },
+        { type: "paragraph", text: "Expected output: 12. The method returns the result; the caller prints it." },
+        { type: "paragraph", text: "Pitfall: removing return causes this int method to fail compilation." },
+        { type: "heading", level: 1, text: "3. Practice and answer" },
+        { type: "paragraph", text: "Exercise: add triple(int number) and call it with 5." },
+        { type: "paragraph", text: "Answer guidance: return number * 3. Expected output: 15." },
+      ] }, cwd);
+      expect(JSON.parse(await call("validate_document", { path }, cwd))).toMatchObject({ valid: true, macroFree: true });
+      const text = await call("read_document", { path }, cwd);
+      expect(text).not.toContain("[truncated");
+      for (const proof of ["declared return type", "javac Demo.java", "static int twice(int number)", "Expected output: 12", "Pitfall:", "Exercise:", "Expected output: 15"]) {
+        expect(text).toContain(proof);
+      }
+    } finally {
+      if (!resolve(cwd).startsWith(join(resolve(tmpdir()), "coatcard-office-guide-"))) throw new Error("Unexpected fixture path");
+      for (const f of await readdir(cwd)) await unlink(join(cwd, f));
+      await rmdir(cwd);
+    }
+  });
+
   it.each(example)("$format routes $intent to its registered local creator and verifies a real output", async ({ format, args }) => {
     const cwd = await mkdtemp(join(tmpdir(), "coatcard-office-guide-"));
     try {

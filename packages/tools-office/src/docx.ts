@@ -32,7 +32,7 @@ export const createDocx: Tool = {
     "Create a Word (.docx) document. blocks (in order): heading {level 1-6,text}, paragraph {text; inline **bold**/*italic*/`code`}, bullets {items}, numbered {items}, " +
     "table {rows (string[][]), header? default true: first row is styled as header}, code {text}, pagebreak. " +
     "Optional: title (big title at top, also document metadata), subtitle, toc (true inserts a table of contents of headings 1-3; Word asks to update fields on first open), " +
-    "pageNumbers (default true: 'Page X of Y' footer), header (running header text). Use real headings for structure; do not put markdown syntax like '#' in text.",
+    "pageNumbers (default true: 'Page X of Y' footer), header (running header text). Use real headings for structure; do not put markdown syntax like '#' in text. For study notes, include the actual explanations, worked examples and practice appropriate to the requested depth; do not substitute an outline for content.",
   risk: "write",
   schema: z.object({
     path: z.string().describe("Output .docx path inside the working directory."),
