@@ -10,18 +10,28 @@ it.each([true, false])("preserves the original cancellation during speech JSON b
   let started!: () => void;
   const reading = new Promise<void>(resolve => { started = resolve; });
   let finish!: () => void;
-  const json = vi.fn(() => new Promise((resolve, reject) => {
-    finish = () => rejectBody ? reject(new Error("Body decoder interrupted")) : resolve({ audio: "AAAAAA==", mimeType: "audio/L16;rate=24000" });
-    started();
-  }));
-  const fetcher = vi.fn(async () => ({ status: 200, ok: true, json } as unknown as Response));
+  const bodyBytes = new TextEncoder().encode(JSON.stringify({ audio: "AAAAAA==", mimeType: "audio/L16;rate=24000" }));
+  const reader = {
+    read: vi.fn(() => new Promise((resolve, reject) => {
+      finish = () => rejectBody ? reject(new Error("Body decoder interrupted")) : resolve({ value: bodyBytes, done: false });
+      started();
+    })),
+    cancel: vi.fn(async () => {}),
+    releaseLock: vi.fn(),
+  };
+  const fetcher = vi.fn(async () => ({
+    status: 200, ok: true, headers: new Headers(), body: { getReader: () => reader },
+  } as unknown as Response));
   vi.stubGlobal("fetch", fetcher);
   const pending = synthesizeSpeech("Hello", env, controller.signal);
-  const outcome = expect(pending).rejects.toBe(cancelled);
+  const outcome = pending.then(() => undefined, error => error);
   await reading;
   controller.abort(cancelled);
   finish();
-  await outcome;
+  expect(await outcome).toBe(cancelled);
+  expect(reader.cancel).toHaveBeenCalled();
+  expect(reader.read).toHaveBeenCalledOnce();
+  expect(reader.releaseLock).toHaveBeenCalledOnce();
   expect(fetcher).toHaveBeenCalledOnce();
 });
 
