@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chunkText, closeWorkspaces, ftsQuery, getWorkspace, hybridSearch, loadSession, ragTools, RagStore, runIndex, startIndex, autoIndex, walk, normalize, type Embedder } from "./index.js";
@@ -418,6 +418,58 @@ describe("hybrid retrieval", () => {
 });
 
 describe("degradation and cancellation", () => {
+  it("CORE-004 refreshes keyword search with vectors disabled, preserving only unchanged eligible files", async () => {
+    w("a.ts", "stabilex");
+    w("b.ts", "obsoletum");
+    w("c.ts", "deletarium");
+    w("d.ts", "ignoratum");
+    const { ws } = await idx(fake());
+    const space = ws.store.getMeta("space");
+    const oldVector = ws.store.embeddingsByHash("a.ts");
+    expect(oldVector.size).toBeGreaterThan(0);
+    w("b.ts", "novalumen");
+    w("e.ts", "additrium");
+    w(".gitignore", "d.ts\n");
+    unlinkSync(join(dir, "c.ts"));
+    const { r } = await idx(null, { full: true });
+    expect(r).toMatchObject({ filesChanged: 2, filesRemoved: 2, pending: 2 });
+    expect(ws.store.getMeta("space")).toBe(space);
+    expect(ws.store.embeddingsByHash("a.ts")).toEqual(oldVector);
+    expect(ws.store.embeddingsByHash("b.ts").size).toBe(0);
+    expect(ws.store.stats().embedded).toBe(1);
+    for (const [query, files] of [["obsoletum", []], ["deletarium", []], ["ignoratum", []], ["novalumen", ["b.ts"]], ["additrium", ["e.ts"]]] as const) {
+      const found = await hybridSearch(ws.store, null, { query, k: 5 });
+      expect(found.hits.map(h => h.path)).toEqual(files);
+    }
+  });
+
+  it.each([true, false])("CORE-011 owner cancellation is propagated only for explicit reindex: %s", async (manual) => {
+    w("a.ts", "sentinelFixture");
+    const entered = gate(), release = gate();
+    let providerSignal: AbortSignal | undefined;
+    const embedder: Embedder = { ...fake(), async embed(texts, _kind, signal) {
+      providerSignal = signal;
+      entered.resolve();
+      await release.promise;
+      return texts.map(x => vecOf(x));
+    } };
+    const [search, , reindex] = ragTools({ embedderFactory: () => embedder, budgetMs: 10_000 });
+    const ws = getWorkspace(dir);
+    const controller = new AbortController();
+    const ctx = { cwd: dir, signal: controller.signal } as any;
+    const request = manual ? reindex!.run({}, ctx) : search!.run({ query: "sentinelFixture" }, ctx);
+    const cancelled = expect(request).rejects.toThrow("fixture stop");
+    await entered.promise;
+    const job = ws.running!;
+    try {
+      expect(await reindex!.run({}, { cwd: dir } as any)).toMatch(/already running/);
+      controller.abort(new Error("fixture stop"));
+      await cancelled;
+      expect(providerSignal?.aborted).toBe(manual);
+    } finally { release.resolve(); }
+    expect(await job).toMatchObject({ cancelled: manual, embedded: manual ? 0 : 1 });
+  });
+
   it("degrades to keyword-only when the embedder throws, and redacts keys", async () => {
     w("a.ts", "export function findMeQuickly() {}\n");
     const bad = fake({ fail: () => true });

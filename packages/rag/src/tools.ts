@@ -208,7 +208,9 @@ export function ragTools(opts: RagToolsOptions = {}): Tool[] {
       if (bad) return bad;
       const ws = getWorkspace(cwd);
       if (ws.running) return "Indexing is already running; see index_status.";
-      const p = startIndex(ws, getEmbedder(), { full: !!a.full });
+      // With no running job this invocation owns the new run. Search waiters
+      // intentionally do not wire their cancellation into shared refreshes.
+      const p = startIndex(ws, getEmbedder(), { full: !!a.full, signal });
       const r = await timeout(p, budget, signal);
       if (!r.done) return `reindex started; still running in the background (${ws.progress ? `${ws.progress.filesDone}/${ws.progress.filesTotal} files` : "starting"}). Check index_status.`;
       return describe(r.value, true) ?? "index is up to date";

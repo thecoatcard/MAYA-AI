@@ -125,13 +125,19 @@ async function indexWithMigration(cwd: string, store: RagStore, embedder: Embedd
   const previous = store.getMeta("space");
   const initial = store.stats();
   if (o.signal?.aborted) return { filesTotal: initial.files, filesChanged: 0, filesRemoved: 0, chunks: initial.chunks, embedded: 0, pending: initial.chunks - initial.embedded, cancelled: true, ms: 0 };
+  if (!embedder) {
+    const preserveUnchangedVectors = Boolean(previous || initial.embedded);
+    const lexical = await indexWorkspace(cwd, store, null, o, preserveUnchangedVectors);
+    if (!preserveUnchangedVectors || lexical.cancelled || lexical.refused) return lexical;
+    const notice = "Semantic indexing is disabled. Keyword search was refreshed; vectors for unchanged files were preserved.";
+    return { ...lexical, embedError: notice, embedNotice: notice };
+  }
   if (!previous && !initial.embedded && (!o.full || o.roots?.length || !initial.files || !embedder)) return indexWorkspace(cwd, store, embedder, o);
   const t0 = Date.now();
   const unchanged = (message: string, notice = message): IndexResult => ({
     filesTotal: initial.files, filesChanged: 0, filesRemoved: 0, chunks: initial.chunks, embedded: 0,
     pending: initial.chunks, embedError: message, embedNotice: notice || undefined, cancelled: !!o.signal?.aborted, ms: Date.now() - t0,
   });
-  if (!embedder) return unchanged("Semantic indexing is disabled. Stored vectors were preserved; keyword-only search is active.");
   let backend: Embedder;
   try {
     backend = await prepareEmbedder(embedder, initial.model ?? undefined);
@@ -171,7 +177,7 @@ async function indexWithMigration(cwd: string, store: RagStore, embedder: Embedd
   }
 }
 
-async function indexWorkspace(cwd: string, store: RagStore, embedder: Embedder | null, o: IndexOptions): Promise<IndexResult> {
+async function indexWorkspace(cwd: string, store: RagStore, embedder: Embedder | null, o: IndexOptions, preserveUnchangedVectors = false): Promise<IndexResult> {
   const t0 = Date.now();
   const { signal } = o;
   const prog = (phase: Progress["phase"], filesDone: number, filesTotal: number, embedded: number) =>
@@ -211,14 +217,14 @@ async function indexWorkspace(cwd: string, store: RagStore, embedder: Embedder |
       if (signal?.aborted) break;
       const hash = sha(buf);
       const row = { path: c.rel, mtimeMs: c.mtimeMs, size: buf.length, hash, lang: c.lang };
-      if (!o.full && prev?.hash === hash && prev.lang === c.lang) {
+      if ((!o.full || preserveUnchangedVectors) && prev?.hash === hash && prev.lang === c.lang) {
         if (prev.mtimeMs !== row.mtimeMs || prev.size !== row.size) store.touchFile(row);
       } else {
         const text = buf.length && buf.length <= (isDataLanguage(c.lang) ? MAX_DATA_BYTES : MAX_FILE_BYTES) ? decodeText(buf) : null;
         if (text === null) seen.delete(c.rel);
         else {
           const chunks: NewChunk[] = chunkText(redactSecrets(text)).map((k) => ({ ...k, hash: sha(k.text) }));
-          store.replaceFile(row, chunks, !o.full && !!prev);
+          store.replaceFile(row, chunks, !!embedder && !o.full && !!prev);
           changed++;
         }
       }
