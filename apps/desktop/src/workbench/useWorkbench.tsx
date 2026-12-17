@@ -57,7 +57,7 @@ export interface WorkbenchApi {
   openSession: (id: string) => Promise<void>;
   renameSession: (id: string, title: string) => Promise<string | null>;
   deleteSession: (id: string) => void;
-  pickWorkspace: (path: string) => Promise<boolean>;
+  pickWorkspace: (path: string, options?: { navigateOnSuccess?: boolean }) => Promise<boolean>;
   runTask: (text: string, images?: PendingImage[]) => void;
   runAgent: (prompt: string) => Promise<string | null>;
 }
@@ -200,12 +200,12 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
     });
   }, [tp, ws.refreshSessions, chat, enqueue]);
 
-  const pickWorkspace = useCallback(async (path: string) => {
+  const pickWorkspace = useCallback(async (path: string, options?: { navigateOnSuccess?: boolean }) => {
     const request = ++selection.current;
     setConversationNavigationError(null);
     setConversationSwitching(true);
     let confirmed = false;
-    navigate("chat");
+    if (!options?.navigateOnSuccess) navigate("chat");
     await enqueue(async () => {
       if (request !== selection.current) return;
       try {
@@ -225,6 +225,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
         }
       }
     });
+    if (confirmed && options?.navigateOnSuccess && request === selection.current) navigate("chat");
     return confirmed;
   }, [ws, chat, navigate, enqueue]);
 

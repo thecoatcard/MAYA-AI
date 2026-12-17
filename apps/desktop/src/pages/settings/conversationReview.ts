@@ -13,12 +13,13 @@ export async function deleteReviewedConversations(
   remove: (id: string) => Promise<unknown>,
 ) {
   let deleted = 0, failed = 0, unconfirmed = 0;
+  const confirmedIds: string[] = [];
   for (const id of review.ids) {
     if (!isCurrent()) break;
     try {
       const response = await remove(id);
       if (!isCurrent()) { unconfirmed++; break; }
-      if (response && typeof response === "object" && "ok" in response && response.ok === true) deleted++;
+      if (response && typeof response === "object" && "ok" in response && response.ok === true) { deleted++; confirmedIds.push(id); }
       else if (response && typeof response === "object" && "ok" in response && response.ok === false) failed++;
       else unconfirmed++;
     } catch {
@@ -26,5 +27,5 @@ export async function deleteReviewedConversations(
       unconfirmed++;
     }
   }
-  return { deleted, failed, unconfirmed, skipped: review.ids.length - deleted - failed - unconfirmed };
+  return { deleted, failed, unconfirmed, confirmedIds, skipped: review.ids.length - deleted - failed - unconfirmed };
 }

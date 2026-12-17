@@ -9,14 +9,14 @@ describe("reviewed conversation deletion", () => {
     expect(remove).not.toHaveBeenCalled(); // canceling review never invokes deletion
     list.push({ id: "fixture-c" });
     await expect(deleteReviewedConversations(review, () => true, remove))
-      .resolves.toEqual({ deleted: 2, failed: 0, unconfirmed: 0, skipped: 0 });
+      .resolves.toEqual({ deleted: 2, confirmedIds: ["fixture-a", "fixture-b"], failed: 0, unconfirmed: 0, skipped: 0 });
     expect(remove.mock.calls).toEqual([["fixture-a"], ["fixture-b"]]);
   });
   it("starts no deletions after the workspace or account changes", async () => {
     const remove = vi.fn();
     const review = reviewConversations(1, "fixture-folder", [{ id: "fixture-a" }]);
     await expect(deleteReviewedConversations(review, () => false, remove))
-      .resolves.toEqual({ deleted: 0, failed: 0, unconfirmed: 0, skipped: 1 });
+      .resolves.toEqual({ deleted: 0, confirmedIds: [], failed: 0, unconfirmed: 0, skipped: 1 });
     expect(remove).not.toHaveBeenCalled();
   });
   it("reports a partial outcome and stops after scope changes in flight", async () => {
@@ -25,7 +25,7 @@ describe("reviewed conversation deletion", () => {
     const remove = vi.fn().mockResolvedValueOnce({ ok: true }).mockResolvedValueOnce({ ok: false })
       .mockImplementationOnce(async () => { sameScope = false; return { ok: true }; });
     await expect(deleteReviewedConversations(review, () => sameScope, remove))
-      .resolves.toEqual({ deleted: 1, failed: 1, unconfirmed: 1, skipped: 1 });
+      .resolves.toEqual({ deleted: 1, confirmedIds: ["a"], failed: 1, unconfirmed: 1, skipped: 1 });
     expect(remove.mock.calls).toEqual([["a"], ["b"], ["c"]]);
   });
   it("rejects unavailable or malformed lists and treats an authoritative empty list as empty", () => {

@@ -287,3 +287,20 @@ it("CCUI-41 moves focus from a closed panel to the editor without overriding ano
   flushFrames();
   expect(editor.focus).toHaveBeenCalledOnce();
 });
+
+it("CCSET-20 keeps Settings open until the working folder switch is confirmed", async () => {
+  h.active = "settings";
+  const waiting = deferred<unknown>();
+  h.app.ws.changeWorkspace = vi.fn().mockRejectedValueOnce(new Error("fixture refused")).mockReturnValueOnce(waiting.promise);
+  const render = () => asElement(mount(() => WorkbenchProvider({ children: null }))).props.value as WorkbenchApi;
+  await expect(render().pickWorkspace("fixture-wrong", { navigateOnSuccess: true })).resolves.toBe(false);
+  expect(h.active).toBe("settings");
+  expect(h.app.chat.reset).not.toHaveBeenCalled();
+  const next = render().pickWorkspace("fixture-right", { navigateOnSuccess: true });
+  await finish();
+  expect(h.active).toBe("settings");
+  waiting.resolve({ cwd: "fixture-right" });
+  await expect(next).resolves.toBe(true);
+  expect(h.active).toBe("chat");
+  expect(h.app.chat.reset).toHaveBeenCalledOnce();
+});
