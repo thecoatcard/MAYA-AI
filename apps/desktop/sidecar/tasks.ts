@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { redactSecrets } from "@coatcard/tools-fs";
 import { webStepSummary } from "@coatcard/tools-web";
-import { describeError, isPermissionMode, logDetail, normalizeTodos, type ApprovedBy, type ImagePart, type PermissionMode, type UserError } from "@coatcard/core";
+import { describeError, isPermissionMode, supportRequestId, normalizeTodos, type ApprovedBy, type ImagePart, type PermissionMode, type UserError } from "@coatcard/core";
 import { atomicWriteFile, KeyedQueue } from "./fsutil.js";
 
 export type TaskStatus = "queued" | "running" | "waiting-input" | "done" | "failed" | "cancelled";
@@ -78,6 +78,36 @@ const toSummary = (t: Task): TaskSummary => {
 };
 
 type TaskRun = { agent?: TaskAgentLike; cancelled: boolean };
+
+function taskFailure(error: unknown): UserError {
+  const raw = error && typeof error === "object" ? error as Record<string, unknown> : {};
+  const retryDelay = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value > 0
+    ? Math.min(value, 24 * 3_600_000) : undefined;
+  const summary = raw.summary && typeof raw.summary === "object" ? raw.summary as Record<string, unknown> : {};
+  // Let core classify the failure, but never retain its diagnostic detail or unknown provider text in a task.
+  const mapped = describeError({
+    name: typeof raw.name === "string" ? raw.name.slice(0, 80) : undefined,
+    status: typeof raw.status === "number" ? raw.status : undefined,
+    code: typeof raw.code === "string" ? raw.code.slice(0, 80) : undefined,
+    message: raw.code === "DEADLINE_EXCEEDED" || raw.status === 504 ? "DEADLINE_EXCEEDED" :
+      raw.code === "NETWORK_ERROR" ? "network" :
+      typeof raw.status === "number" ? "" :
+        redactSecrets(typeof raw.message === "string" ? raw.message : typeof error === "string" ? error : "").slice(0, 300),
+    retryAfterMs: retryDelay(raw.retryAfterMs),
+    summary: { cause: typeof summary.cause === "string" ? summary.cause.slice(0, 32) : undefined,
+      retryAfterMs: retryDelay(summary.retryAfterMs) },
+  });
+  const { detail: _detail, ...friendly } = mapped;
+  const requestId = friendly.kind === "cancelled" ? undefined : supportRequestId(raw.requestId);
+  return {
+    ...friendly,
+    ...(friendly.kind === "unknown" && friendly.title === "Something went wrong" && {
+      message: "The task could not finish.",
+      hint: "Review what completed before deciding whether to run the task again.",
+    }),
+    ...(requestId ? { requestId } : {}),
+  };
+}
 
 export class TaskManager {
   private tasks: Task[] = [];
@@ -321,11 +351,10 @@ export class TaskManager {
         this.finish(task, state, "done");
       } catch (e) {
         if (!current()) return;
-        try { console.error(`[coatcard] task ${task.id}: ${logDetail(e)}`); } catch { /* ignore */ }
-        const ue = describeError(e instanceof Error && !(e as any).summary ? Object.assign(new Error(redactSecrets(e.message)), { name: e.name, status: (e as any).status }) : e);
-        const rs = (s: string, n: number) => redactSecrets(s).slice(0, n);
-        task.error = { ...ue, message: rs(ue.message, 300), ...(ue.hint ? { hint: rs(ue.hint, 240) } : {}), ...(ue.detail ? { detail: rs(ue.detail, 220) } : {}) };
-        task.result = rs(ue.kind === "unknown" ? ue.message : [ue.title, ue.message, ue.hint].filter(Boolean).join(" - "), 600);
+        const failure = taskFailure(e);
+        try { console.error(`[coatcard] task ${task.id}: ${failure.kind}`); } catch { /* ignore */ }
+        task.error = failure;
+        task.result = [failure.title, failure.message, failure.hint].filter(Boolean).join(" - ").slice(0, 600);
         this.finish(task, state, "failed");
       }
     })();

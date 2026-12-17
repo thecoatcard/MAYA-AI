@@ -11,6 +11,7 @@ import { InspectorChecklist, InspectorPlanTrace } from "../workbench/panels/Insp
 import { fmtClock } from "../lib/message.js";
 import { AlertIcon, CheckCircleIcon, CheckIcon, CloseIcon, ImageIcon, LockIcon, PencilIcon, PlusIcon, RefreshIcon, TasksIcon, TrashIcon, XCircleIcon } from "../components/Icons.js";
 import { ConfirmDialog } from "../components/ConfirmDialog.js";
+import { ErrorCard } from "../components/ErrorCard.js";
 import { PermissionCard } from "../components/PermissionCard.js";
 import { PlanCard } from "../components/PlanCard.js";
 import { AgentSteps } from "../components/AgentSteps.js";
@@ -365,7 +366,8 @@ export function TaskDetail({ t, store, inbox, mode, onClose, inspector = false }
         </section>
       )}
 
-      {t.result ? <section><h4>{t.preflight ? "Fix task context before running" : t.status === "failed" ? "Failure details" : t.status === "cancelled" ? "Recorded result" : "Result"}</h4><div className="td-result">{t.preflight ? <p role="status">{t.result}</p> : <Markdown text={t.result} />}</div></section>
+      {t.error ? <section aria-label="Task failure"><ErrorCard error={t.error} /></section>
+        : t.result ? <section><h4>{t.preflight ? "Fix task context before running" : t.status === "failed" ? "Failure details" : t.status === "cancelled" ? "Recorded result" : "Result"}</h4><div className="td-result">{t.preflight ? <p role="status">{t.result}</p> : <Markdown text={t.result} />}</div></section>
         : isFinished(t.status) ? <p className="muted small">{t.status === "done" ? "The task finished without a written result." : t.status === "failed" ? "The task failed. Check the recorded steps above." : "The task was cancelled."}</p> : null}
     </aside>
   );

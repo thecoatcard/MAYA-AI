@@ -115,20 +115,74 @@ describe("Marketplace cache", () => {
     expect(store.getSnapshot().result.items).toEqual([{ ...slack, connected: false, connectionState: "disconnected" }]);
   });
 
-  it("expires an unfinished OAuth reminder even when the background request fails", async () => {
+  it("CA06 checks the initiating toolkit independently of search and stops after exact proof", async () => {
     const { store, request, expire } = setup();
-    request.mockRejectedValueOnce(new Error("Offline"));
+    const oldCatalogue = defer<ReturnType<typeof page>>();
+    request.mockResolvedValueOnce(page([{ ...github, connectionState: "disconnected" }]))
+      .mockReturnValueOnce(oldCatalogue.promise)
+      .mockResolvedValueOnce({ status: "connected" });
+    await store.search("GitHub");
     store.startAuthorization(github.slug);
-    expire(5 * 60_000);
-    await store.refresh(false, 15_000);
-    expect(store.getSnapshot().authorization).toBeNull();
+    const search = store.search("Slack");
+    await Promise.resolve();
+    await store.pollAuthorization();
+    oldCatalogue.resolve(page([{ ...github, connectionState: "disconnected" }]));
+    await search;
+    expect(request).toHaveBeenLastCalledWith("composio.toolkit-status", { toolkit: "github" }, 10_000);
+    expect(store.getSnapshot()).toMatchObject({ query: "Slack", authorization: null, authorizationNotice: "Connection confirmed." });
+    expire();
+    await store.pollAuthorization();
+    expect(request).toHaveBeenCalledTimes(3);
+    request.mockResolvedValueOnce(page([{ ...github, connectionState: "connected" }]));
+    await store.search("GitHub");
+    expect(store.getSnapshot().result.items[0]?.connectionState).toBe("connected");
   });
 
-  it("clears the OAuth reminder after a background result shows the app connected", async () => {
-    const { store, request } = setup();
-    request.mockResolvedValueOnce(page([{ ...github, connected: true }]));
+  it("CA06 coalesces reads and ignores late proof after cancellation, replacement and scope change", async () => {
+    const { store, request, expire } = setup();
+    for (const invalidate of [() => store.cancelAuthorization(), () => store.startAuthorization("gmail"), () => store.clear(), () => expire(300_000)]) {
+      const proof = defer<{ status: string }>();
+      request.mockReturnValueOnce(proof.promise);
+      store.startAuthorization("github");
+      const pending = store.pollAuthorization();
+      await Promise.resolve();
+      expect(store.pollAuthorization(true)).toBe(pending);
+      invalidate();
+      proof.resolve({ status: "connected" });
+      await pending;
+      expect(store.getSnapshot().authorizationNotice).not.toBe("Connection confirmed.");
+    }
+    expect(request).toHaveBeenCalledTimes(4);
+    expect(store.getSnapshot().authorizationNotice).toMatch(/expired/);
+  });
+
+  it("CA06 expires a pending automatic watcher and throttles failures and unconfirmed checks", async () => {
+    const { store, request, expire } = setup();
+    request.mockRejectedValueOnce(new Error("Offline")).mockResolvedValueOnce({ status: "disconnected" });
     store.startAuthorization(github.slug);
-    await store.refresh();
+    await store.pollAuthorization();
+    await store.pollAuthorization();
+    expect(request).toHaveBeenCalledTimes(1);
+    expire(15_000);
+    await store.pollAuthorization();
+    expect(store.getSnapshot().authorization?.slug).toBe(github.slug);
+    expire(300_000);
+    await store.pollAuthorization();
     expect(store.getSnapshot().authorization).toBeNull();
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it("CA06 offers a manual unique exact catalogue check for other toolkits without polling", async () => {
+    const { store, request } = setup();
+    store.startAuthorization("slack");
+    await store.pollAuthorization();
+    expect(request).not.toHaveBeenCalled();
+    request.mockResolvedValueOnce(page([slack], "next")).mockResolvedValueOnce(page([slack]));
+    await store.pollAuthorization(true);
+    expect(store.getSnapshot().authorizationNotice).toMatch(/not confirmed/);
+    expect(store.getSnapshot().authorization?.slug).toBe("slack");
+    await store.pollAuthorization(true);
+    expect(request).toHaveBeenLastCalledWith("composio.toolkits", { search: "slack" }, 10_000);
+    expect(store.getSnapshot().authorizationNotice).toBe("Connection confirmed.");
   });
 });

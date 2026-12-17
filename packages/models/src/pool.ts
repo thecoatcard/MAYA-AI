@@ -320,7 +320,7 @@ function createFallbackPool(slots: Slot[], o: PoolOptions, gatewayAccount: boole
       if (req.signal?.aborted) throw e;
       if (sink) lastRequestId = supportRequestId((e as { requestId?: unknown } | null)?.requestId) ?? lastRequestId;
       // A malformed turn is terminal. A new inference could repeat actions already completed in this turn.
-      if (isMalformedFunctionCall(e) || isAiMagicInputRejection(e)) throw e;
+      if (isMalformedFunctionCall(e) || isAiMagicInputRejection(e) || (e instanceof AiMagicError && e.code === "EMPTY_STREAM_OUTPUT")) throw e;
       const gate = gatewayAccount ? aiMagicAccountGate(e) : undefined;
       if (gate && e instanceof AiMagicError) {
         if (gate.retryAfterMs !== undefined) accountGate = {

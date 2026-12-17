@@ -40,7 +40,7 @@ export function ComposioSection() {
   const transport = useTransport();
   const sharedCache = useContext(MarketplaceContext);
   const cache = useMemo(() => sharedCache ?? createMarketplace(transport), [sharedCache, transport]);
-  const { result, draft, query, authorization, reviewed } = useSyncExternalStore(cache.subscribe, cache.getSnapshot, cache.getSnapshot);
+  const { result, draft, query, authorization, authorizationNotice, reviewed } = useSyncExternalStore(cache.subscribe, cache.getSnapshot, cache.getSnapshot);
   const [action, setAction] = useState<{ owner: Marketplace; version: number; pending: boolean; error: string } | null>(null);
   const [handoff, setHandoff] = useState<{ owner: Marketplace; version: number; slug: string; name: string; url: string } | null>(null);
   const mounted = useRef(false);
@@ -52,13 +52,13 @@ export function ComposioSection() {
   const { connected, disconnected, pending, unknown, "no-auth": noAccount } = groupToolkits(result.items);
 
   useEffect(() => {
-    const sync = (focus = false) => {
+    const sync = () => {
       if (document.visibilityState === "hidden") return;
-      const waiting = cache.getSnapshot().authorization;
-      void cache.refresh(focus && !!waiting, waiting ? 15_000 : undefined);
+      void cache.pollAuthorization();
+      void cache.refresh();
       void cache.refreshReviewed();
     };
-    const foreground = () => sync(true);
+    const foreground = () => sync();
     sync();
     const interval = window.setInterval(() => sync(), 15_000);
     window.addEventListener("focus", foreground);
@@ -118,7 +118,13 @@ export function ComposioSection() {
       <input className="field grow" aria-label="Search connected apps" placeholder="Search apps, for example Slack or Google Drive" value={draft} onChange={(e) => cache.setDraft(e.target.value)} maxLength={100} />
       <button className="btn small" type="submit">Search apps</button>
     </form>
-    {authorization && <div className="set-hint"><p role="status">Finish authorizing {activeHandoff?.name ?? authorization.slug} in your browser. The connection will update here automatically.</p>{activeHandoff && <a href={activeHandoff.url} target="_blank" rel="noopener noreferrer">Open authorization for {activeHandoff.name}</a>}</div>}
+    {authorization && <div className="set-hint">
+      <p role="status">Finish authorizing {activeHandoff?.name ?? authorization.slug} in your browser. {authorization.automatic ? "We’ll check for confirmation for up to five minutes." : "Then use Check connection to confirm."}</p>
+      {activeHandoff && <a href={activeHandoff.url} target="_blank" rel="noopener noreferrer">Open authorization for {activeHandoff.name}</a>}
+      <button type="button" className="btn small" onClick={() => void cache.pollAuthorization(true)}>Check connection</button>
+      <button type="button" className="btn small ghost" onClick={() => { cache.cancelAuthorization(); setHandoff(null); }}>Stop checking</button>
+    </div>}
+    {authorizationNotice && <p role="status" className="set-hint">{authorizationNotice}</p>}
     {currentAction?.error && <p role="alert" className="set-hint">{currentAction.error}</p>}
     {result.error && <p role={hasResults ? "status" : "alert"} className="set-hint">{hasResults ? "Showing the last results. " : ""}{result.error}</p>}
     {result.pending && !hasResults && <p role="status" className="set-hint">Loading apps.</p>}

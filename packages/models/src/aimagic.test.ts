@@ -218,6 +218,47 @@ describe("AiMagic app-session Text Chat", () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it("TX05 rejects usage-only DONE without starting a second model request", async () => {
+    const first = vi.fn<typeof fetch>(async () => sse('data: {"usageMetadata":{"promptTokenCount":7}}\n\ndata: [DONE]\n\n'));
+    const second = vi.fn<typeof fetch>(async () => sse(chunk("should not be requested", "STOP")));
+    const model = fallbackPool([
+      { id: "first", keyId: "first", model: "first", provider: aimagicModel({ token, baseUrl, fetchImpl: first }) },
+      { id: "second", keyId: "second", model: "second", provider: aimagicModel({ token, baseUrl, fetchImpl: second }) },
+    ]);
+    await expect(model.stream!(req, vi.fn())).rejects.toMatchObject({ code: "EMPTY_STREAM_OUTPUT" });
+    expect(first).toHaveBeenCalledOnce();
+    expect(second).not.toHaveBeenCalled();
+  });
+
+  it("TX12 waits briefly for trailing usage after STOP without waiting indefinitely for the socket", async () => {
+    vi.useFakeTimers();
+    try {
+      const cancel = vi.fn();
+      let source!: ReadableStreamDefaultController<Uint8Array>;
+      const body = new ReadableStream<Uint8Array>({ start(c) {
+        source = c;
+        c.enqueue(new TextEncoder().encode(chunk("complete", "STOP")));
+      }, cancel });
+      const model = aimagicModel({ token, baseUrl, fetchImpl: vi.fn<typeof fetch>(async () => new Response(body)) });
+      const pending = model.stream!(req, vi.fn());
+      await vi.advanceTimersByTimeAsync(100);
+      source.enqueue(new TextEncoder().encode('data: {"usageMetadata":{"candidatesTokenCount":4}}\n\n'));
+      await vi.advanceTimersByTimeAsync(300);
+      await expect(pending).resolves.toMatchObject({ finishReason: "STOP", parts: [{ type: "text", text: "complete" }], usage: { outputTokens: 4 } });
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(body.locked).toBe(false);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("TX07 keeps only app-authored stream errors and validates the support ID", async () => {
+    const response = new Response('data: {"error":"private fixture diagnostic","code":"PRIVATE_MARKER","status":713}\n\n',
+      { headers: { "x-request-id": "req-fixture-850b" } });
+    const model = aimagicModel({ token, baseUrl, fetchImpl: vi.fn<typeof fetch>(async () => response) });
+    const error = await model.stream!(req, vi.fn()).catch(e => e);
+    expect(error).toMatchObject({ message: "AiMagic could not complete the streamed reply.", code: "STREAM_ERROR", status: 502, requestId: "req-fixture-850b" });
+    expect(String(error)).not.toContain("private fixture diagnostic");
+  });
+
   it("merges sparse cumulative token snapshots, preserving explicit zero and ignoring unrecognized or invalid fields", async () => {
     const stream = [
       'data: {"usageMetadata":{"promptTokenCount":7,"cachedContentTokenCount":2,"other":900}}\n\n',

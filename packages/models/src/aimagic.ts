@@ -47,6 +47,7 @@ export class AiMagicError extends Error {
 }
 
 
+const LEGACY_STOP_DRAIN_MS = 350;
 export const AIMAGIC_GENERATION_LIMITS = { systemChars: 8192, historyItems: 200, bodyBytes: 20 * 1024 * 1024 } as const;
 
 const generationRejectionMessages = {
@@ -471,8 +472,9 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
       const decoder = new TextDecoder();
       let buf = "";
       let eventData: string[] = [];
-      let started = false;
+      let sawVisibleOutput = false;
       let emittedOutput = false;
+      let stopDeadline: number | undefined;
       let receivedDone = false;
       const acc: any[] = [];
       let reason: string | undefined;
@@ -486,12 +488,11 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
         let chunk: any;
         try { chunk = JSON.parse(dataStr); } catch { return; }
         if (chunk?.error && chunk.code !== MALFORMED_FUNCTION_CALL) {
-          throw new AiMagicError(String(chunk.error), {
-            status: Number(chunk.status) || 502,
-            code: String(chunk.code || "STREAM_ERROR"), requestId,
+          const idle = chunk.code === "STREAM_IDLE_TIMEOUT";
+          throw new AiMagicError(idle ? "AiMagic stopped responding before the reply finished." : "AiMagic could not complete the streamed reply.", {
+            status: 502, code: idle ? "STREAM_IDLE_TIMEOUT" : "STREAM_ERROR", requestId,
           });
         }
-        started = true;
         const block = providerFinish(chunk?.promptFeedback?.blockReason);
         const candidateFinish = providerFinish(chunk?.candidates?.[0]?.finishReason);
         reason = chunk?.code === MALFORMED_FUNCTION_CALL || candidateFinish === MALFORMED_FUNCTION_CALL ? MALFORMED_FUNCTION_CALL
@@ -510,10 +511,12 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
           receivedDone = true;
           return;
         }
+        if (reason === "STOP" && stopDeadline === undefined) stopDeadline = performance.now() + LEGACY_STOP_DRAIN_MS;
         for (const p of chunk?.candidates?.[0]?.content?.parts ?? []) {
           req.signal?.throwIfAborted();
           if (!p || typeof p !== "object") continue;
           acc.push(p);
+          if (!p.thought && ((typeof p.text === "string" && p.text.trim().length > 0) || p.functionCall)) sawVisibleOutput = true;
           if (typeof p.text === "string" && p.text.length) {
             if (!emittedOutput) {
               emittedOutput = true;
@@ -552,11 +555,23 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
         }
       };
 
+      const readOrFinishAfterStop = async () => {
+        if (stopDeadline === undefined) return await reader.read();
+        const remaining = stopDeadline - performance.now();
+        if (remaining <= 0) return null;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          return await Promise.race([reader.read(), new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), remaining); })]);
+        } finally { clearTimeout(timer); }
+      };
+
       try {
         while (!receivedDone) {
           req.signal?.throwIfAborted();
-          const { done, value } = await reader.read();
+          const next = await readOrFinishAfterStop();
           req.signal?.throwIfAborted();
+          if (!next) { cancelReader(); break; }
+          const { done, value } = next;
           buf += done ? decoder.decode() : decoder.decode(value, { stream: true });
           consume(done);
           if (done) break;
@@ -565,8 +580,11 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
         if (receivedDone) cancelReader();
         // Legacy app SSE forwards Gemini frames without necessarily sending [DONE].
         // Do not return partial text or tool calls on an otherwise clean TCP EOF.
-        if (!reason && !(receivedDone && started)) {
+        if (!reason && !receivedDone) {
           throw new AiMagicError("AiMagic response ended before completion. Try again.", { status: 502, code: "INCOMPLETE_STREAM", requestId });
+        }
+        if ((!reason || reason === "STOP") && !sawVisibleOutput) {
+          throw new AiMagicError("AiMagic completed without returning a reply. Try again if you want to repeat the request.", { status: 502, code: "EMPTY_STREAM_OUTPUT", requestId });
         }
       } catch (error) {
         cancelReader();

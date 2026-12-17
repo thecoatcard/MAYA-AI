@@ -11,6 +11,15 @@ describe("normalize", () => {
     expect(n.status).toBe("queued");
     expect(n.todos).toEqual([]);
   });
+  it("keeps task remediation and an opaque support ID, not old task diagnostic text", () => {
+    const error = { kind: "models_quota", title: "Daily quota reached", message: "Daily limit used.",
+      hint: "Try later.", retryable: true, retryAfterMs: 240_000, requestId: "support-fixture-123", detail: "old fixture trace" };
+    expect(normalizeTask(t({ status: "failed", error }))?.error).toEqual({
+      kind: "models_quota", title: error.title, message: error.message, hint: error.hint, retryable: true,
+      retryAfterMs: 240_000, requestId: error.requestId,
+    });
+    expect(normalizeTask(t({ status: "running", error }))?.error).toBeUndefined();
+  });
   it("waitingForUser follows the waiting-input status", () => {
     expect(normalizeTask({ id: "z", status: "waiting-input" })!.waitingForUser).toBe(true);
   });

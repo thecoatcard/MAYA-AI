@@ -59,7 +59,10 @@ it("clears previous Marketplace action scope on a failed new search and exposes 
   const group = find(tree(ComposioSection), n => typeof n.props?.onConnect === "function" && n.props.items?.some((app: {slug: string}) => app.slug === "fake-tool"));
   expect(group.props.busy).toBe(false);
   group.props.onConnect("fake-tool"); await settle();
-  expect(text(ComposioSection)).toContain("Open authorization for Fixture App");
+  const authorizing = text(ComposioSection);
+  expect(authorizing).toContain("Open authorization for Fixture App");
+  expect(authorizing).toContain("Then use Check connection to confirm.");
+  expect(h.request.mock.calls.some(([method]) => method === "composio.toolkit-status")).toBe(false);
   const app = tree(ComposioSection);
   find(app,n=>n.type==="input").props.onChange({target:{value:"new"}});
   find(tree(ComposioSection),n=>n.type==="form").props.onSubmit({preventDefault(){}});

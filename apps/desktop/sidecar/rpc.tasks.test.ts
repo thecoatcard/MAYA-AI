@@ -97,6 +97,29 @@ describe("background task admission ownership", () => {
   });
 });
 
+describe("background provider task failures", () => {
+  it.each([
+    { status: 429, code: "DAILY_LIMIT_EXCEEDED", retryAfterMs: 240_000, title: "Daily quota reached", kind: "models_quota", hint: "~4 min" },
+    { status: 503, code: "MAINTENANCE_MODE", retryAfterMs: 120_000, title: "AiMagic maintenance", kind: "models_overloaded", hint: "~2 min" },
+    { status: 504, code: "DEADLINE_EXCEEDED", title: "Took too long", kind: "timeout", hint: "Try again" },
+    { status: 502, code: "UNRECOGNIZED_PROVIDER_ERROR", title: "Something went wrong", kind: "unknown", hint: "Review what completed" },
+  ])("keeps safe recovery information for $code", async ({ title, hint, kind, ...provider }) => {
+    const s = await setup(() => ({ send: async () => {
+      throw Object.assign(new Error("Synthetic internal provider explanation"), { ...provider, requestId: "support-fixture-123" });
+    } }));
+    try {
+      const { id } = await s.ok("tasks.create", { prompt: "Write an outline" });
+      await s.ok("tasks.start", { id });
+      await until(() => s.rpc.tasks.runningCount() === 0);
+      const task = await s.ok("tasks.get", { id });
+      expect(task).toMatchObject({ status: "failed", error: { title, kind, hint: expect.stringContaining(hint),
+        requestId: "support-fixture-123", ...(provider.retryAfterMs ? { retryAfterMs: provider.retryAfterMs } : {}) } });
+      expect(task.error.detail).toBeUndefined();
+      expect(JSON.stringify(task)).not.toContain("Synthetic internal provider explanation");
+    } finally { await s.rpc.shutdown(); }
+  });
+});
+
 describe("background task required context", () => {
   it("blocks a partially missing image batch and admits it only after explicit retry with all images", async () => {
     const cwd = await tmp();
