@@ -11,6 +11,9 @@ export class AudioEngine {
   private playStarting?: Promise<Playback | undefined>;
   private playEpoch = 0;
   private closeEpoch = 0;
+  private micOwner?: AbortController;
+  private gateEpoch = 0;
+  private tail?: { epoch: number; finish(): void };
   muted = true;
   private analysers: { mic?: AnalyserNode; play?: AnalyserNode } = {};
   private buf?: Float32Array<ArrayBuffer>;
@@ -37,40 +40,90 @@ export class AudioEngine {
     this.raf = requestAnimationFrame(this.pump); // the browser pauses rAF while the window is hidden
   };
 
-  async startMic(onChunk: (pcmBase64: string) => void, signal?: AbortSignal) {
+  async startMic(onChunk: (pcmBase64: string) => void, signal?: AbortSignal, onFailure?: (message: string) => void) {
+    this.stopMic();
+    const owner = this.micOwner = new AbortController();
+    const scope = signal ? AbortSignal.any([signal, owner.signal]) : owner.signal;
     const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
     stream.getAudioTracks().forEach((track) => { track.enabled = false; });
     let context: AudioContext | undefined;
+    let node: AudioWorkletNode | undefined;
+    let disposed = false;
+    const dispose = () => {
+      if (disposed) return;
+      disposed = true;
+      scope.removeEventListener("abort", dispose);
+      if (node) { node.port.onmessage = null; node.onprocessorerror = null; }
+      stream.getTracks().forEach((track) => { track.removeEventListener?.("ended", ended); track.stop(); });
+      void context?.close().catch(() => {});
+      if (this.micOwner === owner) {
+        this.micOwner = undefined;
+        this.mic = undefined;
+        this.analysers.mic = undefined;
+        this.muted = true;
+        this.tail?.finish();
+        emitLevel("mic", 0);
+      }
+    };
+    const fail = (message: string) => { if (!disposed) { owner.abort(); onFailure?.(message); } };
+    const ended = () => fail("Microphone disconnected. Reconnect it and start Voice again.");
+    scope.addEventListener("abort", dispose, { once: true });
+    let rejectCancelled: (reason?: unknown) => void;
+    const cancelled = new Promise<never>((_, reject) => { rejectCancelled = reject; });
+    const rejectAbort = () => rejectCancelled(scope.reason);
+    scope.addEventListener("abort", rejectAbort, { once: true });
     try {
-      signal?.throwIfAborted();
+      scope.throwIfAborted();
+      const tracks = stream.getAudioTracks();
+      if (!tracks.length || tracks.every(track => track.readyState === "ended")) throw new Error("Microphone disconnected");
+      for (const track of tracks) track.addEventListener?.("ended", ended, { once: true });
       const ctx = context = new AudioContext();
-      await ctx.audioWorklet.addModule("/capture-worklet.js");
-      signal?.throwIfAborted();
-      const node = new AudioWorkletNode(ctx, "capture");
-      node.port.onmessage = (e: MessageEvent<Float32Array>) => {
-        if (this.muted || signal?.aborted) return;
-        onChunk(bytesToBase64(int16ToBytes(floatToInt16(resample(e.data, ctx.sampleRate, 16000)))));
+      await Promise.race([ctx.audioWorklet.addModule("/capture-worklet.js"), cancelled]);
+      if (ctx.state === "suspended") await Promise.race([ctx.resume(), cancelled]);
+      scope.throwIfAborted();
+      if (ctx.state !== "running") throw new Error("Microphone audio could not start");
+      const current = node = new AudioWorkletNode(ctx, "capture");
+      current.onprocessorerror = () => fail("Microphone audio processing stopped. Start Voice again.");
+      current.port.onmessage = ({ data }: MessageEvent<{ epoch: number; pcm: Float32Array; final?: boolean }>) => {
+        if (this.mic?.node !== current || scope.aborted || data.epoch !== this.gateEpoch || (this.muted && this.tail?.epoch !== data.epoch)) return;
+        if (data.pcm.length) onChunk(bytesToBase64(int16ToBytes(floatToInt16(resample(data.pcm, ctx.sampleRate, 16000)))));
+        if (data.final) this.tail?.finish();
       };
       const srcNode = ctx.createMediaStreamSource(stream);
-      srcNode.connect(node);
+      srcNode.connect(current);
       this.tap("mic", ctx, srcNode);
-      this.mic = { ctx, stream, node };
-      this.setOpen(!this.muted);
+      this.mic = { ctx, stream, node: current };
+      if (!this.muted) { this.muted = true; this.setOpen(true); }
     } catch (error) {
-      stream.getTracks().forEach((track) => track.stop());
-      await context?.close().catch(() => {});
+      dispose();
       throw error;
+    } finally {
+      scope.removeEventListener("abort", rejectAbort);
     }
   }
   /** Gate captured audio: stops forwarding chunks and disables the track so the OS mic indicator reflects it. */
-  setOpen(open: boolean) {
+  setOpen(open: boolean, flushTail = false): Promise<void> {
+    if (open === !this.muted) return Promise.resolve();
     this.muted = !open;
     this.mic?.stream.getAudioTracks().forEach((t) => { t.enabled = open; });
+    const port = this.mic?.node.port;
+    if (open) {
+      this.tail?.finish();
+      port?.postMessage({ type: "open", epoch: ++this.gateEpoch });
+    } else if (flushTail && port) {
+      return new Promise(resolve => {
+        const finish = () => { clearTimeout(timer); this.tail = undefined; resolve(); };
+        const timer = setTimeout(finish, 150);
+        this.tail = { epoch: this.gateEpoch, finish };
+        port.postMessage({ type: "flush", epoch: this.gateEpoch });
+      });
+    } else port?.postMessage({ type: "discard", epoch: this.gateEpoch });
+    return Promise.resolve();
   }
   stopMic() {
-    this.mic?.stream.getTracks().forEach((t) => t.stop());
-    void this.mic?.ctx.close().catch(() => {});
-    this.mic = undefined; this.analysers.mic = undefined; emitLevel("mic", 0);
+    this.muted = true;
+    this.tail?.finish();
+    this.micOwner?.abort();
   }
   private async ensurePlayback() {
     if (this.play) return this.play;
@@ -97,10 +150,14 @@ export class AudioEngine {
   async enqueue(pcmBase64: string) {
     const epoch = this.playEpoch;
     const p = await this.ensurePlayback();
-    if (!p || epoch !== this.playEpoch) return;
+    if (!p || epoch !== this.playEpoch) return false;
     if (p.ctx.state === "suspended") await p.ctx.resume();
-    if (epoch !== this.playEpoch) return;
-    p.node.port.postMessage(int16ToFloat(bytesToInt16(base64ToBytes(pcmBase64))));
+    if (epoch !== this.playEpoch) return false;
+    if (p.ctx.state !== "running") throw new Error("Playback could not start");
+    const bytes = base64ToBytes(pcmBase64);
+    if (!bytes.length || bytes.length % 2) throw new Error("Invalid playback audio");
+    p.node.port.postMessage(int16ToFloat(bytesToInt16(bytes)));
+    return true;
   }
   flush() { this.playEpoch++; this.play?.node.port.postMessage("flush"); }
   close() {

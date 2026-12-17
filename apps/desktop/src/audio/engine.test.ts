@@ -1,5 +1,8 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { AudioEngine } from "./engine.js";
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
+import { voiceDisconnectNotice } from "../../shared/liveAvailability.js";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -37,7 +40,104 @@ it("starts one playback context for concurrent chunks and discards a flushed bac
   load();
   await Promise.all([one, two]);
   expect(postMessage).not.toHaveBeenCalled();
-  await engine.enqueue("AAA=");
+  expect(await engine.enqueue("AAA=")).toBe(true);
   expect(postMessage).toHaveBeenCalledOnce();
   engine.close();
+});
+
+function fakeCapture(worklet = Promise.resolve()) {
+  const track = Object.assign(new EventTarget(), { enabled: true, stop: vi.fn() });
+  const stream = { getAudioTracks: () => [track], getTracks: () => [track] };
+  const close = vi.fn(async () => {});
+  const ctx = vi.fn(function () { return { state: "running", sampleRate: 16000,
+    audioWorklet: { addModule: () => worklet }, close, createAnalyser: () => ({}),
+    createMediaStreamSource: () => ({ connect() {} }) }; });
+  const postMessage = vi.fn();
+  const port: { postMessage: typeof postMessage; onmessage?: ((e: any) => void) | null } = { postMessage };
+  const node = { port, onprocessorerror: null as (() => void) | null };
+  vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: async () => stream } });
+  vi.stubGlobal("AudioContext", ctx);
+  vi.stubGlobal("AudioWorkletNode", function () { return node; });
+  return { track, ctx, close, port, node };
+}
+
+it("V01 releases the locally acquired stream even if worklet startup never settles", async () => {
+  const f = fakeCapture(new Promise(() => {}));
+  const abort = new AbortController();
+  const pending = new AudioEngine().startMic(vi.fn(), abort.signal);
+  await vi.waitFor(() => expect(f.ctx).toHaveBeenCalledOnce());
+  abort.abort();
+  await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+  expect(f.track.stop).toHaveBeenCalledOnce();
+  expect(f.close).toHaveBeenCalledOnce();
+});
+
+it.each(["ended", "processor"])("V03/V04 tears down and reports the current %s failure once", async type => {
+  const f = fakeCapture();
+  const engine = new AudioEngine();
+  const failure = vi.fn();
+  await engine.startMic(vi.fn(), undefined, failure);
+  if (type === "ended") f.track.dispatchEvent(new Event("ended"));
+  else f.node.onprocessorerror?.();
+  engine.close();
+  expect(failure).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(type === "ended" ? /disconnected/ : /processing stopped/));
+  expect(f.track.stop).toHaveBeenCalledOnce();
+  expect(f.port.onmessage).toBeNull();
+});
+
+it("V05/V06 flushes current worklet tail only on release, and discards canceled/old samples", () => {
+  let Capture: any;
+  const messages: any[] = [];
+  runInNewContext(readFileSync(new URL("../../public/capture-worklet.js", import.meta.url), "utf8"), {
+    sampleRate: 16000, AudioWorkletProcessor: class { port = { postMessage: (p: unknown) => messages.push(p) }; },
+    registerProcessor: (_name: string, type: unknown) => { Capture = type; },
+  });
+  const w = new Capture();
+  const command = (type: string, epoch: number) => w.port.onmessage({ data: { type, epoch } });
+  command("open", 1);
+  w.process([[Float32Array.of(0.1, 0.2)]]);
+  command("discard", 1);
+  command("open", 2);
+  command("flush", 1);
+  w.process([[Float32Array.of(0.5, 0.75)]]);
+  command("flush", 2);
+  expect(messages).toHaveLength(1);
+  expect(messages[0]).toMatchObject({ epoch: 2, final: true });
+  expect(Array.from(messages[0].pcm)).toEqual([0.5, 0.75]);
+});
+
+it("V05/V06 forwards only the owned partial before resolving end, ignoring later old frames", async () => {
+  const f = fakeCapture();
+  const engine = new AudioEngine();
+  const send = vi.fn();
+  await engine.startMic(send);
+  await engine.setOpen(true);
+  const epoch = (f.port.postMessage.mock.calls[0][0] as any).epoch;
+  const finish = engine.setOpen(false, true);
+  f.port.onmessage?.({ data: { epoch, pcm: Float32Array.of(0.5), final: true } });
+  await finish;
+  await engine.setOpen(true);
+  f.port.onmessage?.({ data: { epoch, pcm: Float32Array.of(0.75) } });
+  expect(send).toHaveBeenCalledOnce();
+  engine.close();
+});
+
+it("V08 does not admit a playback chunk if the audio context fails to resume", async () => {
+  const postMessage = vi.fn();
+  vi.stubGlobal("AudioContext", function () {
+    return { audioWorklet: { addModule: async () => {} }, destination: {}, state: "suspended",
+      createAnalyser: () => ({}), close: async () => {}, resume: async () => { throw new Error("fixture output unavailable"); } };
+  });
+  vi.stubGlobal("AudioWorkletNode", function () { return { port: { postMessage }, connect() {} }; });
+  const engine = new AudioEngine();
+  await expect(engine.enqueue("AAA=")).rejects.toThrow("fixture output unavailable");
+  expect(postMessage).not.toHaveBeenCalled();
+  engine.close();
+});
+
+it("V10 shows allowlisted recovery and never reflects arbitrary close text", () => {
+  expect(voiceDisconnectNotice("models_auth")).toMatch(/Sign in again/);
+  expect(voiceDisconnectNotice("models_quota")).toMatch(/quota/);
+  expect(voiceDisconnectNotice("network")).toMatch(/Check your internet/);
+  expect(voiceDisconnectNotice("untrusted fixture message")).not.toMatch(/fixture/);
 });
