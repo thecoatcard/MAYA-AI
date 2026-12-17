@@ -70,6 +70,58 @@ describe("fallbackPool", () => {
     expect(e).toBeInstanceOf(ModelsUnavailableError);
     expect(t).toBe(0);
   });
+  it("bounds sequential attempts even when the last provider ignores cancellation", async () => {
+    vi.useFakeTimers();
+    try {
+      const one = vi.fn(() => new Promise<Message>((_resolve, reject) => {
+        setTimeout(() => reject(Object.assign(new Error("network"), { status: 500 })), 40);
+      }));
+      let lastSignal: AbortSignal | undefined;
+      const two = vi.fn((r: GenerateRequest) => { lastSignal = r.signal; return new Promise<Message>(() => {}); });
+      const three = vi.fn(ok("too late").generate);
+      const pool = fallbackPool([
+        slot("a", "a", "a", { generate: one }), slot("b", "b", "b", { generate: two }), slot("c", "c", "c", { generate: three }),
+      ], { maxTotalMs: 60, attemptTimeoutMs: 100 });
+      const pending = pool.generate(req).catch(e => e);
+      await vi.advanceTimersByTimeAsync(60);
+      expect(await pending).toBeInstanceOf(ModelsUnavailableError);
+      expect(two).toHaveBeenCalledOnce();
+      expect(lastSignal?.aborted).toBe(true);
+      expect(three).not.toHaveBeenCalled();
+      expect(pool.stats().fallbacks).toBe(1);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("bounds a continuously active stream, resets partial output and fences late provider deltas", async () => {
+    vi.useFakeTimers();
+    try {
+      let late!: () => void;
+      const provider = { ...ok("unused"), stream: vi.fn((_request: GenerateRequest, delta: (d: {type: "text"; text: string}) => void) => {
+        late = () => delta({ type: "text", text: "late" });
+        delta({ type: "text", text: "first" });
+        setTimeout(() => delta({ type: "text", text: "second" }), 20);
+        return new Promise<Message>(() => {});
+      }) };
+      const pool = fallbackPool([slot("one", "one", "one", provider)], { maxTotalMs: 35, attemptTimeoutMs: 25 });
+      const onDelta = vi.fn();
+      const pending = pool.stream!(req, onDelta).catch(e => e);
+      await vi.advanceTimersByTimeAsync(35);
+      expect(await pending).toBeInstanceOf(ModelsUnavailableError);
+      late();
+      expect(onDelta.mock.calls).toEqual([[{type: "text", text: "first"}], [{type: "text", text: "second"}], [{type: "reset"}]]);
+      expect(pool.stats().fallbacks).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("does not let an ignored cooldown sleep hide the caller's cancellation", async () => {
+    const ac = new AbortController();
+    const stop = new Error("fixture cancelled");
+    const sleep = vi.fn(() => { ac.abort(stop); return new Promise<void>(() => {}); });
+    const pool = fallbackPool([slot("one", "one", "one", err(500))], { sleep });
+    await expect(pool.generate({ ...req, signal: ac.signal })).rejects.toBe(stop);
+    expect(sleep).toHaveBeenCalledOnce();
+  });
+
   it("strips provider-native payloads when replaying on a different model", async () => {
     let seen: any;
     const spy = { generate: async (r: any) => { seen = r.messages; return { role: "model" as const, parts: [] }; } };

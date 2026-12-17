@@ -26,6 +26,43 @@ describe("AiMagic app-session Text Chat", () => {
     expect(delta.mock.calls).toEqual([[{ type: "text", text: "He" }], [{ type: "text", text: "llo" }]]);
   });
 
+  it("returns at DONE despite an open source and ignores trailing text and usage in the same chunk", async () => {
+    const cancel = vi.fn(() => new Promise<void>(() => {}));
+    const bytes = new TextEncoder().encode(chunk("kept") + 'data: {"usageMetadata":{"promptTokenCount":7}}\n\ndata: [DONE]\n\n' + chunk("ignored", "STOP") + 'data: {"usageMetadata":{"promptTokenCount":999}}\n\n');
+    const body = new ReadableStream({ start(c) { c.enqueue(bytes); }, cancel });
+    const fetchImpl = vi.fn<typeof fetch>(async () => new Response(body));
+    const seen = vi.fn();
+    const result = await aimagicModel({ token, baseUrl, fetchImpl }).stream!(req, seen);
+    expect(result).toMatchObject({ parts: [{ type: "text", text: "kept" }], usage: { inputTokens: 7 } });
+    expect(result.finishReason).toBeUndefined();
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(body.locked).toBe(false);
+    expect(seen.mock.calls).toEqual([[{ type: "text", text: "kept" }]]);
+  });
+
+  it("assembles multiline SSE data with UTF-8 and CR/LF boundaries split across reads", async () => {
+    const wire = 'event: message\r\ndata: {"candidates": [\r\ndata: {"content":{"parts":[{"text":"café"}]},"finishReason":"STOP"}],\r\ndata: "usageMetadata":{"candidatesTokenCount":2}}\r\n\r\n';
+    const bytes = new TextEncoder().encode(wire);
+    const body = new ReadableStream({ start(c) { for (const byte of bytes) c.enqueue(Uint8Array.of(byte)); c.close(); } });
+    const fetchImpl = vi.fn<typeof fetch>(async () => new Response(body));
+    const result = await aimagicModel({ token, baseUrl, fetchImpl }).stream!(req, vi.fn());
+    expect(result).toMatchObject({ finishReason: "STOP", parts: [{ type: "text", text: "café" }], usage: { outputTokens: 2 } });
+  });
+
+  it("cancels an idle reader promptly and preserves caller reason", async () => {
+    const controller = new AbortController();
+    const stop = new Error("fixture cancel");
+    const cancel = vi.fn();
+    const body = new ReadableStream({ cancel });
+    const fetchImpl = vi.fn<typeof fetch>(async () => new Response(body));
+    const pending = aimagicModel({ token, baseUrl, fetchImpl }).stream!({ ...req, signal: controller.signal }, vi.fn());
+    while (!body.locked) await Promise.resolve();
+    controller.abort(stop);
+    await expect(pending).rejects.toBe(stop);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(body.locked).toBe(false);
+  });
+
   it("rejects clean EOF without a terminal frame, while preserving backend error codes", async () => {
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(sse(chunk("Incomplete")))
       .mockResolvedValueOnce(sse('data: {"error":"Stream interrupted","code":"STREAM_IDLE_TIMEOUT"}\n\n'));
