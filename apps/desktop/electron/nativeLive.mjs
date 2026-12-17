@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { gatewayFetch, normalizeBaseUrl } from "@coatcard/models/gateway-policy";
+import { boundedNativeLiveBuildVersion } from "../shared/nativeLiveBuildVersion.mjs";
 
 export const LIVE_RECOVERY_DISCLOSURE = "The previous Live Voice renewal could not be confirmed. Continuing requests a new enrollment for this account on this device. This can sign out another Coatcard installation. Coatcard will not retry the previous credential.";
 export const LIVE_DISCLOSURE = "Enabling voice on this device may sign out another Coatcard installation.";
@@ -84,6 +85,7 @@ export function nativeLiveVault({ file, safeStorage }) {
 
 /** Only Electron main owns native registration, refresh tokens, and consent. Never return credentials to renderer. */
 export function nativeLiveController({ auth, vault, confirm, deliver, platform, version, fetch, now = Date.now }) {
+  const appVersion = boundedNativeLiveBuildVersion(version);
   let tail = Promise.resolve();
   let epoch = 0;
   let captureEpoch = 0;
@@ -367,7 +369,10 @@ export function nativeLiveController({ auth, vault, confirm, deliver, platform, 
         if (!same(session)) return { ok: false, error: SIGN_IN };
         if (status === "denied") return { ok: false, reason: "account-denied", error: ACCOUNT_DENIED };
         if (status !== "ready") return { ok: false, error: status === "revoked" ? REVOKED : UNAVAILABLE };
-        await deliver({ installationId: device.installationId, accessToken: device.accessToken });
+        await deliver({
+          installationId: device.installationId, accessToken: device.accessToken,
+          ...(appVersion ? { appVersion } : {}),
+        });
         if (cancelled() || !same(session)) {
           await deliver(null);
           return cancelled() ? stopped : { ok: false, error: SIGN_IN };

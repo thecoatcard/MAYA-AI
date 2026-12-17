@@ -3,6 +3,7 @@ import { registerSecret } from "@coatcard/core";
 import { gatewayFetch, normalizeBaseUrl } from "@coatcard/models/gateway-policy";
 import type { VoiceAudioEndReceipt, VoiceEventsLike, VoiceSessionLike } from "./rpc.js";
 import { LiveStartFailure, LIVE_STOP_SETTLE_MS, voiceDisconnectNotice, type LiveCloseCause } from "../shared/liveAvailability.js";
+import { boundedNativeLiveBuildVersion } from "../shared/nativeLiveBuildVersion.mjs";
 
 const CONNECT_PATH = "/v1/ai/live/connect";
 const SESSION_PATH = "/v1/ai/live/sessions";
@@ -27,6 +28,7 @@ const socketCauses = new Map<number, LiveCloseCause>([
 export interface CoatcardLiveIdentity {
   installationId: string;
   accessToken: string;
+  appVersion?: string;
 }
 
 type Socket = Pick<WebSocket, "addEventListener" | "close" | "send" | "protocol" | "readyState" | "binaryType" | "bufferedAmount">;
@@ -95,11 +97,15 @@ export async function startCoatcardLive(o: LiveGatewayOptions): Promise<VoiceSes
   const origin = normalizeBaseUrl(o.baseUrl);
   const installation = o.identity.installationId;
   const originalBearer = o.identity.accessToken;
+  const appVersion = boundedNativeLiveBuildVersion(o.identity.appVersion);
   const startSignal = AbortSignal.any([o.signal, AbortSignal.timeout(MAX_WAIT)]);
   startSignal.throwIfAborted();
   const res = await gatewayFetch(origin, SESSION_PATH, {
     method: "POST",
-    headers: { Authorization: "Bearer " + originalBearer, "Content-Type": "application/json", "Idempotency-Key": randomUUID() },
+    headers: {
+      Authorization: "Bearer " + originalBearer, "Content-Type": "application/json", "Idempotency-Key": randomUUID(),
+      ...(appVersion ? { "X-Coatcard-App-Version": appVersion } : {}),
+    },
     body: JSON.stringify({ operation: "coatcard_live", model: "live_voice", tools: chat ? ["maya_chat"] : [] }),
     signal: startSignal,
   }, o.fetch);

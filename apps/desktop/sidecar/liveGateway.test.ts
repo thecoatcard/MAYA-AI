@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
 import { canUseCoatcardLive, startCoatcardLive } from "./liveGateway.js";
+import { boundedNativeLiveBuildVersion } from "../shared/nativeLiveBuildVersion.mjs";
 
 class SocketFixture extends EventTarget {
   protocol = "aimagic-live.v1";
@@ -28,6 +31,59 @@ const setup = () => {
 };
 
 describe("Coatcard native Live client", () => {
+  it("keeps build metadata on the private one-shot identity and ignores renderer spoofing", async () => {
+    const server = readFileSync(new URL("./server.ts",import.meta.url),"utf8");
+    const start=server.indexOf('if (m.method === "voice.identity")');
+    const end=server.indexOf('if (m.method === "secrets.apply")',start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const branch="(async () => { "+server.slice(start,end)+" })()";
+    const run = async (id: unknown, appVersion: unknown) => {
+      const context = {m:{method:"voice.identity",id,params:{identity:{...identity,appVersion}}},
+        boundedNativeLiveBuildVersion,nextVoiceIdentity:undefined,registerSecret:vi.fn(),out:vi.fn()};
+      await runInNewContext(branch,context);
+      return context;
+    };
+    const renderer = await run(1,"9.0.0");
+    expect(renderer.out).toHaveBeenCalledWith({id:1,error:"forbidden"});
+    expect(renderer.nextVoiceIdentity).toBeUndefined();
+    const main = await run("m:1","2.0.0-alpha.1+sha");
+    expect(main.nextVoiceIdentity).toMatchObject({...identity, appVersion:"2.0.0-alpha.1+sha", validUntil:expect.any(Number)});
+    const invalid = await run("m:2"," 2.0.0 ");
+    expect(invalid.nextVoiceIdentity).toMatchObject(identity);
+    expect(invalid.nextVoiceIdentity).not.toHaveProperty("appVersion");
+  });
+
+  it("sends version on admission only, not status, cancellation or the socket", async () => {
+    const s=setup();
+    const withVersion={...s.args,identity:{...identity,appVersion:"1.2.3-rc.1+test"}};
+    s.fetch.mockResolvedValueOnce(Response.json({product:"coatcard",capabilities:{live:true}}));
+    expect(await canUseCoatcardLive(withVersion)).toBe(true);
+    const opening=startCoatcardLive(withVersion);
+    const rejected=expect(opening).rejects.toThrow("fixture stopped");
+    await vi.waitFor(()=>expect(s.socket).toHaveBeenCalledOnce());
+    s.cancel.abort(Error("fixture stopped"));
+    await rejected;
+    await vi.waitFor(()=>expect(s.fetch).toHaveBeenCalledTimes(3));
+    expect(s.fetch.mock.calls.map(([url,init])=>[url,new Headers(init?.headers).get("X-Coatcard-App-Version")])).toEqual([
+      [site+"/v1/ai/status",null],
+      [site+"/v1/ai/live/sessions","1.2.3-rc.1+test"],
+      [site+"/v1/ai/live/sessions/"+ticket.session_id,null],
+    ]);
+    expect(s.socket).toHaveBeenCalledWith("wss://aimagicbackend.onrender.com/v1/ai/live/connect",["aimagic-live.v1","ticket."+ticket.ticket]);
+  });
+
+  it.each([undefined,"1.2","1.2.3\n","0.02.0","1.2.3+"+"x".repeat(59),"1.2.3+révision"])(
+    "omits absent or invalid optional version without retrying admission (%s)",async appVersion=>{
+      const s=setup();
+      s.fetch.mockResolvedValueOnce(Response.json({}, {status:503}));
+      await expect(startCoatcardLive({...s.args,identity:{...identity,appVersion}})).rejects.toThrow();
+      expect(s.fetch).toHaveBeenCalledOnce();
+      const headers = new Headers(s.fetch.mock.calls[0][1]?.headers);
+      expect(headers.has("X-Coatcard-App-Version")).toBe(false);
+      expect(headers.get("authorization")).toBe("Bearer "+identity.accessToken);
+    },
+  );
   it.each([
     [401, {}, "auth_expired"],
     [403, {}, "not_enabled"],

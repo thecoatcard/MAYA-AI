@@ -16,7 +16,7 @@ const saved = { account: email, installationId: registration.installation_id, ac
 const response = (body: object, status = 200) => Response.json(body, { status });
 
 type SavedDevice = typeof saved & { refreshExpiresAt?: number };
-function setup(existing: SavedDevice | null = null, clock = () => now) {
+function setup(existing: SavedDevice | null = null, clock = () => now, version = "0.2.0") {
   let data = existing;
   const auth = vi.fn(() => ({ AIMAGIC_TOKEN: token, AIMAGIC_BASE_URL: origin }));
   const vault = {
@@ -28,11 +28,29 @@ function setup(existing: SavedDevice | null = null, clock = () => now) {
   const confirm = vi.fn(async (_message: string) => true);
   const deliver = vi.fn(async (_identity: unknown) => {});
   const fetch = vi.fn<typeof globalThis.fetch>();
-  const live = nativeLiveController({ auth, vault, confirm, deliver, fetch, platform: "windows", version: "0.2.0", now: clock });
+  const live = nativeLiveController({ auth, vault, confirm, deliver, fetch, platform: "windows", version, now: clock });
   return { auth, vault, confirm, deliver, fetch, live };
 }
 
 describe("explicit Coatcard Live enrollment", () => {
+  it("hands the running Electron version to the sidecar, not a previously enrolled version", async () => {
+    const local = {...saved, appVersion:"1.0.0"};
+    const s = setup(local,()=>now,"2.9.0-rc.1+build");
+    s.fetch.mockResolvedValueOnce(response({email})).mockResolvedValueOnce(response({product:"coatcard",capabilities:{live:true}}));
+    expect(await s.live.prepare()).toEqual({ok:true});
+    expect(s.deliver).toHaveBeenCalledExactlyOnceWith({
+      installationId:saved.installationId,accessToken:access,appVersion:"2.9.0-rc.1+build",
+    });
+    expect(s.fetch.mock.calls.every(([,init])=>!new Headers(init?.headers).has("X-Coatcard-App-Version"))).toBe(true);
+    expect(s.vault.save).not.toHaveBeenCalled();
+  });
+
+  it("keeps native authorization intact when the running version cannot be safely sent", async () => {
+    const s = setup(saved,()=>now,"unstructured private fixture");
+    s.fetch.mockResolvedValueOnce(response({email})).mockResolvedValueOnce(response({product:"coatcard",capabilities:{live:true}}));
+    expect(await s.live.prepare()).toEqual({ok:true});
+    expect(s.deliver).toHaveBeenCalledExactlyOnceWith({installationId:saved.installationId,accessToken:access});
+  });
   it("reports unreadable local data without modifying the original encrypted bytes or trying enrollment", async () => {
     const dir = await mkdtemp(join(tmpdir(), "coatcard-live-unreadable-"));
     try {
@@ -286,7 +304,7 @@ describe("explicit Coatcard Live enrollment", () => {
     expect(await s.live.prepare()).toMatchObject({ ok: false });
     expect(s.deliver).not.toHaveBeenCalled();
     expect(await s.live.prepare()).toEqual({ ok: true });
-    expect(s.deliver).toHaveBeenCalledExactlyOnceWith({ installationId: saved.installationId, accessToken: access });
+    expect(s.deliver).toHaveBeenCalledExactlyOnceWith({ installationId: saved.installationId, accessToken: access, appVersion: "0.2.0" });
     expect(s.fetch.mock.calls[3][1]?.headers).toMatchObject({ Authorization: "Bearer " + access });
     expect(s.confirm).not.toHaveBeenCalled();
     expect(s.vault.save).not.toHaveBeenCalled();
@@ -398,7 +416,7 @@ describe("explicit Coatcard Live enrollment", () => {
     s.fetch.mockResolvedValueOnce(response({email}))
       .mockResolvedValueOnce(response({product:"coatcard",capabilities:{live:true}}));
     expect(await s.live.prepare()).toEqual({ok:true});
-    expect(s.deliver.mock.calls).toEqual([[null],[{installationId:saved.installationId,accessToken:replacement.access_token}]]);
+    expect(s.deliver.mock.calls).toEqual([[null],[{installationId:saved.installationId,accessToken:replacement.access_token,appVersion:"0.2.0"}]]);
     expect(s.fetch.mock.calls.filter(([,init])=>init?.method==="POST")).toHaveLength(1);
   });
 

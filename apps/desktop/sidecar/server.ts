@@ -24,6 +24,7 @@ import type { SpeechAudio } from "@coatcard/voice";
 import { unavailableDesktopLive } from "../shared/liveAvailability.js";
 import { desktopDotenvPaths } from "../shared/packagedRuntime.mjs";
 import { startCoatcardLive, type CoatcardLiveIdentity } from "./liveGateway.js";
+import { boundedNativeLiveBuildVersion } from "../shared/nativeLiveBuildVersion.mjs";
 
 for (const f of desktopDotenvPaths(process.env)) {
   if (existsSync(f)) {
@@ -151,7 +152,11 @@ rl.on("line", async (line) => {
     } else if (typeof identity?.installationId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(identity.installationId) &&
         typeof identity?.accessToken === "string" && /^[A-Za-z0-9._~-]{16,8192}$/.test(identity.accessToken)) {
       registerSecret(identity.accessToken);
-      nextVoiceIdentity = { installationId: identity.installationId, accessToken: identity.accessToken, validUntil: Date.now() + 45_000 };
+      const appVersion = boundedNativeLiveBuildVersion(identity.appVersion);
+      nextVoiceIdentity = {
+        installationId: identity.installationId, accessToken: identity.accessToken, validUntil: Date.now() + 45_000,
+        ...(appVersion ? { appVersion } : {}),
+      };
     } else return out({ id: m.id, error: "invalid voice authorization" });
     return out({ id: m.id, result: { ok: true } });
   }
