@@ -31,6 +31,23 @@ describe("agent delivery, accounting and parallel history", () => {
     if (streaming) expect(onDelta.mock.calls.at(-1)).toEqual([{ type: "reset" }]);
   });
 
+  it("TX19 forwards observed stream interruption separately and ignores callbacks after the attempt settled", async () => {
+    const onUsage = vi.fn();
+    let late: ((usage: { inputTokens: number }) => void) | undefined;
+    const stream = vi.fn<NonNullable<ModelProvider["stream"]>>(async (req, delta) => {
+      late = req.onInterruptedUsage;
+      delta({ type: "text", text: "incomplete" });
+      late?.({ inputTokens: 11 });
+      throw new Error("fixture connection loss");
+    });
+    const a = new Agent({ ...settings({ stream, generate: async () => msg("unused") }), onDelta: vi.fn(), onUsage });
+    await expect(a.send("fixture")).rejects.toThrow("fixture connection loss");
+    late?.({ inputTokens: 900 });
+    expect(onUsage).toHaveBeenCalledExactlyOnceWith({ inputTokens: 11 }, { ms: expect.any(Number), interrupted: true });
+    expect(stream).toHaveBeenCalledOnce();
+    expect(a.history.some(m => m.role === "model")).toBe(false);
+  });
+
   it("keeps the last successfully executed step when the following model call is malformed", async () => {
     const generate = vi.fn<ModelProvider["generate"]>()
       .mockResolvedValueOnce(commands(call("first", "fixture-read")))

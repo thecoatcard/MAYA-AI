@@ -1,3 +1,4 @@
+import type { Usage } from "@coatcard/core";
 import { appendChild, findSpawnParent, type ChildStep } from "../lib/extensions.js";
 
 /** Pure reducer folding `turn.start` / `step` / `turn.end` events into per-turn work logs. */
@@ -17,7 +18,7 @@ export interface Step {
 export type ApprovedBy = "mode:auto-edit" | "mode:allow-all" | "rule" | "user";
 const APPROVED = ["mode:auto-edit", "mode:allow-all", "rule", "user"];
 export type OutputTokenSource = "reported" | "estimated" | "mixed" | "unknown";
-export interface TurnStats { steps: number; turns: number; outputTokens: number; tokensPerSec: number; outputTokenSource?: OutputTokenSource }
+export interface TurnStats { steps: number; turns: number; outputTokens: number; tokensPerSec: number; outputTokenSource?: OutputTokenSource; interruptedUsage?: Usage }
 export interface Turn {
   id: string; startedAt: number; endedAt?: number; done: boolean; voice?: boolean; outcome?: TurnOutcome;
   steps: Step[]; stats?: TurnStats;
@@ -25,6 +26,16 @@ export interface Turn {
 export type TurnsState = Record<string, Turn>;
 
 const num = (v: unknown, d: number) => (typeof v === "number" && Number.isFinite(v) ? v : d);
+const readInterruptedUsage = (value: unknown): Usage | undefined => {
+  if (!value || typeof value !== "object") return undefined;
+  const raw = value as Record<string, unknown>;
+  const known: Usage = {};
+  for (const field of ["inputTokens", "outputTokens", "thoughtTokens", "cachedTokens"] as const) {
+    const count = raw[field];
+    if (typeof count === "number" && Number.isSafeInteger(count) && count >= 0) known[field] = count;
+  }
+  return Object.keys(known).length ? known : undefined;
+};
 const STATUSES = ["running", "done", "error", "denied", "unreported"];
 export const isVoiceTurn = (id: string) => id === "voice" || id.startsWith("voice:");
 
@@ -97,9 +108,11 @@ export function reduceTurns(state: TurnsState, ev: string, d: any, now = Date.no
     case "turn.end": {
       if (!cur) return state;
       const steps = cur.steps.map((s) => (s.status === "running" ? { ...s, status: "unreported" as const, endedAt: s.endedAt ?? num(d.endedAt, now) } : s));
+      const interruptedUsage = readInterruptedUsage(d.interruptedUsage);
       return { ...state, [id]: { ...cur, steps, done: true, outcome: cur.outcome ?? readOutcome(d.outcome), endedAt: cur.endedAt ?? num(d.endedAt, now), stats: {
         steps: num(d.steps, steps.length), turns: num(d.turns, 1), outputTokens: num(d.outputTokens, 0), tokensPerSec: num(d.tokensPerSec, 0),
-        ...(["reported", "estimated", "mixed", "unknown"].includes(d.outputTokenSource) ? { outputTokenSource: d.outputTokenSource } : {}) } } };
+        ...(["reported", "estimated", "mixed", "unknown"].includes(d.outputTokenSource) ? { outputTokenSource: d.outputTokenSource } : {}),
+        ...(interruptedUsage ? { interruptedUsage } : {}) } } };
     }
   }
   return state;

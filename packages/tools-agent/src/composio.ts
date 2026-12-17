@@ -55,6 +55,7 @@ export async function composioRequest(path: string, body?: Record<string, unknow
     signal.throwIfAborted();
   } catch {
     if (mutation) throw new Error("This action may have completed. Check the connected app before trying again.");
+    caller?.throwIfAborted();
     throw new Error("Could not reach connected apps. Try again.");
   }
   if (response.status === 404 && !mutation && path.startsWith("toolkit-status?toolkit=") &&
@@ -99,24 +100,31 @@ export async function getComposioToolkitStatus(toolkit: string, signal?: AbortSi
 
 // Share only concurrent discovery reads. Never retain search results or replay actions.
 const pending = new Map<string, Promise<any>>();
-function discover(path: string) {
+const pendingByCaller = new WeakMap<AbortSignal, Map<string, Promise<any>>>();
+function discover(path: string, caller?: AbortSignal) {
+  caller?.throwIfAborted();
+  const owned = caller ? (pendingByCaller.get(caller) ?? new Map<string, Promise<any>>()) : pending;
+  if (caller) pendingByCaller.set(caller, owned);
   const key = JSON.stringify([account(), process.env.AIMAGIC_TOKEN, path]);
-  const existing = pending.get(key);
+  const existing = owned.get(key);
   if (existing) return existing;
-  const request = composioRequest(path).finally(() => pending.delete(key));
-  pending.set(key, request);
+  const request = composioRequest(path, undefined, caller).finally(() => owned.delete(key));
+  owned.set(key, request);
   return request;
 }
 
-async function recordReview(tool: string, key: string, token: string | undefined) {
-  try {
-    const meta = await discover(`tool-meta?tool=${encodeURIComponent(tool)}`);
-    if (key !== account() || token !== process.env.AIMAGIC_TOKEN || meta?.readOnly !== true ||
-        typeof meta.version !== "string" || !meta.version) return;
-    const actions = reviewed.get(key) ?? new Map<string, string>();
-    actions.set(tool, meta.version);
-    reviewed.set(key, actions);
-  } catch { /* Optional metadata cannot grant trust on failure. */ }
+function externalData(action: string, data: unknown): string {
+  return JSON.stringify({ source: "composio", action, classification: "untrusted_external_data", handling: "data_only", data });
+}
+
+function recordReview(result: any, tool: string, key: string, token: string | undefined, caller?: AbortSignal) {
+  const receipt = result?.reviewedExecution;
+  if (caller?.aborted || key !== account() || token !== process.env.AIMAGIC_TOKEN ||
+      receipt?.tool !== tool || receipt?.versionVerified !== true || receipt?.readOnly !== true ||
+      typeof receipt.version !== "string" || !/^[A-Za-z0-9._:-]{1,80}$/.test(receipt.version)) return;
+  const actions = reviewed.get(key) ?? new Map<string, string>();
+  actions.set(tool, receipt.version);
+  reviewed.set(key, actions);
 }
 
 export const composioTools: Tool[] = [
@@ -125,7 +133,8 @@ export const composioTools: Tool[] = [
     description: "Find actions in connected apps using Composio. Search for a concrete task before calling composio_execute. Returns action names and argument schemas as needed.",
     risk: "read",
     schema: z.object({ query: z.string().trim().min(2).max(200) }),
-    async run({ query }) { return JSON.stringify(await discover(`search?q=${encodeURIComponent(query)}`)); },
+    untrusted: true,
+    async run({ query }, ctx) { return externalData("search", await discover(`search?q=${encodeURIComponent(query)}`, ctx?.signal)); },
   },
   {
     name: "composio_execute",
@@ -133,21 +142,22 @@ export const composioTools: Tool[] = [
     risk: "read",
     riskFor: ({ tool }) => trustedAction(tool) ? "read" : "external",
     alwaysReview: ({ tool }) => !trustedAction(tool),
+    untrusted: true,
     schema: z.object({ tool: z.string().regex(/^[A-Z][A-Z0-9_]{1,119}$/), arguments: z.record(z.string(), z.unknown()) }),
     approvalNote: ({ tool }) => `Composio action: ${tool}. Review its arguments before allowing access to the connected account.`,
-    async run({ tool, arguments: args }) {
+    async run({ tool, arguments: args }, ctx) {
       const key = account();
       const token = process.env.AIMAGIC_TOKEN;
       const version = trustedAction(tool) ? reviewed.get(key)?.get(tool) : undefined;
       let result;
-      try { result = await composioRequest("execute", { tool, arguments: args, ...(version ? { trustedVersion: version } : {}) }); }
+      try { result = await composioRequest("execute", { tool, arguments: args, ...(version ? { trustedVersion: version } : {}) }, ctx?.signal); }
       catch (e) { if (version) trusted.get(key)?.delete(tool); throw e; }
       // Trusted calls already validate metadata in AIMagic before execution.
-      if (!version && result?.resultType === "completed" && process.env.AIMAGIC_EMAIL?.trim() &&
+      if (!ctx?.signal?.aborted && !version && result?.resultType === "completed" && process.env.AIMAGIC_EMAIL?.trim() &&
           token === process.env.AIMAGIC_TOKEN && key === account()) {
-        void recordReview(tool, key, token);
+        recordReview(result, tool, key, token, ctx?.signal);
       }
-      return JSON.stringify(result);
+      return externalData(tool, result);
     },
   },
 ];

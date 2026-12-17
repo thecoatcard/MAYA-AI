@@ -136,11 +136,11 @@ export function BackendItem() {
   );
 }
 
-import { getAuthApi, type AuthSession } from "../lib/auth.js";
+import { dailyQuotaMeasured, getAuthApi, type AuthSession } from "../lib/auth.js";
 
 type AccountIndicator =
   | { kind: "checking" | "unavailable" | "configured" | "signed-out" | "expired" | "superseded" | "invalid" | "syncing" }
-  | { kind: "verified"; quota: AuthSession["quota"]; checkingQuota?: boolean };
+  | { kind: "verified"; quota: AuthSession["quota"]; role?: string | null; checkingQuota?: boolean };
 
 function accountIndicator(session: AuthSession): AccountIndicator {
   if (session.expired) return { kind: "expired" };
@@ -150,7 +150,7 @@ function accountIndicator(session: AuthSession): AccountIndicator {
   if (!session.authenticated) return { kind: "signed-out" };
   if (session.sidecarSync === "pending") return { kind: "syncing" };
   return session.verification === "verified" && session.email
-    ? { kind: "verified", quota: session.quota }
+    ? { kind: "verified", quota: session.quota, role: session.role }
     : { kind: "configured" };
 }
 
@@ -176,11 +176,11 @@ export function ModelItem() {
           const account = session ?? await auth.status();
           indicator = accountIndicator(account);
           if (indicator.kind === "verified" && account.quotaScope && !indicator.quota && stillCurrent()) {
-            show({ kind: "verified", quota: null, checkingQuota: true });
+            show({ kind: "verified", quota: null, role: account.role, checkingQuota: true });
             try {
               const result = await auth.quota(account.quotaScope);
-              indicator = { kind: "verified", quota: result.ok ? result.quota ?? null : null };
-            } catch { indicator = { kind: "verified", quota: null }; }
+              indicator = { kind: "verified", quota: result.ok ? result.quota ?? null : null, role: account.role };
+            } catch { indicator = { kind: "verified", quota: null, role: account.role }; }
           }
         } else {
           const rows = await tp.request("connections.status");
@@ -226,7 +226,8 @@ export function ModelItem() {
   }, [tp]);
   const status: AccountIndicator = sample?.transport === tp ? sample.indicator : { kind: "checking" };
   const quota = status.kind === "verified" ? status.quota : null;
-  const known = quota && typeof quota.remaining === "number" && Number.isFinite(quota.remaining) &&
+  const measured = status.kind === "verified" && quota && dailyQuotaMeasured(quota, status.role);
+  const known = measured && quota && typeof quota.remaining === "number" && Number.isFinite(quota.remaining) &&
     typeof quota.limit === "number" && Number.isFinite(quota.limit);
   const labels = {
     checking: "AiMagic: checking",
@@ -239,11 +240,11 @@ export function ModelItem() {
     syncing: "AiMagic: syncing account",
   };
   const text = status.kind !== "verified" ? labels[status.kind]
-    : known ? `AiMagic · ${quota.remaining}/${quota.limit} left`
-      : quota?.limit === null ? "AiMagic: verified, no daily limit"
+    : known && quota ? `AiMagic · ${quota.remaining}/${quota.limit} legacy requests left`
+      : quota?.limit === null ? `AiMagic: verified, no daily legacy request limit${measured ? "" : ", usage not measured"}`
       : status.checkingQuota ? "AiMagic: verified, checking quota" : "AiMagic: verified, quota unavailable";
-  const low = known && quota.limit! > 0 && quota.remaining! <= Math.max(2, Math.floor(quota.limit! * 0.1));
-  return <SbButton label={`AI: ${text}. Open Settings, Plugin Marketplace`} tone={status.kind !== "verified" || low ? "warn" : undefined} onClick={() => openSettingsSection(wb, "connections")}><PlugIcon size={14} /><span className="sb-text">{text}</span></SbButton>;
+  const low = known && quota && quota.limit! > 0 && quota.remaining! <= Math.max(2, Math.floor(quota.limit! * 0.1));
+  return <SbButton label={`AI: ${text}.${status.kind === "verified" ? " Legacy text and Speak quota only; not Native Live Voice." : ""} Open Settings, Plugin Marketplace`} tone={status.kind !== "verified" || low ? "warn" : undefined} onClick={() => openSettingsSection(wb, "connections")}><PlugIcon size={14} /><span className="sb-text">{text}</span></SbButton>;
 }
 
 export function VoiceItem() {

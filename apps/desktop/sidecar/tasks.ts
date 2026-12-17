@@ -55,7 +55,7 @@ export interface TaskAgentHandlers {
   onToolStart(name: string, args: unknown, callId: string): void;
   onToolEnd(name: string, args: unknown, info: { ok: boolean; ms: number; error?: string; denied?: boolean; approvedBy?: ApprovedBy }, callId?: string): void;
   onText(text: string): void;
-  onUsage(): void;
+  onUsage(usage?: unknown, info?: { interrupted?: true }): void;
   onOfficeArtifact(receipt: OfficeArtifactReceipt): void;
   onDelta(d: { type: "text"; text: string } | { type: "thought"; text: string } | { type: "reset" }): void;
   onTodos(todos: TaskTodo[]): void;
@@ -325,7 +325,7 @@ export class TaskManager {
             this.appendOutput(task, state, text);
             confirmedOutput = task.output;
           },
-          onUsage: () => { if (this.admitted.has(state)) hasModelReply = true; },
+          onUsage: (_usage, info) => { if (!info?.interrupted && this.admitted.has(state)) hasModelReply = true; },
           onOfficeArtifact: (receipt) => {
             if (current() && this.admitted.has(state) && expectedOffice.some(expectation => matchesOfficeOutput(expectation, receipt.path))) {
               officeReceipts.set(receipt.path, receipt);

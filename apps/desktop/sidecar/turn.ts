@@ -1,3 +1,4 @@
+import type { Usage } from "@coatcard/core";
 import { redactSecrets } from "@coatcard/tools-fs";
 import { summarizeArgs } from "./activity.js";
 
@@ -52,6 +53,7 @@ export class TurnTracker {
   private replyChars = 0;
   private cachedTokens: number | undefined;
   private ttftMs: number | undefined;
+  private interruptedUsage: Usage = {};
   private lastMark: number;
   private ended = false;
   private stopRequested = false;
@@ -127,6 +129,17 @@ export class TurnTracker {
     return s;
   }
 
+  /** Counters actually observed before a stream failed; never a completed reply or timing sample. */
+  recordInterruptedUsage(usage: Usage) {
+    if (this.ended) return;
+    for (const field of ["inputTokens", "outputTokens", "thoughtTokens", "cachedTokens"] as const) {
+      const value = usage[field];
+      if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) continue;
+      const next = (this.interruptedUsage[field] ?? 0) + value;
+      if (Number.isSafeInteger(next)) this.interruptedUsage[field] = next;
+    }
+  }
+
   /** One model reply finished. */
   usage(u: { outputTokens?: number; thoughtTokens?: number; cachedTokens?: number }, ms: number, ttftMs?: number) {
     if (this.ttftMs === undefined && typeof ttftMs === "number") this.ttftMs = Math.max(0, Math.round(ttftMs));
@@ -159,15 +172,17 @@ export class TurnTracker {
     this.ended = true;
     const endedAt = this.now();
     // Partial text has no matching completed model window and cannot contribute to a rate.
-    const partial = this.replyChars > 0;
+    const hasInterruptedUsage = Object.keys(this.interruptedUsage).length > 0;
+    const partialChars = outcome !== "completed" && hasInterruptedUsage ? 0 : this.replyChars;
+    const partial = partialChars > 0;
     const estimated = this.hasEstimate || partial;
     const outputTokenSource = this.hasUnknown ? "unknown"
       : this.hasReported ? estimated ? "mixed" : "reported" : estimated ? "estimated" : "unknown";
-    const outputTokens = this.outTokens + Math.ceil(this.replyChars / 4);
+    const outputTokens = this.outTokens + Math.ceil(partialChars / 4);
     const secs = this.modelMs / 1000;
     const tokensPerSec = outcome === "completed" && outputTokenSource === "reported" && !this.hasUntimedReply && secs > 0
       ? Math.round((outputTokens / secs) * 10) / 10 : 0;
-    this.emit("turn.end", { turnId: this.id, ...(this.sessionId ? { sessionId: this.sessionId } : {}), outcome, endedAt, steps: this.steps.size, turns: this.turns, outputTokens, outputTokenSource, tokensPerSec, ...(this.ttftMs !== undefined ? { ttftMs: this.ttftMs } : {}), ...(this.cachedTokens !== undefined ? { cachedTokens: this.cachedTokens } : {}) });
+    this.emit("turn.end", { turnId: this.id, ...(this.sessionId ? { sessionId: this.sessionId } : {}), outcome, endedAt, steps: this.steps.size, turns: this.turns, outputTokens, outputTokenSource, tokensPerSec, ...(this.ttftMs !== undefined ? { ttftMs: this.ttftMs } : {}), ...(this.cachedTokens !== undefined ? { cachedTokens: this.cachedTokens } : {}), ...(hasInterruptedUsage ? { interruptedUsage: { ...this.interruptedUsage } } : {}) });
   }
 }
 

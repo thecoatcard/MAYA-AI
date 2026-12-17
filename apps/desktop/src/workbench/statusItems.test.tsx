@@ -17,7 +17,7 @@ vi.mock("react", async (original) => ({
 }));
 vi.mock("../hooks/useTransport.js", () => ({ useTransport: () => mock.transport }));
 vi.mock("./useWorkbench.js", () => ({ useWorkbench: () => ({}) }));
-vi.mock("../lib/auth.js", () => ({ getAuthApi: () => mock.bridge ? {
+vi.mock("../lib/auth.js", async original => ({ ...await original<typeof import("../lib/auth.js")>(), getAuthApi: () => mock.bridge ? {
   status: mock.status, quota: mock.quota,
   onSessionChanged: (cb: (s: AuthSession) => void) => { mock.session = cb; return () => { mock.session = undefined; }; },
 } : null }));
@@ -49,6 +49,17 @@ beforeEach(() => {
 });
 
 describe("AiMagic toolbar account sample", () => {
+  it("labels staff bypass without inventing measured usage and scopes finite quota to legacy requests", async () => {
+    mock.status.mockResolvedValueOnce(snap("fixture@example.test", null, {
+      role:"owner",quota:{ plan:"owner",used_today:0,remaining:null,limit:null,reset_in_seconds:null },
+    }));
+    const off=connect();
+    await flush();
+    expect(label()).toContain("no daily legacy request limit, usage not measured");
+    mock.session?.(snap("fixture@example.test",0,{quota:{plan:"free",used_today:100,remaining:0,limit:100,reset_in_seconds:0,usage_measured:true}}));
+    expect(label()).toContain("0/100 legacy requests left");
+    off();
+  });
   it("shows verified identity while quota is checking and ignores a held receipt after account change", async () => {
     const held = deferred<{ok:boolean; quota?:AuthSession["quota"]}>();
     mock.status.mockResolvedValueOnce(snap("a@example.test", null, {quota:null, quotaScope:"scope-A"}));

@@ -137,6 +137,8 @@ export interface GenerateRequest {
   thinking?: boolean;
   /** Called once when the first chunk of the reply arrives (streaming) or when the reply completes (non-streaming); lets callers measure TTFT. */
   onFirstChunk?: () => void;
+  /** Provider-reported counters already observed before an ordinary stream interruption; never a completed reply. */
+  onInterruptedUsage?: (usage: Usage) => void;
 }
 
 /** Streaming event: a text chunk, a thought-summary chunk, or "reset" = discard everything streamed so far (a failover restarted the reply). */

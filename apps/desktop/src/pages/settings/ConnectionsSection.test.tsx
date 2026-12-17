@@ -289,3 +289,37 @@ it.each([
   expect(markup).not.toContain(">Enable Live Voice<");
   expect(fixture.liveEnroll).not.toHaveBeenCalled();
 });
+it.each([undefined,false])("does not display unlimited staff quota's placeholder zero as measured usage (%s)", async measured => {
+  fixture.status.mockResolvedValue({...signedIn,role:"admin",quota:{
+    plan:"admin",used_today:0,limit:null,remaining:null,reset_in_seconds:null,usage_measured:measured,
+  }});
+  const markup=await mount();
+  expect(markup).toContain("No daily request limit. Usage not measured.");
+  expect(markup).not.toContain("Legacy requests: <strong>0</strong>");
+  expect(markup).toContain("Native Live Voice has separate limits");
+});
+
+it.each([
+  [null,null],
+  [0,"Reset due at last check"],
+  [3659,"At last check: reset in 1h 59s"],
+  [86400,"At last check: reset in 24h"],
+])("preserves real zero usage and only displays an actual reset sample (TTL %s)", async (ttl,copy) => {
+  fixture.status.mockResolvedValue({...signedIn,quota:{
+    plan:"free",used_today:0,limit:12,remaining:12,reset_in_seconds:ttl,usage_measured:true,
+  }});
+  const markup=await mount();
+  expect(markup).toContain("Legacy requests: <strong>0</strong>");
+  expect(markup).toContain("text and Speak requests");
+  if (copy) expect(markup).toContain(copy);
+  else expect(markup).not.toContain("reset in");
+});
+
+it("does not advertise an old ambiguous full-day TTL without authoritative quota metadata", async () => {
+  fixture.status.mockResolvedValue({...signedIn,quota:{
+    plan:"free",used_today:0,limit:12,remaining:12,reset_in_seconds:86400,
+  }});
+  const markup=await mount();
+  expect(markup).toContain("Legacy requests: <strong>0</strong>");
+  expect(markup).not.toContain("reset in");
+});

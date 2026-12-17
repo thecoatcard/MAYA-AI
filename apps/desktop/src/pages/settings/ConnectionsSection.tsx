@@ -3,7 +3,7 @@ import { useEvent, useRequest, useTransport } from "../../hooks/useTransport.js"
 import { RequestStatus } from "../../components/PageShell.js";
 import { AlertIcon, CheckCircleIcon, ChevronDown, PlugIcon, RefreshIcon } from "../../components/Icons.js";
 import { badgeOf, getSecretsApi, type ConnStatus, type SecretService, type SecretsApi, type SecretsStatus } from "../../lib/secrets.js";
-import { formatResetTime, getAuthApi, type AiMagicQuota, type AuthSession, type LiveSetupStatus } from "../../lib/auth.js";
+import { dailyQuotaMeasured, formatResetTime, getAuthApi, type AiMagicQuota, type AuthSession, type LiveSetupStatus } from "../../lib/auth.js";
 import { validateDecisionModel, validateModels } from "../../lib/settings/secretsForm.js";
 import { fmtClock } from "../../lib/message.js";
 import { hasUnsavedChanges } from "./formState.js";
@@ -320,7 +320,11 @@ function AiMagicCard({ d, modelDraft, voiceOnly = false }: { d: Data; modelDraft
 
   const signedIn = statusState === "ready" && session?.authenticated === true;
   const displayEmail = session?.email ?? conn?.user ?? stored?.email ?? null;
-  const pct = quota && quota.limit && quota.limit > 0 ? Math.min(100, Math.round((quota.used_today / quota.limit) * 100)) : 0;
+  const quotaMeasured = !!quota && dailyQuotaMeasured(quota, session?.role);
+  // Older quota receipts use a full day as a fallback for absent TTL.
+  const quotaReset = quota?.usage_measured === undefined && quota?.reset_in_seconds === 86400
+    ? null : quota?.reset_in_seconds ?? null;
+  const pct = quotaMeasured && quota?.limit && quota.limit > 0 ? Math.min(100, Math.round((quota.used_today / quota.limit) * 100)) : 0;
   const envModels = d.info.data;
   const modelsDirty = hasUnsavedChanges({ models, decision }, modelBaseline.current);
 
@@ -383,14 +387,17 @@ function AiMagicCard({ d, modelDraft, voiceOnly = false }: { d: Data; modelDraft
             : quotaStale && <p role="status">{quota ? "Showing last known quota. Refresh quota to retry." : "Quota unavailable."}</p>}
           {quota && (
             <div style={{ display: "grid", gap: 5 }}>
+              <p className="small muted">Daily legacy quota covers text and Speak requests. Native Live Voice has separate limits and is not included here.</p>
               <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, opacity: 0.85 }}>
-                <span>
-                  Daily requests: <strong>{quota.used_today}</strong>
-                  {quota.limit !== null ? ` / ${quota.limit} (${quota.remaining ?? 0} remaining)` : " (unlimited)"}
-                </span>
-                {quota.reset_in_seconds ? <span>Resets in {formatResetTime(quota.reset_in_seconds)}</span> : null}
+                <span>{quotaMeasured ? <>
+                  Legacy requests: <strong>{quota.used_today}</strong>
+                  {quota.limit !== null ? ` / ${quota.limit}${quota.remaining === null ? "" : ` (${quota.remaining} remaining)`}` : " (no daily limit)"}
+                </> : quota.limit === null ? "No daily request limit. Usage not measured." : "Legacy request usage not measured."}</span>
+                {quotaMeasured && quotaReset !== null ? <span>
+                  {quotaReset === 0 ? "Reset due at last check" : `At last check: reset in ${formatResetTime(quotaReset)}`}
+                </span> : null}
               </div>
-              {quota.limit !== null && quota.limit > 0 && (
+              {quotaMeasured && quota.limit !== null && quota.limit > 0 && (
                 <div style={{ height: 6, borderRadius: 99, background: "var(--border-soft)", overflow: "hidden" }}>
                   <div style={{ width: `${pct}%`, height: "100%", background: pct >= 90 ? "var(--bad)" : pct >= 75 ? "var(--warn)" : "var(--accent)", transition: "width 200ms ease" }} />
                 </div>

@@ -497,6 +497,11 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
         if (!dataStr) return;
         let chunk: any;
         try { chunk = JSON.parse(dataStr); } catch { return; }
+        if (chunk?.usageMetadata) {
+          for (const [key, value] of Object.entries(usageOf(chunk.usageMetadata) ?? {}) as Array<[keyof typeof usage, number]>) {
+            if (Number.isFinite(value) && value >= 0) usage[key] = value;
+          }
+        }
         if (chunk?.error && chunk.code !== MALFORMED_FUNCTION_CALL) {
           const idle = chunk.code === "STREAM_IDLE_TIMEOUT";
           throw new AiMagicError(idle ? "AiMagic stopped responding before the reply finished." : "AiMagic could not complete the streamed reply.", {
@@ -508,11 +513,6 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
         reason = chunk?.code === MALFORMED_FUNCTION_CALL || candidateFinish === MALFORMED_FUNCTION_CALL ? MALFORMED_FUNCTION_CALL
           : block && block !== "BLOCK_REASON_UNSPECIFIED" ? `BLOCKED:${block}`
           : candidateFinish ?? reason;
-        if (chunk?.usageMetadata) {
-          for (const [key, value] of Object.entries(usageOf(chunk.usageMetadata) ?? {}) as Array<[keyof typeof usage, number]>) {
-            if (Number.isFinite(value) && value >= 0) usage[key] = value;
-          }
-        }
         if (reason === MALFORMED_FUNCTION_CALL) {
           throw new MalformedFunctionCallError(Object.keys(usage).length ? usage : undefined, requestId);
         }
@@ -599,6 +599,9 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
       } catch (error) {
         cancelReader();
         if (req.signal?.aborted) throw req.signal.reason ?? error;
+        if (!(error instanceof MalformedFunctionCallError) && Object.keys(usage).length && req.onInterruptedUsage) {
+          try { req.onInterruptedUsage({ ...usage }); } catch { /* accounting observers cannot change provider failure */ }
+        }
         if (error instanceof AiMagicError || error instanceof MalformedFunctionCallError) throw error;
         throw new AiMagicError("Could not finish the AiMagic response. Check your internet connection.", {
           status: 0, code: "NETWORK_ERROR", requestId,

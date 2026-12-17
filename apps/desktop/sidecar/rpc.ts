@@ -103,7 +103,7 @@ export interface AgentHandlers {
   /** Thought summary of the current reply (cumulative text); final=true once with the full text. */
   onThought(text: string, final: boolean): void;
   /** Once per model reply: token usage ({} if unreported) and the model call duration. */
-  onUsage(u: { inputTokens?: number; outputTokens?: number; thoughtTokens?: number; cachedTokens?: number }, info: { ms: number; ttftMs?: number }): void;
+  onUsage(u: { inputTokens?: number; outputTokens?: number; thoughtTokens?: number; cachedTokens?: number }, info: { ms: number; ttftMs?: number; interrupted?: true }): void;
   onTodos(todos: TaskTodo[]): void;
   /** Live bash output for a tool call (callId = step id). Forwarded as `tool.output`; the host puts it into the agent ctx. */
   onOutput?(chunk: { stream: "stdout" | "stderr"; text: string }, callId?: string): void;
@@ -240,7 +240,7 @@ const schemas = {
   "composio.toolkits": z.object({ search: z.string().max(100).optional(), cursor: z.string().max(300).optional() }).strict(),
   "composio.toolkit-status": z.object({ toolkit: z.string().regex(/^[a-z][a-z0-9_-]{0,79}$/) }).strict(),
   "composio.connect": z.object({ toolkit: z.string().regex(/^[a-z][a-z0-9_-]{0,79}$/i) }).strict(),
-  "composio.disconnect": z.object({ toolkit: z.string().regex(/^[a-z][a-z0-9_-]{0,79}$/i) }).strict(),
+  "composio.disconnect": z.object({ toolkit: z.string().regex(/^[a-z][a-z0-9_-]{0,79}$/), disconnectMarker: z.string().regex(/^[a-f0-9]{64}$/) }).strict(),
   "composio.reviewed": empty,
   "composio.trust-read": z.object({ tool: z.string().regex(/^[A-Z][A-Z0-9_]{1,119}$/), enabled: z.boolean() }).strict(),
   "instagram.draft": z.object({
@@ -703,7 +703,10 @@ export class Rpc {
         if (info.ok && !info.revised) this.activity.push("tool", `${name} ${summarizeArgs(args)}`.trim(), "done");
       },
       onThought: (text, final) => { this.turn?.thought(text, final); },
-      onUsage: (u, info) => { this.turn?.usage({ outputTokens: u.outputTokens, thoughtTokens: u.thoughtTokens, cachedTokens: u.cachedTokens }, info.ms, info.ttftMs); },
+      onUsage: (u, info) => {
+        if (info.interrupted) this.turn?.recordInterruptedUsage(u);
+        else this.turn?.usage({ outputTokens: u.outputTokens, thoughtTokens: u.thoughtTokens, cachedTokens: u.cachedTokens }, info.ms, info.ttftMs);
+      },
       onTodos: (todos) => this.emit("todos", { todos: normalizeTodos(todos), turnId: this.turn?.id }),
       onOutput: (c, id) => { if (id) this.emit("tool.output", { turnId: this.turn?.id, id, stream: c.stream, text: c.text }); },
       onAgentStep: (s) => this.emit("agent.step", agentStepEvent(s, { turnId: this.turn?.id })),
@@ -1209,7 +1212,7 @@ export class Rpc {
         return result;
       }
       case "composio.disconnect":
-        return composioRequest("disconnect", { toolkit: p.toolkit });
+        return composioRequest("disconnect-confirmed", { toolkit: p.toolkit, disconnectMarker: p.disconnectMarker });
       case "composio.reviewed":
         return reviewedComposioActions();
       case "composio.trust-read":

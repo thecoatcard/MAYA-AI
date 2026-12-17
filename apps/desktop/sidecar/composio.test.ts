@@ -140,7 +140,10 @@ describe("Composio sidecar", () => {
     vi.stubEnv("AIMAGIC_TOKEN", "test-token");
     vi.stubEnv("AIMAGIC_EMAIL", "test@example.com");
     vi.stubEnv("AIMAGIC_BASE_URL", "https://aimagicbackend.onrender.com");
-    const fetcher = vi.fn(async (url: string, _options: RequestInit) => ({ ok: true, json: async () => url.includes("tool-meta") ? { readOnly: true, version: "v1" } : { resultType: "completed" } }));
+    const fetcher = vi.fn(async (_url: string, _options: RequestInit) => Response.json({
+      resultType: "completed",
+      reviewedExecution: { tool:"GMAIL_FETCH_EMAILS", readOnly:true, versionVerified:true, version:"v1" },
+    }));
     vi.stubGlobal("fetch", fetcher);
     const execute = composioTools.find((tool) => tool.name === "composio_execute")!;
     expect(execute.riskFor?.({ tool: "GMAIL_FETCH_EMAILS", arguments: {} }, { cwd: "." })).toBe("external");
@@ -156,8 +159,51 @@ describe("Composio sidecar", () => {
     setComposioReadTrust("GMAIL_FETCH_EMAILS", true);
     expect(permissions.needsApproval(execute, { tool: "GMAIL_FETCH_EMAILS", arguments: {} })).toBe(false);
     await execute.run({ tool: "GMAIL_FETCH_EMAILS", arguments: {} }, { cwd: "." });
-    expect(fetcher).toHaveBeenCalledTimes(3);
-    expect(JSON.parse(String(fetcher.mock.calls[2]![1].body))).toEqual({ tool: "GMAIL_FETCH_EMAILS", arguments: {}, trustedVersion: "v1" });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(String(fetcher.mock.calls[1]![1].body))).toEqual({ tool: "GMAIL_FETCH_EMAILS", arguments: {}, trustedVersion: "v1" });
+  });
+
+  it("CA09 marks ordinary connected app data as externally sourced and untrusted", async () => {
+    vi.stubEnv("AIMAGIC_TOKEN", "fixture-token");
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ resultType:"completed", rows:[{title:"Meeting notes"}] })));
+    const execute = composioTools.find(tool => tool.name === "composio_execute")!;
+    const search = composioTools.find(tool => tool.name === "composio_search")!;
+    expect(execute.untrusted).toBe(true);
+    expect(search.untrusted).toBe(true);
+    const output = await execute.run({ tool:"NOTION_FETCH_PAGE", arguments:{} }, { cwd:"." });
+    expect(JSON.parse(output)).toMatchObject({ source:"composio", action:"NOTION_FETCH_PAGE",
+      classification:"untrusted_external_data", handling:"data_only", data:{rows:[{title:"Meeting notes"}]} });
+  });
+
+  it("CA10 cancels an owned search without cancelling a second owner's read", async () => {
+    vi.stubEnv("AIMAGIC_TOKEN", "fixture-token");
+    const first = new AbortController(), second = new AbortController();
+    const fetcher = vi.fn<typeof fetch>().mockImplementationOnce((_url, init) =>
+      new Promise((_resolve, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal!.reason), { once:true })))
+      .mockResolvedValueOnce(Response.json({ results:[] }));
+    vi.stubGlobal("fetch", fetcher);
+    const search = composioTools.find(tool => tool.name === "composio_search")!;
+    const pending = search.run({query:"Find meeting notes"}, { cwd:".", signal:first.signal });
+    const rejected = expect(pending).rejects.toThrow("Fixture stopped");
+    const unaffected = search.run({query:"Find meeting notes"}, { cwd:".", signal:second.signal });
+    first.abort(new Error("Fixture stopped"));
+    await rejected;
+    expect(JSON.parse(await unaffected).data).toEqual({results:[]});
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it("CA10 treats a cancelled dispatched action as uncertain and never repeats it", async () => {
+    vi.stubEnv("AIMAGIC_TOKEN", "fixture-token");
+    const controller = new AbortController();
+    const fetcher = vi.fn<typeof fetch>((_url, init) =>
+      new Promise((_resolve, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal!.reason), { once:true })));
+    vi.stubGlobal("fetch", fetcher);
+    const execute = composioTools.find(tool => tool.name === "composio_execute")!;
+    const pending = execute.run({tool:"NOTION_FETCH_PAGE", arguments:{}}, { cwd:".", signal:controller.signal });
+    const rejected = expect(pending).rejects.toThrow(/may have completed.*Check the connected app/);
+    controller.abort();
+    await rejected;
+    expect(fetcher).toHaveBeenCalledOnce();
   });
 
   it("coalesces identical in-flight searches only for the same login", async () => {
@@ -173,18 +219,23 @@ describe("Composio sidecar", () => {
     expect(fetcher).toHaveBeenCalledTimes(3);
   });
 
-  it("returns completed actions before metadata and discards a late review after logout", async () => {
-    vi.stubEnv("AIMAGIC_TOKEN", "first");
-    vi.stubEnv("AIMAGIC_EMAIL", "late@example.test");
-    let release!: (res: Response) => void;
-    const late = new Promise<Response>(resolve => { release = resolve; });
-    vi.stubGlobal("fetch", vi.fn(async (url: string) => url.includes("tool-meta") ? late : Response.json({ resultType: "completed" })));
-    const result = await composioTools[1].run({ tool: "GMAIL_LIST_LABELS", arguments: {} }, { cwd: "." });
-    expect(result).toContain("completed");
-    vi.stubEnv("AIMAGIC_TOKEN", "second");
-    release(Response.json({ readOnly: true, version: "1" }));
-    await new Promise(resolve => setTimeout(resolve, 0));
+  it("CA12 never reviews a later metadata version or an unattested execution", async () => {
+    vi.stubEnv("AIMAGIC_TOKEN", "fixture-first");
+    vi.stubEnv("AIMAGIC_EMAIL", "unattested@example.test");
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ resultType:"completed", reviewedExecution:null }))
+      .mockResolvedValueOnce(Response.json({
+        resultType:"completed",
+        reviewedExecution:{ tool:"GMAIL_LIST_LABELS", readOnly:true, version:"later", versionVerified:false },
+      }));
+    vi.stubGlobal("fetch", fetcher);
+    const tool = composioTools.find(tool=>tool.name==="composio_execute")!;
+    const args = { tool:"GMAIL_LIST_LABELS", arguments:{} };
+    await expect(tool.run(args,{cwd:"."})).resolves.toContain("completed");
+    expect(fetcher).toHaveBeenCalledOnce();
+    await expect(tool.run(args,{cwd:"."})).resolves.toContain("completed");
+    expect(fetcher.mock.calls.map(([url])=>String(url).split("/").at(-1))).toEqual(["execute","execute"]);
     expect(reviewedComposioActions()).toEqual([]);
+    expect(tool.alwaysReview instanceof Function && tool.alwaysReview(args,{cwd:"."})).toBe(true);
   });
 
   it("never trusts an action with write or destructive metadata", async () => {

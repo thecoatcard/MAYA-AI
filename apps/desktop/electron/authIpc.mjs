@@ -66,7 +66,8 @@ const quotaSchema = z.object({
   limit: counter.nullable(),
   remaining: counter.nullable(),
   reset_in_seconds: counter.nullable(),
-}).passthrough();
+  usage_measured: z.boolean().optional(),
+});
 
 function friendlyError(status, data, fallback) {
   if (typeof data?.error === "string" && data.error.trim()) return data.error.trim();

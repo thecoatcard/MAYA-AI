@@ -21,15 +21,25 @@ export function TurnActivityPill({ phase }: { phase: TurnPhase }) {
 /** Historical rows without provenance and partial turns do not have comparable rates. */
 export function turnTokenDetail(turn: Turn): string {
   const stats = turn.stats;
-  if (turn.outcome !== "completed" || !stats) return "";
+  if (!stats) return "";
+  const interrupted = stats.interruptedUsage;
+  const fields = [
+    ["input", interrupted?.inputTokens], ["output", interrupted?.outputTokens],
+    ["thinking", interrupted?.thoughtTokens], ["cached", interrupted?.cachedTokens],
+  ] as const;
+  const known = fields.filter(([, count]) => typeof count === "number" && Number.isSafeInteger(count) && count >= 0);
+  const observed = known.length
+    ? "Observed before interruption (tokens): " + known.map(([label, count]) => `${label} ${count}`).join(", ") : "";
+  if (turn.outcome !== "completed") return observed;
+  const withObserved = (main: string) => [main, observed].filter(Boolean).join(" · ");
   if (stats.outputTokenSource === "reported" && Number.isFinite(stats.tokensPerSec) && stats.tokensPerSec > 0) {
-    return stats.tokensPerSec.toFixed(1) + " reported tok/s (model-call time)";
+    return withObserved(stats.tokensPerSec.toFixed(1) + " reported tok/s (model-call time)");
   }
   if ((stats.outputTokenSource === "estimated" || stats.outputTokenSource === "mixed") &&
     Number.isSafeInteger(stats.outputTokens) && stats.outputTokens > 0) {
-    return (stats.outputTokenSource === "mixed" ? "Reported + estimated tokens: ~" : "Estimated tokens: ~") + stats.outputTokens;
+    return withObserved((stats.outputTokenSource === "mixed" ? "Reported + estimated tokens: ~" : "Estimated tokens: ~") + stats.outputTokens);
   }
-  return "";
+  return observed;
 }
 
 /** The active phase and the trace are one row. Only actual, recorded steps are expanded. */
@@ -54,8 +64,8 @@ export function WorkLog({ turn, waiting = false, streaming = false, announce = t
     ? [elapsed === undefined ? "" : fmtDuration(elapsed), n > 0 ? plural(n, "step") : ""].filter(Boolean).join(" · ")
     : activity;
   const show = hasTrace && open;
-  const stats = terminal && turn.stats && (hasTrace || turn.stats.turns > 0) ? [
-    plural(turn.stats.turns, "turn"),
+  const stats = terminal && turn.stats && (hasTrace || turn.stats.turns > 0 || turn.stats.interruptedUsage) ? [
+    turn.stats.turns > 0 || hasTrace ? plural(turn.stats.turns, "turn") : "",
     turnTokenDetail(turn),
   ].filter(Boolean).join(" · ") : "";
   const content = <PhaseContent phase={phase}>

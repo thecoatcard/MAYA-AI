@@ -97,6 +97,34 @@ it("CA05 Marketplace offers a status check and prevents another POST if the auth
   expect(h.request.mock.calls.filter(([method]) => method === "composio.toolkit-status")).toHaveLength(1);
 });
 
+it("CA07 and CA21 send the reviewed marker only and refresh an already-disconnected receipt", async () => {
+  const confirm = vi.fn(() => true);
+  vi.stubGlobal("window", { confirm, setInterval: vi.fn(), clearInterval: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn() });
+  vi.stubGlobal("document", { visibilityState: "visible", addEventListener: vi.fn(), removeEventListener: vi.fn() });
+  const disconnectMarker = "a".repeat(64);
+  const item = { slug: "gmail", name: "Gmail", connected: true, isNoAuth: false, connectionState: "connected", disconnectMarker };
+  const legacy = { slug: "github", name: "GitHub", connected: true, isNoAuth: false };
+  let removed = false;
+  h.request.mockImplementation(async (method) => {
+    if (method === "composio.toolkits") return { items: removed ? [legacy] : [legacy, item], cursor: null };
+    if (method === "composio.disconnect") { removed = true; return { outcome: "already-disconnected" }; }
+    return [];
+  });
+  tree(ComposioSection); h.effects.forEach(fn => fn()); await settle();
+  const view = text(ComposioSection);
+  expect(view).toContain('aria-label="Disconnect Gmail"');
+  expect(view).not.toContain('aria-label="Disconnect GitHub"');
+  const group = find(tree(ComposioSection), n => typeof n.props?.onDisconnect === "function" && n.props.items?.some((app: {slug: string}) => app.slug === "gmail"));
+  group.props.onDisconnect({ ...item, disconnectMarker: "b".repeat(64) });
+  await settle();
+  expect(h.request.mock.calls.some(([method]) => method === "composio.disconnect")).toBe(false);
+  group.props.onDisconnect(item);
+  await settle();
+  expect(h.request.mock.calls.filter(([method]) => method === "composio.disconnect")).toEqual([["composio.disconnect", { toolkit: "gmail", disconnectMarker }]]);
+  expect(h.request.mock.calls.filter(([method]) => method === "composio.toolkits")).toHaveLength(2);
+  expect(text(ComposioSection)).toContain("This connection was already disconnected.");
+});
+
 it("renders pending, unknown and no-auth without offering authorization or disconnect", async () => {
   vi.stubGlobal("window", { setInterval: vi.fn(), clearInterval: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn() });
   vi.stubGlobal("document", { visibilityState: "visible", addEventListener: vi.fn(), removeEventListener: vi.fn() });

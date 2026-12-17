@@ -4,6 +4,7 @@ export interface AiMagicQuota {
   limit: number | null;
   remaining: number | null;
   reset_in_seconds: number | null;
+  usage_measured?: boolean;
 }
 
 export interface AuthSession {
@@ -61,11 +62,16 @@ export function getAuthApi(): AuthApi | null {
     : null;
 }
 
+export function dailyQuotaMeasured(quota: AiMagicQuota, role: string | null | undefined): boolean {
+  if (typeof quota.usage_measured === "boolean") return quota.usage_measured;
+  // Old Backends use zero as a placeholder for their unlimited staff bypass.
+  return !(quota.limit === null && [quota.plan, role].some((value) => value === "admin" || value === "owner"));
+}
+
 export function formatResetTime(seconds: number | null | undefined): string {
-  if (!seconds || !Number.isFinite(seconds) || seconds <= 0) return "";
-  if (seconds < 90) return `${Math.ceil(seconds)}s`;
-  if (seconds < 5400) return `${Math.ceil(seconds / 60)}m`;
+  if (!seconds || !Number.isSafeInteger(seconds) || seconds <= 0) return "";
   const h = Math.floor(seconds / 3600);
-  const m = Math.ceil((seconds % 3600) / 60);
-  return m > 0 ? `${h}h ${m}m` : `${h}h`;
+  const m = Math.floor(seconds % 3600 / 60);
+  const s = seconds % 60;
+  return [h && `${h}h`, m && `${m}m`, s && `${s}s`].filter(Boolean).join(" ");
 }

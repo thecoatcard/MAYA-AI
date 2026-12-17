@@ -403,6 +403,42 @@ describe("AiMagic app-session Text Chat", () => {
     await expect(model.stream!(req, vi.fn())).rejects.toMatchObject({ code: "STREAM_IDLE_TIMEOUT" });
   });
 
+  it("TX19 reports safe observed counters once on ordinary incomplete EOF, not as a reply or a retry", async () => {
+    const body = [
+      'data: {"usageMetadata":{"promptTokenCount":7,"cachedContentTokenCount":2}}\n\n',
+      chunk("partial"),
+      'data: {"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":4,"thoughtsTokenCount":0,"cachedContentTokenCount":-1}}\n\n',
+    ].join("");
+    const fetchImpl = vi.fn<typeof fetch>(async () => sse(body));
+    const onInterruptedUsage = vi.fn();
+    const model = aimagicModel({ token, baseUrl, fetchImpl });
+    await expect(model.stream!({ ...req, onInterruptedUsage }, vi.fn())).rejects.toMatchObject({ code: "INCOMPLETE_STREAM" });
+    expect(onInterruptedUsage).toHaveBeenCalledExactlyOnceWith({ inputTokens: 8, cachedTokens: 2, outputTokens: 4, thoughtTokens: 0 });
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
+  it("TX19 keeps validated counters carried on the terminal error itself", async () => {
+    const body = 'data: {"error":"interrupted","code":"STREAM_IDLE_TIMEOUT","usageMetadata":{"candidatesTokenCount":0,"thoughtsTokenCount":-1}}\n\n';
+    const onInterruptedUsage = vi.fn();
+    const model = aimagicModel({ token, baseUrl, fetchImpl: vi.fn<typeof fetch>(async () => sse(body)) });
+    await expect(model.stream!({ ...req, onInterruptedUsage }, vi.fn())).rejects.toMatchObject({ code: "STREAM_IDLE_TIMEOUT" });
+    expect(onInterruptedUsage).toHaveBeenCalledExactlyOnceWith({ outputTokens: 0 });
+  });
+
+  it("TX19 leaves malformed usage on its existing typed exception and drops an observer after caller cancellation", async () => {
+    const prefix = 'data: {"usageMetadata":{"promptTokenCount":7}}\n\n';
+    const onInterruptedUsage = vi.fn();
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(sse(prefix + 'data: {"candidates":[{"finishReason":"MALFORMED_FUNCTION_CALL"}]}\n\n'))
+      .mockResolvedValueOnce(sse(prefix + chunk("cancel fixture")));
+    const model = aimagicModel({ token, baseUrl, fetchImpl });
+    await expect(model.stream!({ ...req, onInterruptedUsage }, vi.fn())).rejects.toMatchObject({ code: "MALFORMED_FUNCTION_CALL", usage: { inputTokens: 7 } });
+    const ac = new AbortController();
+    const stopped = new Error("fixture stopped");
+    await expect(model.stream!({ ...req, onInterruptedUsage, signal: ac.signal }, () => ac.abort(stopped))).rejects.toBe(stopped);
+    expect(onInterruptedUsage).not.toHaveBeenCalled();
+  });
+
   it("passes through caller cancellation with its original reason and emits no further text", async () => {
     const ac = new AbortController();
     const stop = new DOMException("Cancelled", "AbortError");

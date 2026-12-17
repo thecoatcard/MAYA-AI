@@ -60,4 +60,4 @@ Follow this 3-step loop for every edit:
 
 ## Delivery check
 
-Confirm the exact output path reported by the tool, then reopen that output with `read_document` (and `read_structure` where applicable) and check representative content. Structural validation is not visual rendering or Excel formula execution. State what was verified and what still needs Word/Excel recalculation or a visual review; never claim you created or checked a file if the required local tool was unavailable.
+Confirm the exact output path reported by the tool, then reopen that output with `read_document` (and `read_structure` where applicable) and check representative content. For a long file, use `read_document` with `{ path, range: { unit: "paragraph", start: 30, end: 35 } }` to inspect middle extracted text blocks; these are not rendered pages. Follow the reported offset if the range is clipped. Structural validation is not visual rendering or Excel formula execution. State what was verified and what still needs Word/Excel recalculation or a visual review; never claim you created or checked a file if the required local tool was unavailable.

@@ -11,6 +11,32 @@ function fixture() {
   return { tracker, get: () => state.fixture! };
 }
 
+it("TX19 displays observed interruption counts separately, even with zero completed calls", () => {
+  const f = fixture();
+  f.tracker.addChars(400);
+  f.tracker.recordInterruptedUsage({ inputTokens: 11, outputTokens: 0, thoughtTokens: Number.NaN, cachedTokens: 2 });
+  f.tracker.recordInterruptedUsage({ inputTokens: 3, outputTokens: 2, cachedTokens: -1 });
+  f.tracker.end("failed");
+  f.tracker.recordInterruptedUsage({ outputTokens: 999 }); // closed turn cannot be updated
+  expect(f.get().stats).toMatchObject({
+    turns: 0, outputTokens: 0, outputTokenSource: "unknown", tokensPerSec: 0,
+    interruptedUsage: { inputTokens: 14, outputTokens: 2, cachedTokens: 2 },
+  });
+  expect(f.get().stats?.interruptedUsage).not.toHaveProperty("thoughtTokens");
+  const html = renderToStaticMarkup(createElement(WorkLog, { turn: f.get() }));
+  expect(html).toContain("Observed before interruption (tokens): input 14, output 2, cached 2");
+  expect(html).not.toContain("tok/s");
+});
+
+it("TX19 keeps a completed reply's throughput separate from prior interrupted attempts", () => {
+  const f = fixture();
+  f.tracker.recordInterruptedUsage({ outputTokens: 80 });
+  f.tracker.usage({ outputTokens: 20 }, 500);
+  f.tracker.end("completed");
+  expect(f.get().stats).toMatchObject({ turns: 1, tokensPerSec: 40, outputTokens: 20, interruptedUsage: { outputTokens: 80 } });
+  expect(turnTokenDetail(f.get())).toContain("40.0 reported tok/s (model-call time) · Observed before interruption (tokens): output 80");
+});
+
 it("shows measured model activity without requiring or inventing a tool trace", () => {
   const f = fixture();
   f.tracker.usage({ outputTokens: 20 }, 500);

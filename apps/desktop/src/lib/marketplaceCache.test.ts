@@ -101,7 +101,7 @@ describe("Marketplace cache", () => {
     expect(store.getSnapshot()).toMatchObject({ draft: "", query: "", reviewed: [], result: { items: [news] } });
   });
 
-  it("moves a disconnected app immediately without letting a pre-disconnect response revert it", async () => {
+  it("marks the reviewed connection unknown until refresh without letting an older response revert it", async () => {
     const { store, request } = setup();
     request.mockResolvedValueOnce(page([slack]));
     await store.refresh();
@@ -109,10 +109,10 @@ describe("Marketplace cache", () => {
     request.mockReturnValueOnce(old.promise);
     const refresh = store.refresh(true);
     await Promise.resolve();
-    store.disconnectResult(slack.slug);
+    store.disconnectResult(slack.slug, "removed-confirmed-connection");
     old.resolve(page([slack]));
     await refresh;
-    expect(store.getSnapshot().result.items).toEqual([{ ...slack, connected: false, connectionState: "disconnected" }]);
+    expect(store.getSnapshot().result.items).toEqual([{ ...slack, connected: false, connectionState: "unknown", disconnectMarker: undefined }]);
   });
 
   it("CA06 checks the initiating toolkit independently of search and stops after exact proof", async () => {

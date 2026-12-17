@@ -40,7 +40,7 @@ export interface AgentOptions {
   /** Thought summary of the current model reply: cumulative text so far; final=true once with the complete text. */
   onThought?: (text: string, final: boolean) => void;
   /** Called once per model reply (after its text/thought callbacks) with token usage ({} if unreported), the model call's duration and its time-to-first-token. */
-  onUsage?: (u: Usage, info: { ms: number; ttftMs?: number }) => void;
+  onUsage?: (u: Usage, info: { ms: number; ttftMs?: number; interrupted?: true }) => void;
   /** Request a higher thinking budget. Boolean or a getter evaluated per model call; `send(text, {thinking})` overrides. */
   thinking?: boolean | (() => boolean);
   /** Called whenever the model updates its todo list via todo_write. */
@@ -208,6 +208,8 @@ export class Agent {
       const streaming = !!(this.o.onDelta && model.stream);
       let tFirst: number | undefined;
       const t0 = Date.now();
+      let usageWindowOpen = true;
+      const interruptedUsage = (usage: Usage) => this.o.onUsage?.(usage, { ms: Date.now() - t0, interrupted: true });
       const req = {
         system,
         messages,
@@ -215,6 +217,7 @@ export class Agent {
         signal,
         ...(th !== undefined ? { thinking: th } : {}),
         onFirstChunk: () => { tFirst ??= Date.now() - t0; },
+        onInterruptedUsage: (usage: Usage) => { if (usageWindowOpen && !signal.aborted) interruptedUsage(usage); },
       };
       let thoughtAcc = "";
       let hasPartial = false;
@@ -235,12 +238,14 @@ export class Agent {
       } catch (error) {
         if (isMalformedFunctionCall(error)) {
           if (error instanceof MalformedFunctionCallError && error.usage) {
-            this.o.onUsage?.(error.usage, { ms: Date.now() - t0, ...(tFirst === undefined ? {} : { ttftMs: tFirst }) });
+            if (!signal.aborted) interruptedUsage(error.usage);
           }
           if (hasPartial) onDelta({ type: "reset" });
         }
         check();
         throw error;
+      } finally {
+        usageWindowOpen = false;
       }
       const modelMs = Date.now() - t0;
       const ttftMs = tFirst;

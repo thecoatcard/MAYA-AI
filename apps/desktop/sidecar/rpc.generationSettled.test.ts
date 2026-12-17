@@ -11,11 +11,18 @@ afterEach(async () => { for (const dispose of cleanup.splice(0)) await dispose()
 async function fixture() {
   const cwd = await mkdtemp(join(tmpdir(), "coatcard-usage-"));
   const seen: Array<[string, unknown]> = [];
-  const jobs: Array<{ settle: (value: string) => void; usage: () => void }> = [];
+  const jobs: Array<{ settle: (value: string) => void; usage: (usage?: unknown, info?: { interrupted?: true }) => void }> = [];
   const rpc = new Rpc({
     workspace: new Workspace({ cwd }),
     env: { COATCARD_USER_DATA: cwd, AIMAGIC_TOKEN: "fake-token", AIMAGIC_EMAIL: "fixture@example.test" },
-    makeAgent: h => ({ send: async () => { h.onUsage({}, {ms:30}); return "chat complete"; } }),
+    makeAgent: h => ({ send: async text => {
+      if (text === "synthetic interruption") {
+        h.onUsage({ inputTokens: 11, outputTokens: 0 }, { ms: 30, interrupted: true });
+        throw new Error("fixture stream interrupted");
+      }
+      h.onUsage({}, { ms: 30 });
+      return "chat complete";
+    } }),
     makeTaskAgent: h => ({
       send: () => new Promise(resolve => jobs.push({ settle: resolve, usage: h.onUsage })),
       abort: () => {},
@@ -60,6 +67,22 @@ it("emits observed background use once on actual settlement after cancellation, 
   expect(f.only("account.generation-settled")).toEqual([]);
   f.jobs[0]!.settle("partial");
   await vi.waitFor(() => expect(f.only("account.generation-settled")).toEqual([{source:"task"}]));
+});
+
+it("TX19 separates foreground interruption counters and never marks interrupted-only background usage as completed model work", async () => {
+  const f = await fixture();
+  await f.send("chat.send", { text: "synthetic interruption" });
+  await vi.waitFor(() => expect(f.only("chat.done")).toHaveLength(1));
+  expect(f.only("chat.done")[0]).toMatchObject({ outcome: "failed" });
+  expect(f.only("chat.done")[0]).not.toHaveProperty("usageObserved");
+  expect(f.only("turn.end")[0]).toMatchObject({
+    outcome: "failed", turns: 0, tokensPerSec: 0, interruptedUsage: { inputTokens: 11, outputTokens: 0 },
+  });
+  await f.task();
+  f.jobs[0]!.usage({ outputTokens: 7 }, { interrupted: true });
+  f.jobs[0]!.settle("fixture task ended");
+  await vi.waitFor(() => expect(f.rpc.tasks.runningCount()).toBe(0));
+  expect(f.only("account.generation-settled")).toEqual([]);
 });
 
 it("skips background no-usage and old-account completions", async () => {

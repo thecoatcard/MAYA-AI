@@ -17,9 +17,11 @@ function ToolkitLogo({ slug, name, remote }: { slug: string; name: string; remot
   </span>;
 }
 
+const canConfirmDisconnect = (item: Toolkit) => typeof item.disconnectMarker === "string" && /^[a-f0-9]{64}$/.test(item.disconnectMarker);
+
 function ToolkitGroup({ title, items, label, empty, busy, remote, blocked, onConnect, onDisconnect }: {
   title: string; items: Toolkit[]; label: string; empty?: string; busy: boolean; remote: boolean; blocked: Set<string>;
-  onConnect: (slug: string) => void; onDisconnect: (slug: string) => void;
+  onConnect: (slug: string) => void; onDisconnect: (item: Toolkit) => void;
 }) {
   const heading = useId();
   return <section className="marketplace-section" aria-labelledby={heading}>
@@ -30,7 +32,9 @@ function ToolkitGroup({ title, items, label, empty, busy, remote, blocked, onCon
           <ToolkitLogo slug={item.slug} name={item.name} remote={remote} />
           <div className="grow"><h5 className="set-conn-title">{item.name}</h5><span className="muted small">{label}</span></div>
           {toolkitConnectionState(item) === "disconnected" && <button type="button" className="btn small" disabled={busy || blocked.has(item.slug)} aria-label={"Connect " + item.name} onClick={() => onConnect(item.slug)}>Connect</button>}
-          {toolkitConnectionState(item) === "connected" && <button type="button" className="btn small" disabled={busy} aria-label={"Disconnect " + item.name} onClick={() => onDisconnect(item.slug)}>Disconnect</button>}
+                    {toolkitConnectionState(item) === "connected" && (canConfirmDisconnect(item)
+            ? <button type="button" className="btn small" disabled={busy} aria-label={"Disconnect " + item.name} onClick={() => onDisconnect(item)}>Disconnect</button>
+            : <span className="muted small">Refresh to review this connection before disconnecting.</span>)}
         </header>
       </article>)}
     </div>}
@@ -100,15 +104,27 @@ export function ComposioSection() {
       receipt.failed(error instanceof RpcError && error.code === "not_sent");
     }
   }, "Could not start connection.");
-  const disconnect = (slug: string) => {
-    const target = cache.getSnapshot().result.items.find(item => item.slug === slug);
-    if (!target || toolkitConnectionState(target) !== "connected") return;
-    const name = target.name;
-    if (!window.confirm("Disconnect " + name + " from Composio?")) return;
+  const disconnect = (target: Toolkit) => {
+    const { slug, name, disconnectMarker } = target;
+    if (toolkitConnectionState(target) !== "connected" || !canConfirmDisconnect(target) || cache.scopeVersion() !== version) return;
+    if (!window.confirm("Disconnect the reviewed " + name + " connection from Composio?")) return;
+    if (cache.scopeVersion() !== version || !cache.getSnapshot().result.items.some(item =>
+      item.slug === slug && toolkitConnectionState(item) === "connected" && item.disconnectMarker === disconnectMarker)) return;
     void run(async (isCurrent) => {
-      await transport.request("composio.disconnect", { toolkit: slug });
-      if (isCurrent()) cache.disconnectResult(slug);
-    }, "Could not disconnect app.");
+      try {
+        const result = await transport.request<{ outcome?: string }>("composio.disconnect", { toolkit: slug, disconnectMarker });
+        if (!isCurrent()) return;
+        if (result?.outcome !== "removed-confirmed-connection" && result?.outcome !== "already-disconnected") {
+          throw new Error("Unconfirmed disconnect receipt.");
+        }
+        cache.disconnectResult(slug, result.outcome);
+        void cache.refresh(true);
+      } catch {
+        if (!isCurrent()) return;
+        void cache.refresh(true);
+        throw new Error("Could not confirm disconnection. Review the refreshed connection before trying again.");
+      }
+    }, "Could not confirm disconnection.");
   };
   const toggleTrust = (tool: string, enabled: boolean) => run(async (isCurrent) => {
     await transport.request("composio.trust-read", { tool, enabled });

@@ -1,7 +1,7 @@
 import type { Transport } from "../transport.js";
 
 export type ToolkitConnectionState = "connected" | "disconnected" | "pending" | "unknown" | "no-auth";
-export interface Toolkit { slug: string; name: string; logo?: string; connected: boolean; isNoAuth: boolean; connectionState?: ToolkitConnectionState }
+export interface Toolkit { slug: string; name: string; logo?: string; connected: boolean; isNoAuth: boolean; connectionState?: ToolkitConnectionState; disconnectMarker?: string }
 
 /** Prefer explicit server state. Older false catalog values never prove disconnection. */
 export function toolkitConnectionState(item: Toolkit): ToolkitConnectionState {
@@ -246,15 +246,15 @@ export function createMarketplace(tp: Pick<Transport, "request">, now = Date.now
     },
     pollAuthorization,
     cancelAuthorization() { if (authorization) finishAuthorization("Stopped checking for authorization."); },
-    disconnectResult(slug: string) {
+    disconnectResult(slug: string, outcome: "already-disconnected" | "removed-confirmed-connection") {
       // Invalidate pre-disconnect reads so they cannot put the old status back.
       epoch++;
       requests.clear();
       authorization = null;
       authorizationCheck = null;
-      authorizationNotice = "";
+      authorizationNotice = outcome === "already-disconnected" ? "This connection was already disconnected." : "The reviewed connection was removed. Refreshing current connection status.";
       for (const [key, entry] of cache) {
-        cache.set(key, { ...entry, attempted: null, pending: false, items: entry.items.map((item) => item.slug === slug ? { ...item, connected: false, connectionState: "disconnected" } : item) });
+        cache.set(key, { ...entry, attempted: null, pending: false, items: entry.items.map((item) => item.slug === slug ? { ...item, connected: false, connectionState: "unknown", disconnectMarker: undefined } : item) });
       }
       publish();
     },
