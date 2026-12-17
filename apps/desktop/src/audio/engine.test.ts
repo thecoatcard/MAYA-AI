@@ -176,7 +176,7 @@ it("V08 does not admit a playback chunk if the audio context fails to resume", a
   });
   vi.stubGlobal("AudioWorkletNode", function () { return { port: { postMessage }, connect() {} }; });
   const engine = new AudioEngine();
-  await expect(engine.enqueue("AAA=")).rejects.toThrow("fixture output unavailable");
+  await expect(engine.enqueue("AAA=")).rejects.toMatchObject({ code: "output-blocked", cause: expect.objectContaining({ message: "fixture output unavailable" }) });
   expect(postMessage).not.toHaveBeenCalled();
   engine.close();
 });
@@ -230,6 +230,126 @@ it("V07/V09 bounds queued playback and resets only after current audio drains", 
   expect(drained).toHaveBeenCalledOnce();
   expect(engine.hasPlayback).toBe(false);
   await expect(engine.enqueue("AAA=")).resolves.toBe(true);
+  engine.close();
+});
+
+it("does not open an output for an invalid Live PCM packet", async () => {
+  const ctx = vi.fn();
+  vi.stubGlobal("AudioContext", ctx);
+  const engine = new AudioEngine();
+  for (const packet of [undefined, "", "?", "AA=="]) {
+    await expect(engine.enqueue(packet)).rejects.toMatchObject({ code: "invalid-audio" });
+  }
+  expect(ctx).not.toHaveBeenCalled();
+});
+
+it("starts output resume before any asynchronous module work and shares it with received audio", async () => {
+  const phases: string[] = [];
+  const close = vi.fn(async () => {});
+  const device = { state: "suspended", sampleRate: 24000, destination: {}, close, createAnalyser: () => ({}),
+    resume: async () => { phases.push("resume"); device.state = "running"; },
+    audioWorklet: { addModule: async () => { phases.push("module"); } } };
+  const ctx = vi.fn(() => { phases.push("context"); return device; });
+  const postMessage = vi.fn();
+  vi.stubGlobal("AudioContext", ctx);
+  vi.stubGlobal("AudioWorkletNode", function () { return { port: { postMessage }, connect() {} }; });
+  const engine = new AudioEngine();
+  const prepared = engine.preparePlayback();
+  expect(phases).toEqual(["context", "resume"]);
+  const first = engine.enqueue("AAA=");
+  await expect(prepared).resolves.toBe(true);
+  await expect(first).resolves.toBe(true);
+  expect(ctx).toHaveBeenCalledOnce();
+  expect(phases).toEqual(["context", "resume", "module"]);
+  expect(postMessage).toHaveBeenCalledOnce();
+  engine.close();
+});
+
+it("times out a hung playback resume, closes it and permits fresh local output", async () => {
+  vi.useFakeTimers();
+  const close = vi.fn(async () => {});
+  const postMessage = vi.fn();
+  const stalled = { state: "suspended", resume: () => new Promise(() => {}), close, audioWorklet: { addModule: async () => {} } };
+  const fresh = { state: "running", destination: {}, close, createAnalyser: () => ({}), audioWorklet: { addModule: async () => {} } };
+  const ctx = vi.fn().mockImplementationOnce(() => stalled).mockImplementationOnce(() => fresh);
+  vi.stubGlobal("AudioContext", ctx);
+  vi.stubGlobal("AudioWorkletNode", function () { return { port: { postMessage }, connect() {} }; });
+  const engine = new AudioEngine();
+  try {
+    const expected = expect(engine.preparePlayback()).rejects.toMatchObject({ code: "output-blocked" });
+    await vi.advanceTimersByTimeAsync(3000);
+    await expected;
+    expect(close).toHaveBeenCalledOnce();
+    expect(postMessage).not.toHaveBeenCalled();
+    await expect(engine.preparePlayback()).resolves.toBe(true);
+    await expect(engine.enqueue("AAA=")).resolves.toBe(true);
+    expect(ctx).toHaveBeenCalledTimes(2);
+  } finally { engine.close(); vi.useRealTimers(); }
+});
+
+it("bounds a hung worklet and caps incoming data while output startup is pending", async () => {
+  vi.useFakeTimers();
+  const close = vi.fn(async () => {});
+  vi.stubGlobal("AudioContext", function () { return { state: "running", close, audioWorklet: { addModule: () => new Promise(() => {}) } }; });
+  const worklet = vi.fn();
+  vi.stubGlobal("AudioWorkletNode", worklet);
+  const engine = new AudioEngine();
+  try {
+    const first = engine.enqueue(Buffer.alloc(MAX_PLAYBACK_SAMPLES * 2).toString("base64"));
+    const failure = expect(first).rejects.toMatchObject({ code: "playback-unavailable" });
+    await expect(engine.enqueue("AAA=")).rejects.toMatchObject({ code: "backlog" });
+    await vi.advanceTimersByTimeAsync(3000);
+    await failure;
+    expect(close).toHaveBeenCalledOnce();
+    expect(worklet).not.toHaveBeenCalled();
+    expect(engine.hasPlayback).toBe(false);
+  } finally { engine.close(); vi.useRealTimers(); }
+});
+
+it("closes cancelled worklet startup and retires a failed processor before a fresh context", async () => {
+  const close = vi.fn(async () => {});
+  let release!: () => void;
+  const stalled = new Promise<void>(resolve => { release = resolve; });
+  const fresh = { state: "running", destination: {}, close, createAnalyser: () => ({}), audioWorklet: { addModule: async () => {} } };
+  const ctx = vi.fn().mockImplementationOnce(() => ({ ...fresh, audioWorklet: { addModule: () => stalled } })).mockImplementation(() => fresh);
+  const first = { port: { postMessage: vi.fn(), onmessage: null as any }, connect() {}, onprocessorerror: null as (() => void) | null };
+  const next = { port: { postMessage: vi.fn(), onmessage: null as any }, connect() {}, onprocessorerror: null as (() => void) | null };
+  vi.stubGlobal("AudioContext", ctx);
+  vi.stubGlobal("AudioWorkletNode", vi.fn().mockImplementationOnce(() => first).mockImplementationOnce(() => next));
+  const engine = new AudioEngine();
+  const pending = engine.preparePlayback();
+  await Promise.resolve();
+  engine.close();
+  await expect(pending).resolves.toBe(false);
+  await expect(engine.preparePlayback()).resolves.toBe(true);
+  release();
+  expect(close).toHaveBeenCalledOnce();
+  const failures = engine.onPlaybackFailure = vi.fn();
+  await expect(engine.enqueue("AAA=")).resolves.toBe(true);
+  first.onprocessorerror?.();
+  expect(failures).toHaveBeenCalledWith(expect.objectContaining({ code: "playback-unavailable" }));
+  expect(first.port.onmessage).toBeNull();
+  expect(engine.hasPlayback).toBe(false);
+  await expect(engine.enqueue("AAA=")).resolves.toBe(true);
+  expect(next.port.postMessage).toHaveBeenCalledOnce();
+  engine.close();
+});
+
+it("only falls back from unsupported fixed rate and resamples 24 kHz wire PCM to the actual output rate", async () => {
+  const ctx = vi.fn().mockImplementationOnce(() => { throw new DOMException("fixed rate", "NotSupportedError"); }).mockImplementationOnce(() => ({
+    state: "running", sampleRate: 48000, destination: {}, close: async () => {}, createAnalyser: () => ({}), audioWorklet: { addModule: async () => {} },
+  }));
+  const postMessage = vi.fn();
+  vi.stubGlobal("AudioContext", ctx);
+  vi.stubGlobal("AudioWorkletNode", function () { return { port: { postMessage }, connect() {} }; });
+  const engine = new AudioEngine();
+  const pcm = Buffer.alloc(24000 * 2);
+  for (let i = 0; i < pcm.length; i += 2) pcm.writeInt16LE(8192, i);
+  await expect(engine.enqueue(pcm.toString("base64"))).resolves.toBe(true);
+  expect(ctx.mock.calls).toEqual([[{ sampleRate: 24000 }], []]);
+  const samples: Float32Array = postMessage.mock.calls[0][0].pcm;
+  expect(samples.length).toBe(48000);
+  expect(samples[500]).toBeCloseTo(0.25, 3);
   engine.close();
 });
 

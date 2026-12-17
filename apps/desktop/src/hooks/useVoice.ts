@@ -13,6 +13,15 @@ const isTextInput = (t: EventTarget | null) => {
   const el = t as HTMLElement | null;
   return el?.tagName === "INPUT" || el?.tagName === "TEXTAREA" || el?.tagName === "SELECT" || el?.isContentEditable === true;
 };
+export function livePlaybackNotice(error: unknown): { text: string; retry: boolean } {
+  switch ((error as { code?: unknown } | undefined)?.code) {
+    case "invalid-audio": return { text: "Live Voice sent audio that couldn’t be read. The transcript is still available.", retry: false };
+    case "backlog": return { text: "Live Voice audio arrived faster than it could play. Some audio was skipped; the transcript is still available.", retry: false };
+    case "output-blocked": return { text: "Live Voice couldn’t start local playback. Try audio again to hear the next reply.", retry: true };
+    default: return { text: "Live Voice playback stopped on this device. Try audio again to hear the next reply.", retry: true };
+  }
+}
+
 const isEditable = (t: EventTarget | null) => isTextInput(t) ||
   Boolean((t as Element | null)?.closest?.("button, a, input, textarea, select, [contenteditable], [role=button]"));
 
@@ -42,12 +51,27 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
   const sim = useRef({ talking: false, muted: false, speakUntil: 0 });
   sim.current.talking = talking; sim.current.muted = muted;
 
+  const reportPlayback = useCallback(function report(error: unknown, owner: number) {
+    if (!liveRef.current || owner !== sessionEpoch.current) return;
+    if (!audio.hasPlayback) setStatus("listening");
+    const issue = livePlaybackNotice(error);
+    notify.push({ tone: "error", key: "voice-playback", text: issue.text, ...(issue.retry ? { action: {
+      label: "Try audio again",
+      run: () => {
+        if (!liveRef.current || owner !== sessionEpoch.current) return;
+        // Retry local output only. Never replay the prompt or an earlier audio chunk.
+        void audio.preparePlayback().catch(next => report(next, owner));
+      },
+    } } : {}) });
+  }, [audio]);
+
   useEffect(() => {
     audio.onPlaybackDrained = () => {
       if (liveRef.current) setStatus(status => status === "speaking" ? "listening" : status);
     };
-    return () => { audio.onPlaybackDrained = undefined; };
-  }, [audio]);
+    audio.onPlaybackFailure = error => reportPlayback(error, sessionEpoch.current);
+    return () => { audio.onPlaybackDrained = undefined; audio.onPlaybackFailure = undefined; };
+  }, [audio, reportPlayback]);
 
   // One place decides whether mic audio flows.
   useEffect(() => {
@@ -62,13 +86,9 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
     if (ev === "voice.audio") {
       const owner = sessionEpoch.current;
       if (tp.mock) setStatus("speaking");
-      else void audio.enqueue(d.pcmBase64).then((playing) => {
-        if (playing && liveRef.current && owner === sessionEpoch.current) setStatus("speaking");
-      }).catch(() => {
-        if (!liveRef.current || owner !== sessionEpoch.current) return;
-        if (!audio.hasPlayback) setStatus("listening");
-        notify.push({ tone: "error", key: "voice-playback", text: "Couldn’t play voice audio. Check your audio output." });
-      });
+      else void audio.enqueue(d?.pcmBase64).then((playing) => {
+        if (playing && audio.hasPlayback && liveRef.current && owner === sessionEpoch.current) setStatus("speaking");
+      }).catch(error => reportPlayback(error, owner));
     }
     else if (ev === "voice.caption") {
       const text = typeof d?.text === "string" ? d.text.slice(0, 500) : "";
@@ -89,7 +109,7 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
       setLive(false); setTalking(false); setHandsFree(false); setMuted(false); setPttHeld(false); audio.close(); setStatus("disconnected");
       if (!tp.mock) notify.push({ tone: "error", key: "voice-disconnected", text: voiceDisconnectNotice(d?.error?.kind, d?.code) });
     }
-  }), [tp, audio]);
+  }), [tp, audio, reportPlayback]);
 
   const stopSession = useCallback(() => {
     sessionEpoch.current++;
@@ -110,6 +130,15 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
     attempt.current = controller;
     setCaption(null);
     setStatus("connecting");
+    const owner = sessionEpoch.current;
+    let playbackProblem: unknown;
+    // ensureVoice is entered by Voice/Space before any authorization or transport awaits.
+    // Starting output here retains the user gesture instead of waiting for the first server frame.
+    if (!tp.mock) void audio.preparePlayback().catch((error) => {
+      if (controller.signal.aborted || owner !== sessionEpoch.current) return;
+      if (liveRef.current) reportPlayback(error, owner);
+      else playbackProblem = error;
+    });
     const promise = Promise.resolve().then(async () => {
       let connected = false;
       let setupNotice: string | undefined;
@@ -135,6 +164,7 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
         });
         if (controller.signal.aborted) return false;
         liveRef.current = true; setLive(true); setStatus("listening");
+        if (playbackProblem) reportPlayback(playbackProblem, owner);
         return true;
       } catch (error) {
         if (!controller.signal.aborted) {
@@ -151,7 +181,7 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
     });
     starting.current = { controller, promise };
     return promise;
-  }, [tp, audio, stopSession]);
+  }, [tp, audio, stopSession, reportPlayback]);
 
   const open = useCallback(async (on: boolean) => {
     talkRequested.current = on;

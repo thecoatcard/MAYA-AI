@@ -19,6 +19,8 @@ vi.mock("../audio/engine.js", () => ({ AudioEngine: class {
   muted = true;
   hasPlayback = false;
   onPlaybackDrained?: () => void;
+  onPlaybackFailure?: (error: unknown) => void;
+  preparePlayback = vi.fn(async () => true);
   constructor() { harness.audio = this; }
   setOpen = async () => {};
   startMic = async () => {};
@@ -29,7 +31,7 @@ vi.mock("../audio/engine.js", () => ({ AudioEngine: class {
 vi.mock("../lib/auth.js", () => ({ getAuthApi: () => ({ livePrepare: harness.prepare, liveCancel: async () => {} }) }));
 vi.mock("../lib/layout/store.js", () => ({ layoutStore: { getState: () => ({ activityBar: { active: harness.active } }), setActive: (value: string) => {harness.active=value;} } }));
 vi.mock("../lib/workbench/notify.js", () => ({ notify: { push: vi.fn() } }));
-import { useVoice } from "./useVoice.js";
+import { livePlaybackNotice, useVoice } from "./useVoice.js";
 import { notify } from "../lib/workbench/notify.js";
 import { intents } from "../lib/sidebar/intents.js";
 
@@ -98,6 +100,36 @@ it("V09 keeps Speaking through turnComplete until local playback drains", async 
   harness.audio.hasPlayback = false;
   harness.audio.onPlaybackDrained();
   expect(f.render().status).toBe("listening");
+});
+
+it("primes output before authorization awaits and retries only local output from the toast", async () => {
+  const f = fixture();
+  let ready!: (reply: unknown) => void;
+  harness.prepare.mockImplementation(() => new Promise(resolve => { ready = resolve; }));
+  const start = f.render().toggleVoice();
+  expect(harness.audio.preparePlayback).toHaveBeenCalledOnce();
+  expect(f.tp.request).not.toHaveBeenCalled();
+  await Promise.resolve();
+  ready({ ok: true });
+  await start;
+  harness.audio.enqueue = vi.fn().mockRejectedValue({ code: "output-blocked" });
+  f.event("voice.audio", { pcmBase64: "AAA=" });
+  await Promise.resolve(); await Promise.resolve();
+  const options = vi.mocked(notify.push).mock.calls.at(-1)?.[0];
+  expect(options).toMatchObject({ key: "voice-playback", action: { label: "Try audio again" } });
+  options?.action?.run();
+  expect(harness.audio.preparePlayback).toHaveBeenCalledTimes(2);
+  expect(f.tp.request).toHaveBeenCalledTimes(1);
+  expect(harness.audio.enqueue).toHaveBeenCalledOnce();
+  f.render().stopSession();
+  options?.action?.run();
+  expect(harness.audio.preparePlayback).toHaveBeenCalledTimes(2);
+});
+
+it("distinguishes malformed Live audio and a backed-up output without blaming the output device", () => {
+  expect(livePlaybackNotice({ code: "invalid-audio" })).toMatchObject({ text: expect.stringContaining("couldn’t be read"), retry: false });
+  expect(livePlaybackNotice({ code: "backlog" })).toMatchObject({ text: expect.stringContaining("faster than it could play"), retry: false });
+  expect(livePlaybackNotice({ code: "output-blocked" }).retry).toBe(true);
 });
 
 it("offers a Settings action after failed enrollment preflight without attempting capture or enrollment", async () => {

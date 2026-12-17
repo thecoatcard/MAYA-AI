@@ -1,10 +1,11 @@
 class Playback extends AudioWorkletProcessor {
   constructor() {
     super(); this.q = []; this.off = 0; this.queued = 0;
+    this.cap = (typeof sampleRate === "number" ? sampleRate : 24000) * 5;
     this.port.onmessage = ({ data }) => {
       if (data === "flush") { this.q = []; this.off = 0; this.queued = 0; return; }
       if (!(data?.pcm instanceof Float32Array) || !data.pcm.length) return;
-      if (this.queued + data.pcm.length > 24000 * 5) {
+      if (this.queued + data.pcm.length > this.cap) {
         this.port.postMessage({ epoch: data.epoch, samples: data.pcm.length, overflow: true });
         return;
       }
