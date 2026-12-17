@@ -136,6 +136,38 @@ describe("AiMagic app-session Text Chat", () => {
     expect(blocked.finishReason).toBe("SAFETY");
     expect(delta.mock.calls).toEqual([[{ type: "text", text: "preview" }]]);
   });
+  it("reports a malformed response with safe usage and ID and ignores later output", async () => {
+    const payload = 'data: {"candidates":[{"finishReason":"MALFORMED_RESPONSE","content":{"parts":[{"text":"unusable"}]}}],"usageMetadata":{"promptTokenCount":7}}\n\n'
+      + chunk("not part of the answer", "STOP");
+    const fetchImpl = vi.fn<typeof fetch>(async () => new Response(payload, { headers: { "x-request-id": "req-book-fixture" } }));
+    const delta = vi.fn();
+    await expect(aimagicModel({ token, baseUrl, fetchImpl }).stream!(req, delta)).rejects.toMatchObject({
+      code: "MALFORMED_RESPONSE", usage: { inputTokens: 7 }, requestId: "req-book-fixture",
+    });
+    expect(delta).not.toHaveBeenCalled();
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
+  it("sends an exact provider tool allowlist for a scoped book recovery", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({ text: "fixture" }));
+    await aimagicModel({ token, baseUrl, fetchImpl }).generate({
+      ...req, tools: [{ name: "draft_pdf_chapter", description: "fixture", parameters: { type: "object" } }],
+      requiredTool: "draft_pdf_chapter",
+    });
+    expect(JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body)).toolConfig).toEqual({
+      functionCallingConfig: { mode: "ANY", allowedFunctionNames: ["draft_pdf_chapter"] },
+    });
+  });
+
+  it("preserves the nonstreaming malformed response contract", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({
+      code: "MALFORMED_RESPONSE", usageMetadata: { promptTokenCount: 5 }, request_id: "req-json-fixture",
+    }, { status: 502 }));
+    await expect(aimagicModel({ token, baseUrl, fetchImpl }).generate(req)).rejects.toMatchObject({
+      code: "MALFORMED_RESPONSE", usage: { inputTokens: 5 }, requestId: "req-json-fixture",
+    });
+  });
+
   it("preserves the provider's explicit malformed terminal outcome without reading a later STOP", async () => {
     const malformed = 'data: {"candidates":[{"finishReason":"MALFORMED_FUNCTION_CALL"}],"usageMetadata":{"promptTokenCount":7}}\n\n';
     const cancel = vi.fn();

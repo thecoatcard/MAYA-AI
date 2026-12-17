@@ -3,12 +3,12 @@ import { memorySessionStore } from "./sessions.js";
 import { Rpc, parseLine, type Deps } from "./rpc.js";
 import { LiveStartFailure } from "../shared/liveAvailability.js";
 
-function setup() {
+function setup(reply: (t: string) => Promise<string> = async (t) => t) {
   const events: any[] = [];
   const voice = { endAudio: vi.fn(), sendAudio: vi.fn(), sendText: vi.fn(), close: vi.fn() };
   let vh: any;
   const deps: Deps = {
-    makeAgent: (h) => ({ send: async (t) => { h.onText("echo " + t); return t; } }),
+    makeAgent: (h) => ({ send: async (t) => { const out = await reply(t); h.onText("echo " + out); return out; } }),
     startVoice: async (h) => { vh = h; return voice; },
   };
   const rpc = new Rpc(deps, (event, data) => events.push({ event, data }));
@@ -76,6 +76,40 @@ describe("Rpc", () => {
     release();
     await vi.waitFor(() => expect(events).toContain("chat.done"));
     await rpc.handle({ method: "voice.stop" });
+  });
+
+  it("carries the original PDF brief through a failed Live handoff, without duplicate work", async () => {
+    const s = setup(async text => {
+      if (text === "Write a Java booklet") throw Object.assign(new Error("Fixture malformed model response"), { code: "MALFORMED_RESPONSE" });
+      return text;
+    });
+    await s.rpc.handle({ method: "voice.start" });
+    const v = s.vh().events;
+    const send = (text: string) => v.onChatRequest(text, new AbortController().signal);
+    const brief = "Create a detailed Java PDF book with a table of contents, examples, and exercises.";
+    v.onText(brief, "user");
+    await expect(send("Write a Java booklet")).rejects.toMatchObject({ code: "MALFORMED_RESPONSE" });
+    await vi.waitFor(() => expect(s.events.some(e => e.event === "chat.done")).toBe(true));
+    expect(await send("Try a second write")).toContain("already handed off");
+    v.onTurnComplete();
+    v.onText("Yes.", "user");
+    const resumed = await send("User agreed");
+    expect(resumed).toContain(brief);
+    expect(resumed).toContain("last successful chapter checkpoint");
+    expect(resumed).toContain("do not repeat completed actions");
+    await vi.waitFor(() => expect(s.events.filter(e => e.event === "chat.done")).toHaveLength(2));
+    v.onTurnComplete();
+    v.onText("What time is it?", "user");
+    v.onTurnComplete();
+    v.onText("Yes", "user");
+    expect(await send("Yes")).toBe("Yes");
+    await vi.waitFor(() => expect(s.events.filter(e => e.event === "chat.done")).toHaveLength(3));
+    await s.rpc.handle({ method: "voice.stop" });
+    await s.rpc.handle({ method: "voice.start" });
+    const newVoice = s.vh().events;
+    newVoice.onText("Yes", "user");
+    expect(await newVoice.onChatRequest("Yes", new AbortController().signal)).toBe("Yes");
+    await s.rpc.handle({ method: "voice.stop" });
   });
 
   it("voice lifecycle and audio base64", async () => {

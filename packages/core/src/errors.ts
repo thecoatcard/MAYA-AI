@@ -2,6 +2,19 @@ import { redactSecrets } from "./redact.js";
 import type { Message, Usage } from "./types.js";
 
 export const MALFORMED_FUNCTION_CALL = "MALFORMED_FUNCTION_CALL";
+export const MALFORMED_RESPONSE = "MALFORMED_RESPONSE";
+export class MalformedResponseError extends Error {
+  readonly code = MALFORMED_RESPONSE;
+  readonly requestId?: string;
+  constructor(readonly usage?: Usage, requestId?: unknown) {
+    super("The model returned an unusable response.");
+    this.name = "MalformedResponseError";
+    this.requestId = supportRequestId(requestId);
+  }
+}
+export function isMalformedResponse(error: unknown): boolean {
+  return typeof error === "object" && error !== null && (error as { code?: unknown }).code === MALFORMED_RESPONSE;
+}
 export class MalformedFunctionCallError extends Error {
   readonly code = MALFORMED_FUNCTION_CALL;
   readonly requestId?: string;
@@ -93,6 +106,10 @@ export function describeError(e: unknown): UserError {
   if (isMalformedFunctionCall(e) || /\bMALFORMED_FUNCTION_CALL\b/.test(msg)) {
     const requestId = supportRequestId(x?.requestId);
     return { kind: "tool", title: "Couldn't prepare a tool call", message: "The AI returned an invalid tool request. That request wasn’t executed.", hint: "Review what finished, then ask Maya to continue from the last successful step rather than restarting.", retryable: false, detail: MALFORMED_FUNCTION_CALL, ...(requestId ? { requestId } : {}) };
+  }
+  if (isMalformedResponse(e)) {
+    const requestId = supportRequestId(x?.requestId);
+    return { kind: "tool", title: "The AI couldn’t finish this response", message: "The model returned an unusable response. No tool from that reply ran.", hint: "Ask Maya to continue from the last successful step. You do not need to restart the app.", retryable: false, detail: MALFORMED_RESPONSE, ...(requestId ? { requestId } : {}) };
   }
   if (x?.status === 503 && (x?.code === "MAINTENANCE_MODE" || x?.code === "GENERATION_DISABLED")) {
     const maintenance = x.code === "MAINTENANCE_MODE";

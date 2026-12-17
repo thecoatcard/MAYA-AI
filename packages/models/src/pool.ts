@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { assertProviderCalls, isMalformedFunctionCall, redactError, registerSecret, supportRequestId, type GenerateRequest, type Message, type ModelProvider, type StreamDelta } from "@coatcard/core";
+import { assertProviderCalls, isMalformedFunctionCall, isMalformedResponse, redactError, registerSecret, supportRequestId, type GenerateRequest, type Message, type ModelProvider, type StreamDelta } from "@coatcard/core";
 import { AiMagicError, aimagicModel, gatewayFetch, isAiMagicInputRejection, normalizeBaseUrl, receivedAiMagicModel } from "./aimagic.js";
 
 export interface Slot {
@@ -325,7 +325,7 @@ function createFallbackPool(slots: Slot[], o: PoolOptions, gatewayAccount: boole
       if (req.signal?.aborted) throw e;
       lastRequestId = supportRequestId((e as { requestId?: unknown } | null)?.requestId) ?? lastRequestId;
       // A malformed turn is terminal. A new inference could repeat actions already completed in this turn.
-      if (isMalformedFunctionCall(e) || isAiMagicInputRejection(e) || (e instanceof AiMagicError && e.code === "EMPTY_STREAM_OUTPUT")) throw e;
+      if (isMalformedFunctionCall(e) || isMalformedResponse(e) || isAiMagicInputRejection(e) || (e instanceof AiMagicError && e.code === "EMPTY_STREAM_OUTPUT")) throw e;
       const gate = gatewayAccount ? aiMagicAccountGate(e) : undefined;
       if (gate && e instanceof AiMagicError) {
         if (gate.retryAfterMs !== undefined) accountGate = {

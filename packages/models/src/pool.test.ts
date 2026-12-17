@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import type { GenerateRequest, Message } from "@coatcard/core";
+import { MalformedResponseError, type GenerateRequest, type Message } from "@coatcard/core";
 import { aimagicPool, fallbackPool, ModelsUnavailableError, type Slot } from "./pool.js";
 
 const ok = (t: string) => ({ generate: async () => ({ role: "model" as const, parts: [{ type: "text" as const, text: t }] }) });
@@ -288,6 +288,15 @@ describe("terminal malformed function call", () => {
     const events: unknown[] = [];
     await expect(p.stream!(req, event => events.push(event))).rejects.toMatchObject({ code: "MALFORMED_FUNCTION_CALL" });
     expect(events).toEqual([{ type: "text", text: "partial" }, { type: "reset" }]);
+    expect(alternate).not.toHaveBeenCalled();
+  });
+
+  it("hands an explicit malformed response to the caller without silently trying a second model", async () => {
+    const first = vi.fn(async () => { throw new MalformedResponseError({ inputTokens: 4 }, "fixture-ref"); });
+    const alternate = vi.fn(ok("unexpected redispatch").generate);
+    const p = fallbackPool([slot("a", "k1", "m1", { generate: first }), slot("b", "k2", "m2", { generate: alternate })]);
+    await expect(p.generate(req)).rejects.toMatchObject({ code: "MALFORMED_RESPONSE", requestId: "fixture-ref" });
+    expect(first).toHaveBeenCalledOnce();
     expect(alternate).not.toHaveBeenCalled();
   });
 

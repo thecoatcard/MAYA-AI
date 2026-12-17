@@ -31,6 +31,21 @@ describe("agent delivery, accounting and parallel history", () => {
     if (streaming) expect(onDelta.mock.calls.at(-1)).toEqual([{ type: "reset" }]);
   });
 
+  it("classifies an explicit unusable response, discards fragments, and accounts once without replay", async () => {
+    const onUsage = vi.fn();
+    const onDelta = vi.fn();
+    const stream = vi.fn<NonNullable<ModelProvider["stream"]>>(async (_req, delta) => {
+      delta({ type: "text", text: "Invalid draft fragment" });
+      return msg("", { parts: [], finishReason: "MALFORMED_RESPONSE", usage: { inputTokens: 9 } });
+    });
+    const a = new Agent({ ...settings({ stream, generate: async () => msg("unused") }), onUsage, onDelta });
+    await expect(a.send("fixture")).rejects.toMatchObject({ code: "MALFORMED_RESPONSE" });
+    expect(stream).toHaveBeenCalledOnce();
+    expect(onDelta.mock.calls.at(-1)).toEqual([{ type: "reset" }]);
+    expect(onUsage.mock.calls.map(([usage]) => usage)).toEqual([{ inputTokens: 9 }]);
+    expect(a.history.some(m => m.role === "model")).toBe(false);
+  });
+
   it("TX19 forwards observed stream interruption separately and ignores callbacks after the attempt settled", async () => {
     const onUsage = vi.fn();
     let late: ((usage: { inputTokens: number }) => void) | undefined;

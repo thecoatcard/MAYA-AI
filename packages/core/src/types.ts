@@ -132,6 +132,8 @@ export interface GenerateRequest {
   system: string;
   messages: Message[];
   tools: ToolSpec[];
+  /** Request exactly one named tool where supported; callers must still validate the reply. */
+  requiredTool?: string;
   signal?: AbortSignal;
   /** true => ask for a higher thinking budget/level where the model supports it. Thought summaries are always requested. */
   thinking?: boolean;

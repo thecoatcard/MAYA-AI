@@ -1245,6 +1245,8 @@ export class Rpc {
         const gen = ++this.voiceGen;
         this.voiceUtterance++;
         let input: { utterance: number; text: string; handedOff?: boolean } | undefined;
+        let pdfBrief: { text: string; sessionId: string | undefined; expires: number; sameAccount: () => boolean } | undefined;
+        const isBriefReply = (text: string) => /^(?:yes(?:[, ]+please)?|yeah|sure|go ahead|continue|carry on)[.!?]*$/i.test(text);
         const current = this.workspacePilotCurrent(cwd);
         const vsteps = (this.voiceSteps = new VoiceSteps(this.emit));
         const pilotTools = voiceFilePilotEnabled(this.env) ? createVoiceFilePilot({
@@ -1270,7 +1272,7 @@ export class Rpc {
                 if (role === "user") {
                   const epoch = this.voiceUtterance;
                   if (input?.utterance !== epoch) input = { utterance: epoch, text: "" };
-                  input.text = (input.text ? `${input.text} ${text}` : text).slice(0, 161);
+                  input.text = (input.text ? `${input.text} ${text}` : text).slice(0, 4001);
                 }
                 this.recordVoiceTranscript(role, text);
                 this.emit("voice.transcript", { text, role });
@@ -1280,13 +1282,34 @@ export class Rpc {
                 if (this.chatsInFlight) return "Chat is already working. Wait for it to finish.";
                 const owned = input?.utterance === this.voiceUtterance ? input : undefined;
                 const toolkit = owned && connectorIntent(owned.text);
-                if (toolkit && owned?.handedOff) return "This spoken request was already handed off. Ask again if you want to continue.";
-                if (toolkit && owned) owned.handedOff = true;
-                const result = await this.queueChat(request, this.voiceThinking, [], { gen, signal }, toolkit);
+                const spoken = owned?.text.trim() ?? "";
+                const shortFollowUp = isBriefReply(spoken);
+                const continuing = Boolean(shortFollowUp && pdfBrief && pdfBrief.sessionId === this.sid &&
+                  pdfBrief.expires > Date.now() && pdfBrief.sameAccount());
+                const isPdf = spoken.length <= 4000 && /\bpdf\b/i.test(spoken) &&
+                  /\b(?:book|guide|notes|chapters|manuscript)\b/i.test(spoken) &&
+                  /\b(?:make|create|write|generate|build|draft|compile)\b/i.test(spoken);
+                const ownWork = Boolean(toolkit || isPdf || continuing);
+                if (owned?.handedOff) return "This spoken request was already handed off. Ask again if you want to continue.";
+                if (ownWork && owned) owned.handedOff = true;
+                const text = continuing && pdfBrief
+                  ? "Continue the pending PDF task from the last successful chapter checkpoint. Verify existing progress before writing; do not repeat completed actions or infer permission for anything new. If it is already complete, report the verified output. The current spoken reply was " + JSON.stringify(spoken) + ". Original spoken brief: " + JSON.stringify(pdfBrief.text)
+                  : request;
+                if (!continuing && spoken && owned) pdfBrief = isPdf
+                  ? { text: spoken, sessionId: this.sid, expires: Date.now() + 5 * 60_000, sameAccount: this.connectorScope() } : undefined;
+                const result = await this.queueChat(text, this.voiceThinking, [], { gen, signal }, toolkit);
                 return redactSecrets(result || "No result was returned.").slice(0, 8000);
               },
               onCaption: (text, role) => { if (gen === this.voiceGen) this.emit("voice.caption", { text: text.slice(0, 500), role }); },
-              onTurnComplete: () => { if (gen === this.voiceGen) { this.voiceUtterance++; this.emit("voice.turnComplete", {}); } },
+              onTurnComplete: () => {
+                if (gen !== this.voiceGen) return;
+                // A newer unrelated spoken turn may not need a desktop handoff at all.
+                if (input?.utterance === this.voiceUtterance && !input.handedOff && !isBriefReply(input.text.trim())) {
+                  pdfBrief = undefined;
+                }
+                this.voiceUtterance++;
+                this.emit("voice.turnComplete", {});
+              },
               onInterrupted: () => { if (gen === this.voiceGen) { this.voiceUtterance++; this.emit("voice.interrupted", {}); } },
               onToolStatus: (name, status) => {
                 if (gen !== this.voiceGen) return;

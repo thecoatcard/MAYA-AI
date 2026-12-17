@@ -1,4 +1,4 @@
-import { assertProviderCalls, isRejectedProviderFinish, MALFORMED_FUNCTION_CALL, MalformedFunctionCallError, registerSecret, supportRequestId, type GenerateRequest, type Message, type ModelProvider, type Part, type StreamDelta } from "@coatcard/core";
+import { assertProviderCalls, isRejectedProviderFinish, MALFORMED_FUNCTION_CALL, MalformedFunctionCallError, MALFORMED_RESPONSE, MalformedResponseError, registerSecret, supportRequestId, type GenerateRequest, type Message, type ModelProvider, type Part, type StreamDelta } from "@coatcard/core";
 
 import { gatewayFetch, normalizeBaseUrl } from "./gateway-policy.mjs";
 export { DEFAULT_AIMAGIC_BASE_URL, normalizeBaseUrl, gatewayRequestInit, gatewayFetch } from "./gateway-policy.mjs";
@@ -67,7 +67,7 @@ function generationRejection(code: GenerationRejection, requestId?: string): AiM
   return new AiMagicError(generationRejectionMessages[code], { status: code === "REQUEST_TOO_LARGE" ? 413 : 400, code, requestId });
 }
 
-async function parseErrorResponse(res: Response, streamHeaderId?: string, generation = false): Promise<AiMagicError | MalformedFunctionCallError> {
+async function parseErrorResponse(res: Response, streamHeaderId?: string, generation = false): Promise<AiMagicError | MalformedFunctionCallError | MalformedResponseError> {
   let body: any = null;
   try {
     const ct = res.headers.get("content-type") ?? "";
@@ -93,7 +93,7 @@ async function parseErrorResponse(res: Response, streamHeaderId?: string, genera
   const rawId = streamHeaderId ?? (typeof body?.request_id === "string" ? body.request_id : undefined);
   const requestId = generation ? supportRequestId(rawId) : rawId;
   // Use only known structural evidence; Fastify/provider error text can contain submitted fields.
-  if (generation && (res.status === 400 || res.status === 413) && code !== MALFORMED_FUNCTION_CALL) {
+  if (generation && (res.status === 400 || res.status === 413) && code !== MALFORMED_FUNCTION_CALL && code !== MALFORMED_RESPONSE) {
     if (res.status === 400 && (code === "400" || code === "REQUEST_REJECTED_UPSTREAM")) return generationRejection("REQUEST_REJECTED_UPSTREAM", requestId);
     if (res.status === 413 || code === "FST_ERR_CTP_BODY_TOO_LARGE") return generationRejection("REQUEST_TOO_LARGE", requestId);
     if (code === "INVALID_MODEL") return new AiMagicError("The selected model is not supported.", { status: 400, code, requestId });
@@ -103,6 +103,7 @@ async function parseErrorResponse(res: Response, streamHeaderId?: string, genera
     }
     return generationRejection("REQUEST_INVALID", requestId);
   }
+  if (code === MALFORMED_RESPONSE) return new MalformedResponseError(usageOf(body?.usageMetadata), requestId);
   if (code === MALFORMED_FUNCTION_CALL) return new MalformedFunctionCallError(usageOf(body?.usageMetadata), requestId);
   return new AiMagicError(msg, { status: res.status, code, retryAfterMs, limit, requestId });
 }
@@ -306,6 +307,10 @@ function buildBackendPayload(req: GenerateRequest, model?: string): string {
   if (model && model !== "auto") body.model = model;
   if (req.thinking === true) body.thinkingBudget = 8192;
   else if (req.thinking === false) body.thinkingBudget = 0;
+  if (req.requiredTool !== undefined) {
+    if (req.tools.length !== 1 || req.tools[0]?.name !== req.requiredTool) throw generationRejection("REQUEST_INVALID");
+    body.toolConfig = { functionCallingConfig: { mode: "ANY", allowedFunctionNames: [req.requiredTool] } };
+  }
   if (req.tools?.length) {
     body.tools = [
       {
@@ -421,6 +426,7 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
         fetchImpl: f,
         onRequestId: id => { requestId = id; },
       });
+      if (providerFinish(data.finishReason) === MALFORMED_RESPONSE) throw new MalformedResponseError(usageOf(data.usageMetadata), requestId ?? data.request_id);
       const hasNative = Array.isArray(data.parts) && data.parts.length > 0;
       const rawParts: unknown[] = hasNative ? data.parts! : [
         ...(typeof data.text === "string" && data.text ? [{ text: data.text }] : []),
@@ -502,6 +508,10 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
             if (Number.isFinite(value) && value >= 0) usage[key] = value;
           }
         }
+        const candidateFinish = providerFinish(chunk?.candidates?.[0]?.finishReason);
+        if (chunk?.code === MALFORMED_RESPONSE || candidateFinish === MALFORMED_RESPONSE) {
+          throw new MalformedResponseError(Object.keys(usage).length ? usage : undefined, requestId);
+        }
         if (chunk?.error && chunk.code !== MALFORMED_FUNCTION_CALL) {
           const idle = chunk.code === "STREAM_IDLE_TIMEOUT";
           throw new AiMagicError(idle ? "AiMagic stopped responding before the reply finished." : "AiMagic could not complete the streamed reply.", {
@@ -509,7 +519,6 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
           });
         }
         const block = providerFinish(chunk?.promptFeedback?.blockReason);
-        const candidateFinish = providerFinish(chunk?.candidates?.[0]?.finishReason);
         reason = chunk?.code === MALFORMED_FUNCTION_CALL || candidateFinish === MALFORMED_FUNCTION_CALL ? MALFORMED_FUNCTION_CALL
           : block && block !== "BLOCK_REASON_UNSPECIFIED" ? `BLOCKED:${block}`
           : candidateFinish ?? reason;
@@ -599,10 +608,10 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
       } catch (error) {
         cancelReader();
         if (req.signal?.aborted) throw req.signal.reason ?? error;
-        if (!(error instanceof MalformedFunctionCallError) && Object.keys(usage).length && req.onInterruptedUsage) {
+        if (!(error instanceof MalformedFunctionCallError) && !(error instanceof MalformedResponseError) && Object.keys(usage).length && req.onInterruptedUsage) {
           try { req.onInterruptedUsage({ ...usage }); } catch { /* accounting observers cannot change provider failure */ }
         }
-        if (error instanceof AiMagicError || error instanceof MalformedFunctionCallError) throw error;
+        if (error instanceof AiMagicError || error instanceof MalformedFunctionCallError || error instanceof MalformedResponseError) throw error;
         throw new AiMagicError("Could not finish the AiMagic response. Check your internet connection.", {
           status: 0, code: "NETWORK_ERROR", requestId,
         });

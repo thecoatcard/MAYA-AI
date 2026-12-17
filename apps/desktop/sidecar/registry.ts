@@ -44,7 +44,7 @@ const ragOff = (env: NodeJS.ProcessEnv) => /^(off|0|false|no)$/i.test(env.COATCA
 
 /** Wrap file-producing tools so that, after a SUCCESSFUL run, the produced path lands in the artifact index. */
 const NATIVE_OFFICE = new Set<Tool>(officeTools);
-const OFFICE_OUTPUT_TOOLS = new Set(["create_docx", "edit_docx", "create_pdf", "merge_pdf", "create_xlsx", "edit_xlsx", "create_pptx"]);
+const OFFICE_OUTPUT_TOOLS = new Set(["create_docx", "edit_docx", "create_pdf", "assemble_pdf_book", "merge_pdf", "create_xlsx", "edit_xlsx", "create_pptx"]);
 
 export function trackArtifacts(
   tools: Tool[], record: (cwd: string, path: string) => Promise<void> = recordArtifact,

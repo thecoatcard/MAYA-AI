@@ -5,7 +5,7 @@ import type { ApprovedBy, Permissions } from "./permissions.js";
 import { TOOL_DENIED_MESSAGE, ToolExecutor, type ToolExecution } from "./tool-executor.js";
 import { repairHistory } from "./repair.js";
 import { redactSecrets } from "./redact.js";
-import { assertProviderCalls, isMalformedFunctionCall, MalformedFunctionCallError } from "./errors.js";
+import { assertProviderCalls, isMalformedFunctionCall, MalformedFunctionCallError, isMalformedResponse, MALFORMED_RESPONSE, MalformedResponseError } from "./errors.js";
 import { compactHistory, CONTEXT_TOKENS, estimateTokens, historyEntryCount, MAX_HISTORY_MESSAGES, type CompactionOptions } from "./compaction.js";
 import { isSmallTalk, looksComplex, truncateOutput } from "./prompt.js";
 import { forModel, type ImagePart } from "./images.js";
@@ -172,13 +172,43 @@ export class Agent {
     let sinceNudge = Infinity; // tool rounds since the last reminder
     let nudges = 0;
     let remind = false;
+    const pendingChapter = () => this.todos.some(todo => todo.status !== "completed" &&
+      /\b(?:draft|write)\b.*\bchapter\b|\.pdf-chapter\.json/i.test(todo.content));
+    const savedChapter = (part: Part) => part.type === "result" && !part.isError &&
+      part.name === "draft_pdf_chapter" && /^Saved validated chapter checkpoint /.test(part.output);
+    const resumeBook = /^(?:please\s+)?(?:continue|resume)\b/i.test(userText.trim()) && pendingChapter();
+    let bookCheckpoint = false, bookRecoveryUsed = false, recoverBook = false;
+    if (resumeBook) {
+      const earlier = this.history.slice(0, -1);
+      const lastRequest = earlier.findLastIndex(m => m.role === "user" && m.parts.some(p => p.type === "text"));
+      // Recover only the previous turn's completed book workflow, not arbitrary earlier work.
+      if (lastRequest >= 0) for (const part of earlier.slice(lastRequest + 1).flatMap(m => m.parts)) {
+        if (savedChapter(part)) bookCheckpoint = true;
+        else if (part.type === "result" && !part.isError && part.name !== "todo_read" && part.name !== "todo_write") bookCheckpoint = false;
+      }
+    }
     for (let step = 0; step < maxSteps; step++) {
       check();
       const system = this.o.system + (remind ? todoReminder : "");
       remind = false;
       const all = this.allSpecs();
       const fast = step === 0 && this.o.fastPath !== false && isSmallTalk(userText, this.history.slice(0, -1));
-      const overheadTokens = Math.ceil(system.length / 4) + (fast ? 0 : all.tokens);
+      const recovery = recoverBook;
+      recoverBook = false;
+      const recoveryNames = new Set(["draft_pdf_chapter"]);
+      const specs = recovery ? all.specs.filter(t => recoveryNames.has(t.name)).map(t => ({
+        ...t, description: t.description + " Recovery: issue exactly ONE valid call for the next unfinished chapter. Reuse saved checkpoints. If all chapters already exist, do not write another. Do not redo previous writes or include any prose outside the call.",
+      })) : fast ? [] : all.specs;
+      const overheadTokens = Math.ceil(system.length / 4) + (recovery ? Math.ceil(JSON.stringify(specs).length / 4) : fast ? 0 : all.tokens);
+      const tryBookRecovery = () => {
+        if (!bookCheckpoint || bookRecoveryUsed || this.o.executeTool || this.o.permissions.modes?.get() === "plan" ||
+            !all.specs.some(t => t.name === "draft_pdf_chapter") ||
+            (this.todos.length > 0 && !pendingChapter())) return false;
+        bookRecoveryUsed = true;
+        recoverBook = true;
+        step--;
+        return true;
+      };
       const compaction = this.o.compaction || {};
       // A low compaction trigger is not necessarily the context limit. Reject rather than truncating a turn.
       const sendLimit = Math.max(CONTEXT_TOKENS, compaction.thresholdTokens ?? 0);
@@ -213,7 +243,8 @@ export class Agent {
       const req = {
         system,
         messages,
-        tools: fast ? [] : all.specs,
+        tools: specs,
+        ...(recovery ? { requiredTool: "draft_pdf_chapter" } : {}),
         signal,
         ...(th !== undefined ? { thinking: th } : {}),
         onFirstChunk: () => { tFirst ??= Date.now() - t0; },
@@ -243,6 +274,11 @@ export class Agent {
           if (hasPartial) onDelta({ type: "reset" });
         }
         check();
+        if (isMalformedResponse(error)) {
+          if (hasPartial) onDelta({ type: "reset" });
+          if (error instanceof MalformedResponseError && error.usage) interruptedUsage(error.usage);
+          if (tryBookRecovery()) continue;
+        }
         throw error;
       } finally {
         usageWindowOpen = false;
@@ -254,6 +290,12 @@ export class Agent {
 
       const calls = reply.parts.filter((p): p is Call => p.type === "call");
       const finish = reply.finishReason === "FINISH_REASON_UNSPECIFIED" ? undefined : reply.finishReason;
+      if (finish === MALFORMED_RESPONSE || (recovery && (calls.length !== 1 || !recoveryNames.has(calls[0]!.name)))) {
+        if (hasPartial) onDelta({ type: "reset" });
+        this.reportUsage(reply, modelMs, ttftMs);
+        if (finish === MALFORMED_RESPONSE && tryBookRecovery()) continue;
+        throw new MalformedResponseError();
+      }
       if (isRejectedProviderFinish(finish) || (calls.length > 0 && finish !== undefined && finish !== "STOP")) {
         if (hasPartial) onDelta({ type: "reset" });
         this.reportUsage(reply, modelMs, ttftMs);
@@ -307,6 +349,12 @@ export class Agent {
           results.push(await this.runCall(calls[i], ctx));
           i++;
         }
+      }
+      // Only an actual saved chapter arms recovery. Other effects disarm it; todo updates are bookkeeping.
+      for (const part of results) {
+        if (part.type !== "result" || part.isError) continue;
+        if (savedChapter(part)) bookCheckpoint = true;
+        else if (part.name !== "todo_read" && part.name !== "todo_write") bookCheckpoint = false;
       }
       // Revision rounds are the user steering, not the model looping: they do not use up maxSteps (bounded by MAX_REVISIONS).
       if (this.revisions > revisionsBefore && this.revisions <= MAX_REVISIONS) step--;
