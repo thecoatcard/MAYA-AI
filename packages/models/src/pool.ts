@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { assertProviderCalls, isMalformedFunctionCall, redactError, registerSecret, supportRequestId, type GenerateRequest, type Message, type ModelProvider, type StreamDelta } from "@coatcard/core";
-import { aimagicModel, gatewayFetch, normalizeBaseUrl } from "./aimagic.js";
+import { aimagicModel, gatewayFetch, isAiMagicInputRejection, normalizeBaseUrl } from "./aimagic.js";
 
 export interface Slot {
   /** Display id, e.g. "gemini-2.5-pro#2" (never contains the key). */
@@ -281,7 +281,7 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
       if (req.signal?.aborted) throw e;
       if (sink) lastRequestId = supportRequestId((e as { requestId?: unknown } | null)?.requestId) ?? lastRequestId;
       // A malformed turn is terminal. A new inference could repeat actions already completed in this turn.
-      if (isMalformedFunctionCall(e)) throw e;
+      if (isMalformedFunctionCall(e) || isAiMagicInputRejection(e)) throw e;
       const kind = classify(e);
       errors.push(`${slot.id}: ${kind}`);
       if (kind !== "fatal") reasons.set(slot.id, reasonOf(kind, e));

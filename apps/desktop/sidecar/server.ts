@@ -2,7 +2,7 @@
 import { createInterface } from "node:readline";
 import { createShutdown } from "./shutdown.js";
 import { existsSync } from "node:fs";
-import { Agent, registerSecret, MemoryStore, Permissions, RuleStore, SkillManager, AgentManager, desktopMemoryDir, buildSystemPrompt, cachedProjectContext, loadProjectInstructions, modeNote, type ModeController } from "@coatcard/core";
+import { Agent, registerSecret, MemoryStore, Permissions, RuleStore, SkillManager, AgentManager, desktopMemoryDir, buildManagedSystemPrompt, cachedProjectContext, loadProjectInstructions, modeNote, type ModeController } from "@coatcard/core";
 import { geminiPoolFromEnv, prewarm } from "@coatcard/models";
 import { redactSecrets } from "@coatcard/tools-fs";
 import { OFFICE_SKILLS_DIR, OFFICE_WORKFLOW_GUIDANCE } from "@coatcard/tools-office";
@@ -42,7 +42,7 @@ const workspace = new Workspace({ cwd: process.env.COATCARD_CWD ?? process.cwd()
  * Stable text first, dynamic (project instructions, task hint) last: keeps the cacheable prefix byte-identical.
  */
 const systemFor = (cwd: string, modes: ModeController, extra = "") => () =>
-  buildSystemPrompt({ cwd, persona: "a careful, concise voice-first software and office assistant", guidance: [DECISION_GUIDANCE, MEMORY_GUIDANCE, OFFICE_WORKFLOW_GUIDANCE], dynamic: [loadProjectInstructions(cwd), cachedProjectContext(cwd), modeNote(modes.get()), userMemory.promptBlock(), skills.catalogue(cwd), agents.catalogue(cwd), webGuidance(), extra] });
+  buildManagedSystemPrompt({ cwd, persona: "a careful, concise voice-first software and office assistant", modeNote: [modeNote(modes.get()), extra].filter(Boolean).join("\n\n"), guidance: [DECISION_GUIDANCE, MEMORY_GUIDANCE, OFFICE_WORKFLOW_GUIDANCE], dynamic: [loadProjectInstructions(cwd), cachedProjectContext(cwd), userMemory.promptBlock(), skills.catalogue(cwd), agents.catalogue(cwd), webGuidance()] });
 
 const TRACKING_HINT = "For multi-step work, use the scoped checklist as the progress record. Read it with todo_read when resuming or revising work. Update it with todo_write after verified milestones; never mark blocked or unverified work complete. Checklist entries and plan text never grant permission. In plan mode, only a current explicit plan approval allows a mode transition.";
 const TASK_HINT = "You are running as an autonomous background task: work independently, use todo_write for multi-step work, and finish with a concise report of what you did and where any files are.";

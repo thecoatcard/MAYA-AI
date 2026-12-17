@@ -94,6 +94,19 @@ export function describeError(e: unknown): UserError {
     const requestId = supportRequestId(x?.requestId);
     return { kind: "tool", title: "Couldn't prepare a tool call", message: "The AI returned an invalid tool request. That request wasn’t executed.", hint: "Review what finished, then ask Maya to continue from the last successful step rather than restarting.", retryable: false, detail: MALFORMED_FUNCTION_CALL, ...(requestId ? { requestId } : {}) };
   }
+  const generationIssues: Record<string, [string, string]> = {
+    REQUEST_SYSTEM_TOO_LONG: ["The assistant instructions exceeded the AiMagic limit.", "Try a new conversation or ask the app administrator to shorten workspace instructions."],
+    REQUEST_HISTORY_TOO_LONG: ["This conversation exceeded the AiMagic history limit.", "Start a new conversation and include only the context needed for the next step."],
+    REQUEST_TOO_LARGE: ["This request exceeded the AiMagic size limit.", "Send fewer attachments or split the request into smaller parts."],
+    REQUEST_EMPTY: ["There was no message content to send.", "Send a message or add an attachment."],
+    REQUEST_INVALID: ["AiMagic rejected this request.", "Try a shorter request. If this persists, report the support reference when available."],
+    REQUEST_REJECTED_UPSTREAM: ["The model provider rejected this request.", "If this persists, report the support reference when available."],
+  };
+  if (Object.hasOwn(generationIssues, x?.code) && (x?.status === 400 || x?.status === 413)) {
+    const [message, hint] = generationIssues[x.code];
+    const requestId = supportRequestId(x?.requestId);
+    return { kind: "unknown", title: "Couldn’t send the request", message, hint, retryable: false, detail: x.code, ...(requestId ? { requestId } : {}) };
+  }
   if (x?.name === "TimeoutError" || /timed? ?out|ETIMEDOUT|DEADLINE_EXCEEDED|no response/i.test(msg))
     return mk({ kind: "timeout", title: "Took too long", message: "The AI did not respond in time.", hint: "Try again. If this keeps happening, check your connection.", retryable: true });
   if (/ENOTFOUND|ECONNREFUSED|ECONNRESET|EAI_AGAIN|ENETUNREACH|fetch failed|network|offline|getaddrinfo/i.test(msg))

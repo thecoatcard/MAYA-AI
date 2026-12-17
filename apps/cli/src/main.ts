@@ -3,7 +3,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { readFileSync } from "node:fs";
 import {
-  describeError, logDetail, Agent, Permissions, ToolRegistry, buildSystemPrompt, loadProjectInstructions, newSessionId, saveSession, loadSession, listSessions, latestSessionId,
+  describeError, logDetail, Agent, Permissions, ToolRegistry, buildManagedSystemPrompt, loadProjectInstructions, newSessionId, saveSession, loadSession, listSessions, latestSessionId,
   SkillManager, guardConfigDirs, canAlwaysAllow, applyPatch, redactSecrets, ModeController, RuleStore, cachedProjectContext, formatProjectContext, loadWorkspaceMode, modeNote, MemoryStore, cliMemoryDir, projectInfo, saveWorkspaceMode, MODE_DESCRIPTIONS, type PermissionMode, type PlanReview, type Answer, type DecisionDetail, type Question, type ToolPreview,
 } from "@coatcard/core";
 import { geminiPoolFromEnv, prewarm } from "@coatcard/models";
@@ -239,7 +239,7 @@ const agent = new Agent({
   tools: registry,
   permissions,
   // Rebuilt per model call: stable prefix first, project context + mode note in the dynamic tail.
-  get system() { return buildSystemPrompt({ cwd, guidance: [DECISION_GUIDANCE, MEMORY_GUIDANCE, OFFICE_WORKFLOW_GUIDANCE], dynamic: [loadProjectInstructions(cwd), cachedProjectContext(cwd), modeNote(modes.get()), memory.promptBlock(), skills.catalogue(cwd), agents.catalogue(cwd), webGuidance()] }); },
+  get system() { return buildManagedSystemPrompt({ cwd, modeNote: modeNote(modes.get()), guidance: [DECISION_GUIDANCE, MEMORY_GUIDANCE, OFFICE_WORKFLOW_GUIDANCE], dynamic: [loadProjectInstructions(cwd), cachedProjectContext(cwd), memory.promptBlock(), skills.catalogue(cwd), agents.catalogue(cwd), webGuidance()] }); },
   ctx: { cwd, ask: (q) => askUser(q), showPreview: (p) => { void printPreview(cwd, p); }, reviewPlan },
   onDelta: (d) => {
     if (d.type === "reset") {

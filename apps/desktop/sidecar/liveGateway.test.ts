@@ -208,6 +208,48 @@ describe("Coatcard native Live client", () => {
     session.close();
   });
 
+  it("returns an ordinary completed desktop chat reply to voice", async () => {
+    const s = setup();
+    const onChatRequest = vi.fn(async () => "The synthetic outline is ready.");
+    const opening = startCoatcardLive({ ...s.args, events: { ...s.events, onChatRequest } });
+    await vi.waitFor(() => expect(s.socket).toHaveBeenCalledOnce());
+    s.ws.dispatchEvent(new Event("open"));
+    s.ws.frame(JSON.stringify({ type: "ready", session_id: ticket.session_id }));
+    const session = await opening;
+    s.ws.frame(JSON.stringify({
+      type: "tool_call", call_id: "outline", name: "maya_chat", args: { request: "Outline a book about Java basics" },
+    }));
+    await vi.waitFor(() => expect(s.ws.send).toHaveBeenCalledTimes(2));
+    expect(onChatRequest).toHaveBeenCalledExactlyOnceWith("Outline a book about Java basics", expect.any(AbortSignal));
+    expect(JSON.parse(s.ws.send.mock.calls[1][0])).toEqual({
+      type: "tool_result", call_id: "outline", name: "maya_chat", response: { result: "The synthetic outline is ready." },
+    });
+    session.close();
+  });
+
+  it("reports an ordinary desktop chat failure without replaying or exposing the error", async () => {
+    const s = setup();
+    const onChatRequest = vi.fn(async () => { throw new Error("Synthetic internal detail"); });
+    const opening = startCoatcardLive({ ...s.args, events: { ...s.events, onChatRequest } });
+    await vi.waitFor(() => expect(s.socket).toHaveBeenCalledOnce());
+    s.ws.dispatchEvent(new Event("open"));
+    s.ws.frame(JSON.stringify({ type: "ready", session_id: ticket.session_id }));
+    const session = await opening;
+    s.ws.frame(JSON.stringify({
+      type: "tool_call", call_id: "book", name: "maya_chat", args: { request: "Write a book about Java basics" },
+    }));
+    await vi.waitFor(() => expect(s.ws.send).toHaveBeenCalledTimes(2));
+    expect(onChatRequest).toHaveBeenCalledExactlyOnceWith("Write a book about Java basics", expect.any(AbortSignal));
+    const response = JSON.parse(s.ws.send.mock.calls[1][0]);
+    expect(response).toEqual({
+      type: "tool_result", call_id: "book", name: "maya_chat",
+      response: { error: expect.stringContaining("type the request there if they choose") },
+    });
+    expect(response.response.error).toContain("Do not retry automatically");
+    expect(response.response.error).not.toContain("Synthetic internal detail");
+    session.close();
+  });
+
   it("cancels desktop work on provider cancellation and disconnect and suppresses late results", async () => {
     const s = setup();
     const signals: AbortSignal[] = [];

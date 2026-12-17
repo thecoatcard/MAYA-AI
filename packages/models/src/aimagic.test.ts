@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { aimagicModel } from "./aimagic.js";
+import { AIMAGIC_GENERATION_LIMITS, aimagicModel } from "./aimagic.js";
 import { aimagicPool, aimagicPoolFromEnv, fallbackPool } from "./pool.js";
 
 const baseUrl = "https://aimagicbackend.onrender.com";
@@ -9,6 +9,65 @@ const chunk = (text: string, finishReason?: string) => `data: ${JSON.stringify({
 const sse = (text: string) => new Response(text, { headers: { "Content-Type": "text/event-stream" } });
 
 afterEach(() => vi.unstubAllGlobals());
+
+describe("legacy generation request limits", () => {
+  it("rejects overlong instructions before transport without falling back to another model", async () => {
+    const fetchImpl = vi.fn<typeof fetch>();
+    const model = aimagicPool({ token, baseUrl, fetchImpl, models: ["first", "second"] });
+    const system = "x".repeat(AIMAGIC_GENERATION_LIMITS.systemChars + 1);
+    await expect(model.stream!({ ...req, system }, vi.fn())).rejects.toMatchObject({ status: 400, code: "REQUEST_SYSTEM_TOO_LONG" });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("counts Unicode code points for the system field and accepts exactly 200 earlier entries", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({ text: "Fixture" }));
+    const system = "🟢".repeat(AIMAGIC_GENERATION_LIMITS.systemChars);
+    const messages = Array.from({ length: 201 }, () => req.messages[0]);
+    const model = aimagicModel({ token, baseUrl, fetchImpl });
+    await expect(model.generate({ ...req, system, messages })).resolves.toMatchObject({ parts: [{ text: "Fixture" }] });
+    const wire = JSON.parse(String(fetchImpl.mock.calls[0][1]?.body));
+    expect(wire.systemInstruction).toBe(system);
+    expect(wire.history).toHaveLength(200);
+    await expect(model.generate({ ...req, messages: [...messages, ...req.messages] })).rejects.toMatchObject({ code: "REQUEST_HISTORY_TOO_LONG" });
+    await expect(model.generate({ ...req, messages: [{ role: "user", parts: [] }] })).rejects.toMatchObject({ code: "REQUEST_EMPTY" });
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
+  it("caps the actual UTF-8 request size before fetch", async () => {
+    const fetchImpl = vi.fn<typeof fetch>();
+    const text = "€".repeat(Math.ceil(AIMAGIC_GENERATION_LIMITS.bodyBytes / 3));
+    await expect(aimagicModel({ token, baseUrl, fetchImpl }).generate({ ...req, messages: [{ role: "user", parts: [{ type: "text", text }] }] }))
+      .rejects.toMatchObject({ status: 413, code: "REQUEST_TOO_LARGE" });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [400, "FST_ERR_VALIDATION", "body/systemInstruction must NOT have more than 8192 characters", "REQUEST_SYSTEM_TOO_LONG"],
+    [400, "FST_ERR_VALIDATION", "body/history must NOT have more than 200 items", "REQUEST_HISTORY_TOO_LONG"],
+    [400, "FST_ERR_VALIDATION", "Unmapped fixture with private prose", "REQUEST_INVALID"],
+    [400, "400", "Some model-provider detail", "REQUEST_REJECTED_UPSTREAM"],
+    [413, "FST_ERR_CTP_BODY_TOO_LARGE", "Some attachment data", "REQUEST_TOO_LARGE"],
+  ])("returns safe %s %s diagnostics without replay (%s)", async (status, code, message, expected) => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json(
+      { error: "private fixture detail", code, message }, { status, headers: { "x-request-id": "req-safe-validation" } },
+    ));
+    const model = aimagicPool({ token, baseUrl, fetchImpl, models: ["first", "second"] });
+    const error = await model.stream!(req, vi.fn()).catch(e => e);
+    expect(error).toMatchObject({ status, code: expected, requestId: "req-safe-validation" });
+    expect(error.message).not.toContain("private fixture detail");
+    expect(error.message).not.toContain(message);
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
+  it("still switches models for an explicit INVALID_MODEL response without returning the provider text", async () => {
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ code: "INVALID_MODEL", error: "fixture model detail" }, { status: 400 }))
+      .mockResolvedValueOnce(sse(chunk("Using alternate model", "STOP")));
+    const model = aimagicPool({ token, baseUrl, fetchImpl, models: ["first", "second"] });
+    await expect(model.stream!(req, vi.fn())).resolves.toMatchObject({ parts: [{ text: "Using alternate model" }] });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+});
 
 describe("AiMagic app-session Text Chat", () => {
   it("preserves the provider's explicit malformed terminal outcome without reading a later STOP", async () => {

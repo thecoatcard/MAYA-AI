@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { runGuardedWorker, type GuardedWorkerPolicy } from "./guarded-worker.js";
 import {
-  AGENT_LIMITS, Agent, CappedModeController, advertisedDescription, buildSystemPrompt, frameAgentResult, modeNote, resolveAgentTools,
+  AGENT_LIMITS, Agent, CappedModeController, advertisedDescription, buildManagedSystemPrompt, frameAgentResult, modeNote, resolveAgentTools,
   type AgentManager, type AgentDetail, type Message, type ModelProvider, type Permissions, type SkillManager, type Tool, type ToolContext, type ToolRegistry,
 } from "@coatcard/core";
 
@@ -124,11 +124,11 @@ export function makeSpawnAgentTool(d: SpawnAgentDeps): Tool {
       tools: reg,
       permissions,
       get system() {
-        return buildSystemPrompt({
+        return buildManagedSystemPrompt({
           cwd, persona: `a sub-agent working for Coatcard`,
           toolNames: names,
-          dynamic: [modeNote(capped.get()), AGENT_FRAME(def), skillLines.length ? `Skills you may load with use_skill:\n${skillLines.join("\n")}` : undefined,
-            "If an action is refused or denied, do not retry it or look for a way around it; report it in your final answer."],
+          modeNote: [modeNote(capped.get()), "If an action is refused or denied, do not retry it or look for a way around it; report it in your final answer."].filter(Boolean).join("\n\n"),
+          dynamic: [AGENT_FRAME(def), skillLines.length ? `Skills you may load with use_skill:\n${skillLines.join("\n")}` : undefined],
         });
       },
       ctx: { cwd, signal, ask: ctx.ask, markUntrusted: (reason: string) => { permissions.markTainted(reason); } },

@@ -110,13 +110,17 @@ export async function startCoatcardLive(o: LiveGatewayOptions): Promise<VoiceSes
       const controller = new AbortController();
       calls.set(id, controller);
       let response: { result: string } | { error: string };
-      try {
-        const request = (args as { request?: unknown } | null)?.request;
-        if (typeof request !== "string" || !request.trim() || request.length > 8000 || Object.keys(args as object).length !== 1)
-          throw new Error("Invalid chat request");
-        response = { result: await chat(request.trim(), controller.signal) };
-      } catch {
+      const request = (args as { request?: unknown } | null)?.request;
+      if (typeof request !== "string" || !request.trim() || request.length > 8000 || Object.keys(args as object).length !== 1) {
         response = { error: "Desktop chat could not complete this request. Do not retry automatically." };
+      } else {
+        try {
+          response = { result: await chat(request.trim(), controller.signal) };
+        } catch {
+          response = {
+            error: "Desktop chat did not finish this request. Ask the user to check desktop chat. They can type the request there if they choose to try again. Do not retry automatically.",
+          };
+        }
       }
       if (closed || !calls.delete(id)) return;
       const frame = { type: "tool_result", call_id: id, name: "maya_chat", response };

@@ -47,7 +47,26 @@ export class AiMagicError extends Error {
 }
 
 
-async function parseErrorResponse(res: Response, streamHeaderId?: string): Promise<AiMagicError | MalformedFunctionCallError> {
+export const AIMAGIC_GENERATION_LIMITS = { systemChars: 8192, historyItems: 200, bodyBytes: 20 * 1024 * 1024 } as const;
+
+const generationRejectionMessages = {
+  REQUEST_SYSTEM_TOO_LONG: "The assistant instructions exceed the AiMagic request limit.",
+  REQUEST_HISTORY_TOO_LONG: "The conversation exceeds the AiMagic history limit.",
+  REQUEST_TOO_LARGE: "The request exceeds the AiMagic size limit.",
+  REQUEST_EMPTY: "The AiMagic request had no message content.",
+  REQUEST_INVALID: "AiMagic rejected the request.",
+  REQUEST_REJECTED_UPSTREAM: "The model provider rejected the request.",
+} as const;
+type GenerationRejection = keyof typeof generationRejectionMessages;
+
+export function isAiMagicInputRejection(error: unknown): boolean {
+  return error instanceof AiMagicError && Object.hasOwn(generationRejectionMessages, error.code);
+}
+function generationRejection(code: GenerationRejection, requestId?: string): AiMagicError {
+  return new AiMagicError(generationRejectionMessages[code], { status: code === "REQUEST_TOO_LARGE" ? 413 : 400, code, requestId });
+}
+
+async function parseErrorResponse(res: Response, streamHeaderId?: string, generation = false): Promise<AiMagicError | MalformedFunctionCallError> {
   let body: any = null;
   try {
     const ct = res.headers.get("content-type") ?? "";
@@ -70,7 +89,19 @@ async function parseErrorResponse(res: Response, streamHeaderId?: string): Promi
   const resetSec = Number(body?.reset_in_seconds);
   const retryAfterMs = Number.isFinite(resetSec) && resetSec > 0 ? resetSec * 1000 : undefined;
   const limit = Number.isFinite(Number(body?.limit)) ? Number(body.limit) : undefined;
-  const requestId = streamHeaderId ?? (typeof body?.request_id === "string" ? body.request_id : undefined);
+  const rawId = streamHeaderId ?? (typeof body?.request_id === "string" ? body.request_id : undefined);
+  const requestId = generation ? supportRequestId(rawId) : rawId;
+  // Use only known structural evidence; Fastify/provider error text can contain submitted fields.
+  if (generation && (res.status === 400 || res.status === 413) && code !== MALFORMED_FUNCTION_CALL) {
+    if (res.status === 400 && code === "400") return generationRejection("REQUEST_REJECTED_UPSTREAM", requestId);
+    if (res.status === 413 || code === "FST_ERR_CTP_BODY_TOO_LARGE") return generationRejection("REQUEST_TOO_LARGE", requestId);
+    if (code === "INVALID_MODEL") return new AiMagicError("The selected model is not supported.", { status: 400, code, requestId });
+    if (code === "FST_ERR_VALIDATION" && typeof body?.message === "string") {
+      if (/^body\/systemInstruction\s+must NOT have more than 8192 characters\b/.test(body.message)) return generationRejection("REQUEST_SYSTEM_TOO_LONG", requestId);
+      if (/^body\/history\s+must NOT have more than 200 items\b/.test(body.message)) return generationRejection("REQUEST_HISTORY_TOO_LONG", requestId);
+    }
+    return generationRejection("REQUEST_INVALID", requestId);
+  }
   if (code === MALFORMED_FUNCTION_CALL) return new MalformedFunctionCallError(usageOf(body?.usageMetadata), requestId);
   return new AiMagicError(msg, { status: res.status, code, retryAfterMs, limit, requestId });
 }
@@ -85,6 +116,7 @@ async function jsonRequest<T>(
     signal?: AbortSignal;
     fetchImpl?: typeof fetch;
     onRequestId?: (requestId?: string) => void;
+    generationBody?: string;
   } = {},
 ): Promise<T> {
   if (opts.token) registerSecret(opts.token);
@@ -92,14 +124,15 @@ async function jsonRequest<T>(
   const baseUrl = normalizeBaseUrl(opts.baseUrl);
   const headers: Record<string, string> = { Accept: "application/json" };
   if (opts.token) headers.Authorization = `Bearer ${opts.token}`;
-  if (opts.body !== undefined) headers["Content-Type"] = "application/json";
+  const body = opts.generationBody ?? (opts.body === undefined ? undefined : JSON.stringify(opts.body));
+  if (body !== undefined) headers["Content-Type"] = "application/json";
 
   let res: Response;
   try {
     res = await gatewayFetch(baseUrl, path, {
-      method: opts.method ?? (opts.body !== undefined ? "POST" : "GET"),
+      method: opts.method ?? (body !== undefined ? "POST" : "GET"),
       headers,
-      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      body,
       signal: opts.signal,
     }, f);
   } catch (err) {
@@ -111,7 +144,7 @@ async function jsonRequest<T>(
   }
   const requestId = opts.onRequestId ? supportRequestId(res.headers.get("x-request-id")) : undefined;
   opts.onRequestId?.(requestId);
-  if (!res.ok) throw await parseErrorResponse(res, requestId);
+  if (!res.ok) throw await parseErrorResponse(res, requestId, opts.generationBody !== undefined);
   return (await res.json()) as T;
 }
 
@@ -229,11 +262,14 @@ function messageToParts(m: Message): any[] {
   );
 }
 
-function buildBackendPayload(req: GenerateRequest, model?: string): Record<string, unknown> {
+function buildBackendPayload(req: GenerateRequest, model?: string): string {
   const history: Array<{ role: "user" | "model" | "function"; parts: any[] }> = [];
 
-  // System prompt bounding is handled upstream by buildSystemPromptBounded().
+  // Only the prompt builder knows which sections are safe to omit. AJV counts Unicode code points.
   const sys = (req.system ?? "").trim();
+  if (sys.length > AIMAGIC_GENERATION_LIMITS.systemChars && Array.from(sys).length > AIMAGIC_GENERATION_LIMITS.systemChars) {
+    throw generationRejection("REQUEST_SYSTEM_TOO_LONG");
+  }
   const systemInstruction = sys.length > 0 ? sys : undefined;
 
   const msgs = req.messages ?? [];
@@ -253,6 +289,8 @@ function buildBackendPayload(req: GenerateRequest, model?: string): Record<strin
     }
   }
 
+  if (!lastParts.length) throw generationRejection("REQUEST_EMPTY");
+  if (history.length > AIMAGIC_GENERATION_LIMITS.historyItems) throw generationRejection("REQUEST_HISTORY_TOO_LONG");
   const body: Record<string, unknown> = {
     parts: lastParts,
   };
@@ -272,7 +310,9 @@ function buildBackendPayload(req: GenerateRequest, model?: string): Record<strin
       },
     ];
   }
-  return body;
+  const serialized = JSON.stringify(body);
+  if (Buffer.byteLength(serialized, "utf8") > AIMAGIC_GENERATION_LIMITS.bodyBytes) throw generationRejection("REQUEST_TOO_LARGE");
+  return serialized;
 }
 
 const usageOf = (u: any): Message["usage"] | undefined =>
@@ -333,6 +373,7 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
 
   return {
     async generate(req) {
+      req.signal?.throwIfAborted();
       const payload = buildBackendPayload(req, opts.model);
       let requestId: string | undefined;
       const data = await jsonRequest<{
@@ -345,7 +386,7 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
         method: "POST",
         token: opts.token,
         baseUrl,
-        body: payload,
+        generationBody: payload,
         signal: req.signal,
         fetchImpl: f,
         onRequestId: id => { requestId = id; },
@@ -363,6 +404,7 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
     },
 
     async stream(req, onDelta: (d: StreamDelta) => void) {
+      req.signal?.throwIfAborted();
       const payload = buildBackendPayload(req, opts.model);
       let res: Response;
       try {
@@ -373,7 +415,7 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
             Accept: "text/event-stream",
             Authorization: `Bearer ${opts.token}`,
           },
-          body: JSON.stringify(payload),
+          body: payload,
           signal: req.signal,
         }, f);
       } catch (err) {
@@ -387,7 +429,7 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
       req.signal?.throwIfAborted();
       const requestId = supportRequestId(res.headers.get("x-request-id"));
       if (!res.ok) {
-        const error = await parseErrorResponse(res, requestId);
+        const error = await parseErrorResponse(res, requestId, true);
         req.signal?.throwIfAborted();
         throw error;
       }

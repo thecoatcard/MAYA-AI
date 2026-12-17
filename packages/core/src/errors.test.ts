@@ -25,6 +25,13 @@ describe("describeError", () => {
   it("network", () => expect(describeError(new Error("getaddrinfo ENOTFOUND generativelanguage.googleapis.com")).kind).toBe("network"));
   it("timeout", () => expect(describeError(new Error("request timed out")).kind).toBe("timeout"));
   it("cancelled", () => expect(describeError(Object.assign(new Error("This operation was aborted"), { name: "AbortError" })).kind).toBe("cancelled"));
+  it("gives safe actionable generation-rejection diagnostics without copying raw messages", () => {
+    const fields = { code: "REQUEST_SYSTEM_TOO_LONG", status: 400, message: "fixture private request", requestId: "req-safe-input" };
+    expect(describeError(fields)).toMatchObject({ retryable: false, detail: "REQUEST_SYSTEM_TOO_LONG", requestId: "req-safe-input", message: expect.stringContaining("instructions") });
+    expect(JSON.stringify(describeError(fields))).not.toContain(fields.message);
+    expect(describeError({ ...fields, requestId: "not a safe ref" }).requestId).toBeUndefined();
+  });
+
   it("keeps only a safe support reference on terminal malformed-call output", () => {
     const error = { code: "MALFORMED_FUNCTION_CALL", message: "Unparsed provider detail", requestId: "req-fixture-safe" };
     expect(describeError(error)).toMatchObject({ requestId: "req-fixture-safe", retryable: false, message: expect.stringContaining("wasn’t executed") });

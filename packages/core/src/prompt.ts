@@ -67,6 +67,13 @@ export function buildSystemPrompt(p: SystemPromptParts): string {
  * model-facing note while keeping UNTRUSTED_NOTICE and modeNote uncut.
  */
 export const MAX_SYSTEM_INSTRUCTION_CHARS = 8192;
+/** Reserve for agent-loop reminders added after building the application prompt. */
+export const MANAGED_SYSTEM_HEADROOM_CHARS = 256;
+
+/** Budget a managed gateway prompt by section, never by blindly slicing its final text. */
+export function buildManagedSystemPrompt(p: SystemPromptParts): string {
+  return buildSystemPromptBounded(p, MAX_SYSTEM_INSTRUCTION_CHARS - MANAGED_SYSTEM_HEADROOM_CHARS).system;
+}
 
 interface HeadEntry {
   text: string;
