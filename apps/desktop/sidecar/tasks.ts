@@ -74,9 +74,13 @@ const toSummary = (t: Task): TaskSummary => {
   return structuredClone({ ...rest, stepCount: steps.length, outputLength: output.length });
 };
 
+type TaskRun = { agent?: TaskAgentLike; cancelled: boolean };
+
 export class TaskManager {
   private tasks: Task[] = [];
-  private live = new Map<string, { agent?: TaskAgentLike; cancelled: boolean }>();
+  private live = new Map<string, TaskRun>();
+  // A cancelled send can still be draining at the provider. Keep its slot until settlement.
+  private admitted = new Set<TaskRun>();
   private cwd: string;
   private timer?: ReturnType<typeof setTimeout>;
   constructor(private o: {
@@ -127,7 +131,11 @@ export class TaskManager {
     const t = this.find(id);
     return structuredClone(t);
   }
-  runningCount(): number { return this.live.size; }
+  runningCount(): number {
+    let count = this.admitted.size;
+    for (const pending of this.live.values()) if (!this.admitted.has(pending)) count++;
+    return count;
+  }
   private find(id: string): Task {
     const t = this.tasks.find((x) => x.id === id);
     if (!t) throw new Error("unknown task id");
@@ -212,7 +220,7 @@ export class TaskManager {
   }
 
   private guardCap() {
-    if (this.live.size >= this.max()) throw new Error(`Too many tasks running (max ${this.max()}). Wait for one to finish or cancel it.`);
+    if (this.runningCount() >= this.max()) throw new Error(`Too many tasks running or stopping (max ${this.max()}). Wait for a slot to become available.`);
   }
   private build(prompt: string, title: string | undefined, status: TaskStatus, mode?: PermissionMode): Task {
     const p = prompt.trim();
@@ -229,19 +237,21 @@ export class TaskManager {
   }
 
   private launch(task: Task) {
-    const state: { agent?: TaskAgentLike; cancelled: boolean } = { cancelled: false };
+    const state: TaskRun = { cancelled: false };
     this.live.set(task.id, state);
+    const current = () => this.live.get(task.id) === state && !state.cancelled;
     this.changed(task);
     this.o.activity?.("task", `Task started: ${task.title}`, "running");
     const cwd = this.cwd;
     const stepOf = (callId: string) => task.steps.find((s) => s.id === callId);
     (async () => {
       try {
+        if (!current()) return;
         state.agent = this.o.makeAgent({
           taskId: task.id, cwd, mode: task.mode,
-          onTool: (name, _args, status) => this.o.activity?.("task", `${task.title.slice(0, 30)}: ${name}`, status),
+          onTool: (name, _args, status) => { if (current()) this.o.activity?.("task", `${task.title.slice(0, 30)}: ${name}`, status); },
           onToolStart: (name, args, callId) => {
-            if (state.cancelled) return;
+            if (!current()) return;
             const step: TaskStep = { id: callId, name, summary: summarizeStepArgs(args, name), status: "running", startedAt: new Date().toISOString() };
             task.steps.push(step);
             if (task.steps.length > TASK_LIMITS.steps) task.steps.splice(0, task.steps.length - TASK_LIMITS.steps);
@@ -249,7 +259,7 @@ export class TaskManager {
             this.persistSoon();
           },
           onToolEnd: (name, args, info, callId) => {
-            if (state.cancelled) return;
+            if (!current()) return;
             let step = callId ? stepOf(callId) : undefined;
             if (!step) { // agent did not report a start
               step = { id: callId ?? randomUUID(), name, summary: summarizeStepArgs(args, name), status: "running", startedAt: new Date().toISOString() };
@@ -265,35 +275,43 @@ export class TaskManager {
           onText: (text) => this.appendOutput(task, state, text),
           onDelta: (d) => { if (d.type === "text") this.appendOutput(task, state, d.text); },
           onTodos: (todos) => {
-            if (this.live.get(task.id) !== state || state.cancelled) return;
+            if (!current()) return;
             task.todos = normalizeTodos(todos);
             this.changed(task);
           },
         });
         const images: ImagePart[] = this.o.loadImages && task.images?.length ? await this.o.loadImages(task) : [];
+        if (!current()) return;
         let text = task.prompt;
         if (this.o.expandPrompt && /(^|[\s([{,;=])@|^\s*\//.test(task.prompt)) { // plain prompts skip the async hop
           const ex = await this.o.expandPrompt(task.prompt, task.id);
           if (typeof ex === "string") text = ex; else { text = ex.text; images.push(...(ex.images ?? [])); }
         }
-        const out = await (images.length ? state.agent.send(text, { images }) : state.agent.send(text));
-        if (state.cancelled) return this.finish(task, "cancelled");
+        if (!current()) return;
+        this.admitted.add(state);
+        let out: string;
+        try {
+          out = await (images.length ? state.agent.send(text, { images }) : state.agent.send(text));
+        } finally {
+          this.admitted.delete(state);
+        }
+        if (!current()) return;
         task.result = redactSecrets(out || "(no output)").slice(0, TASK_LIMITS.result);
-        this.finish(task, "done");
+        this.finish(task, state, "done");
       } catch (e) {
-        if (state.cancelled) return this.finish(task, "cancelled");
+        if (!current()) return;
         try { console.error(`[coatcard] task ${task.id}: ${logDetail(e)}`); } catch { /* ignore */ }
         const ue = describeError(e instanceof Error && !(e as any).summary ? Object.assign(new Error(redactSecrets(e.message)), { name: e.name, status: (e as any).status }) : e);
         const rs = (s: string, n: number) => redactSecrets(s).slice(0, n);
         task.error = { ...ue, message: rs(ue.message, 300), ...(ue.hint ? { hint: rs(ue.hint, 240) } : {}), ...(ue.detail ? { detail: rs(ue.detail, 220) } : {}) };
         task.result = rs(ue.kind === "unknown" ? ue.message : [ue.title, ue.message, ue.hint].filter(Boolean).join(" - "), 600);
-        this.finish(task, "failed");
+        this.finish(task, state, "failed");
       }
     })();
   }
 
-  private appendOutput(task: Task, state: { cancelled: boolean }, text: string) {
-    if (state.cancelled || !text) return;
+  private appendOutput(task: Task, state: TaskRun, text: string) {
+    if (this.live.get(task.id) !== state || state.cancelled || !text) return;
     const t = redactSecrets(text);
     task.output = (task.output + t).slice(-TASK_LIMITS.output);
     this.o.emitEvent?.("task.output", { taskId: task.id, text: t });
@@ -323,9 +341,8 @@ export class TaskManager {
       return toSummary(task);
     }
     st.cancelled = true;
-    this.o.onSettled?.(id);
+    this.finish(task, st, "cancelled"); // UI settles immediately; admitted work releases capacity on promise settlement.
     try { st.agent?.abort?.(); } catch { /* ignore */ }
-    this.finish(task, "cancelled"); // immediate; the late send() rejection is ignored (already settled)
     return toSummary(task);
   }
 
@@ -333,8 +350,8 @@ export class TaskManager {
     for (const id of [...this.live.keys()]) { try { this.cancel(id); } catch { /* ignore */ } }
   }
 
-  private finish(task: Task, status: TaskStatus) {
-    if (!this.live.has(task.id)) return; // already settled
+  private finish(task: Task, state: TaskRun, status: TaskStatus) {
+    if (this.live.get(task.id) !== state) return; // settled, deleted, or replaced by a later run
     this.live.delete(task.id);
     task.status = status;
     delete task.waitingForUser;

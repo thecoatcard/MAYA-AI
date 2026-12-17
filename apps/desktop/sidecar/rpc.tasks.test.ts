@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { TaskManager } from "./tasks.js";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -30,6 +31,71 @@ async function setup(taskAgent: Deps["makeTaskAgent"], mode: "manual" | "plan" |
   const ok = async (method: string, params?: any) => { const r = await call(method, params); if (r.error) throw new Error(r.error); return r.result as any; };
   return { rpc, cwd, events, call, ok, modes, of: (e: string) => events.filter((x) => x.event === e).map((x) => x.data) };
 }
+
+describe("background task admission ownership", () => {
+  it.each(["images", "mentions"] as const)("cancel during %s preparation never admits a model send", async (phase) => {
+    const cwd = await tmp();
+    let ready!: () => void;
+    const preparation = new Promise<void>(resolve => { ready = resolve; });
+    const send = vi.fn(async () => "not expected");
+    const loadImages = vi.fn(async () => { await preparation; return []; });
+    const expandPrompt = vi.fn(async () => { await preparation; return "expanded"; });
+    const tasks = new TaskManager({ cwd, makeAgent: () => ({ send }), loadImages, expandPrompt, emit: () => {} });
+    const t = tasks.create("Summarize @fixture.txt");
+    if (phase === "images") tasks.setImages(t.id, [{ id: "fixture", name: "fixture.png", mime: "image/png", bytes: 5 }]);
+    tasks.start(t.id);
+    expect(phase === "images" ? loadImages : expandPrompt).toHaveBeenCalledOnce();
+    expect(tasks.cancel(t.id).status).toBe("cancelled");
+    ready();
+    await tick();
+    expect(send).not.toHaveBeenCalled();
+    expect(tasks.get(t.id).status).toBe("cancelled");
+    expect(tasks.runningCount()).toBe(0);
+  });
+
+  it("an older cancelled send may settle without changing the new run of the same task", async () => {
+    const cwd = await tmp();
+    const replies: ((value: string) => void)[] = [];
+    const tasks = new TaskManager({
+      cwd, makeAgent: () => ({ send: () => new Promise(resolve => { replies.push(resolve); }) }), emit: () => {},
+    });
+    const t = tasks.create("write outline");
+    tasks.start(t.id);
+    tasks.cancel(t.id);
+    tasks.start(t.id);
+    expect(replies).toHaveLength(2);
+    replies[0]!("old result");
+    await tick();
+    expect(tasks.get(t.id)).toMatchObject({ status: "running" });
+    expect(tasks.get(t.id).result).toBeUndefined();
+    replies[1]!("new result");
+    await until(() => tasks.runningCount() === 0);
+    expect(tasks.get(t.id)).toMatchObject({ status: "done", result: "new result" });
+  });
+
+  it("only releases a cancelled provider slot after the pending request settles", async () => {
+    const cwd = await tmp();
+    const releases: ((reason: Error) => void)[] = [];
+    const tasks = new TaskManager({
+      cwd, max: 1,
+      makeAgent: () => ({ send: () => new Promise((_, reject) => { releases.push(reject); }), abort: () => {} }),
+      emit: () => {},
+    });
+    const a = tasks.create("one"), b = tasks.create("two");
+    tasks.start(a.id);
+    expect(tasks.cancel(a.id).status).toBe("cancelled");
+    expect(tasks.runningCount()).toBe(1);
+    expect(() => tasks.start(b.id)).toThrow(/Too many tasks/);
+    expect(releases).toHaveLength(1);
+    releases[0]!(new Error("Cancelled"));
+    await until(() => tasks.runningCount() === 0);
+    expect(tasks.start(b.id).status).toBe("running");
+    tasks.cancel(b.id);
+    releases[1]!(new Error("Cancelled"));
+    await until(() => tasks.runningCount() === 0);
+    expect(tasks.get(b.id).status).toBe("cancelled");
+  });
+});
 
 describe("tasks.* CRUD", () => {
   it("create (queued) -> start -> streams step/output -> done; get returns log; list is summary only", async () => {
@@ -88,8 +154,8 @@ describe("tasks.* CRUD", () => {
     expect(s.of("permission.cancel").length).toBe(1);
     expect(aborted.length).toBe(1);
     expect((await s.ok("tasks.list")).some((t: any) => t.id === ids[0])).toBe(false);
-    // a slot is free again
-    await s.ok("tasks.start", { id: ids[3] });
+    // Its fake provider never settles after abort: cancelled UI does not free a remote slot.
+    expect((await s.call("tasks.start", { id: ids[3] })).error).toMatch(/Too many tasks/);
     // cancel a queued task
     const q = (await s.ok("tasks.create", { prompt: "q" })).id;
     expect((await s.ok("tasks.cancel", { id: q })).task.status).toBe("cancelled");

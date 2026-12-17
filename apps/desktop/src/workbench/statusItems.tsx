@@ -136,34 +136,81 @@ export function BackendItem() {
   );
 }
 
-import { getAuthApi, type AiMagicQuota } from "../lib/auth.js";
+import { getAuthApi, type AuthSession } from "../lib/auth.js";
 
-interface Conn { id: string; name?: string; configured?: boolean; detail?: string }
-/** AiMagic account & live quota status from `connections.status` + `auth.quota()`. */
+type AccountIndicator =
+  | { kind: "checking" | "unavailable" | "configured" | "signed-out" | "expired" | "syncing" }
+  | { kind: "verified"; quota: AuthSession["quota"] };
+
+function accountIndicator(session: AuthSession): AccountIndicator {
+  if (session.expired) return { kind: "expired" };
+  if (session.offline || session.verification === "denied") return { kind: "unavailable" };
+  if (session.verification === "unverified") return { kind: "configured" };
+  if (!session.authenticated) return { kind: "signed-out" };
+  if (session.sidecarSync === "pending") return { kind: "syncing" };
+  return session.verification === "verified" && session.email
+    ? { kind: "verified", quota: session.quota }
+    : { kind: "configured" };
+}
+
+/** Read an account-scoped quota snapshot, never a separate potentially stale quota receipt. */
 export function ModelItem() {
   const tp = useTransport();
   const wb = useWorkbench();
-  const [list, setList] = useState<Conn[] | null>(null);
-  const [quota, setQuota] = useState<AiMagicQuota | null>(null);
+  const [sample, setSample] = useState<{ transport: typeof tp; indicator: AccountIndicator } | null>(null);
   useEffect(() => {
     let alive = true;
+    let generation = 0;
     const auth = getAuthApi();
+    const show = (indicator: AccountIndicator) => setSample({ transport: tp, indicator });
     const load = () => {
-      void tp.request("connections.status").then((r) => { if (alive && Array.isArray(r)) setList(r as Conn[]); }, () => {});
-      if (auth) void auth.quota().then((r) => { if (alive && r.ok && r.quota) setQuota(r.quota); }, () => {});
+      const current = ++generation;
+      show({ kind: "checking" });
+      const currentRequest = () => alive && current === generation;
+      if (auth) {
+        void Promise.resolve().then(() => currentRequest() ? auth.status() : null).then((session) => {
+          if (currentRequest()) show(session ? accountIndicator(session) : { kind: "unavailable" });
+        }).catch(() => { if (currentRequest()) show({ kind: "unavailable" }); });
+      } else {
+        void tp.request("connections.status").then((rows) => {
+          if (!currentRequest()) return;
+          const a = Array.isArray(rows) ? rows.find((row) => row?.id === "aimagic") : null;
+          show({ kind: a?.configured === true ? "configured" : a?.configured === false ? "signed-out" : "unavailable" });
+        }, () => { if (currentRequest()) show({ kind: "unavailable" }); });
+      }
     };
+    const off = tp.onEvent((ev) => {
+      if (ev === "connections.changed" || ev === "chat.done" || ev === "sidecar.reconnected") load();
+      if (ev === "sidecar.disconnected") {
+        generation++;
+        show({ kind: "unavailable" });
+      }
+    });
+    const offAuth = auth?.onSessionChanged((session) => {
+      if (!alive) return;
+      generation++;
+      show(accountIndicator(session));
+    });
     load();
-    const off = tp.onEvent((ev) => { if (ev === "connections.changed" || ev === "chat.done") load(); });
-    const offAuth = auth?.onSessionChanged((s) => { if (alive) { setQuota(s.quota); load(); } });
     return () => { alive = false; off(); offAuth?.(); };
   }, [tp]);
-  const a = list?.find((c) => c.id === "aimagic");
-  if (!a) return null;
-  const quotaText = quota && quota.limit !== null ? `${quota.remaining ?? 0}/${quota.limit} left` : null;
-  const text = a.configured ? (quotaText ? `AiMagic · ${quotaText}` : "AiMagic ready") : "AiMagic: sign in";
-  const lowQuota = quota && quota.limit !== null && quota.limit > 0 && (quota.remaining ?? 0) <= Math.max(2, Math.floor(quota.limit * 0.1));
-  const all = (list ?? []).map((c) => `${c.name ?? c.id}: ${c.configured ? "ready" : "not set"}${c.detail ? ` (${c.detail})` : ""}`).join("\n");
-  return <SbButton label={`AI: ${text}. Open Settings, Plugin Marketplace`} tip={`${all}\nClick to open Settings > Plugin Marketplace`} tone={!a.configured || lowQuota ? "warn" : undefined} onClick={() => openSettingsSection(wb, "connections")}><PlugIcon size={14} /><span className="sb-text">{text}</span></SbButton>;
+  const status: AccountIndicator = sample?.transport === tp ? sample.indicator : { kind: "checking" };
+  const quota = status.kind === "verified" ? status.quota : null;
+  const known = quota && typeof quota.remaining === "number" && Number.isFinite(quota.remaining) &&
+    typeof quota.limit === "number" && Number.isFinite(quota.limit);
+  const labels = {
+    checking: "AiMagic: checking",
+    configured: "AiMagic: configured, not verified",
+    unavailable: "AiMagic: unavailable",
+    "signed-out": "AiMagic: sign in",
+    expired: "AiMagic: session expired",
+    syncing: "AiMagic: syncing account",
+  };
+  const text = status.kind !== "verified" ? labels[status.kind]
+    : known ? `AiMagic · ${quota.remaining}/${quota.limit} left`
+      : quota?.limit === null ? "AiMagic: verified, no daily limit" : "AiMagic: verified, quota unavailable";
+  const low = known && quota.limit! > 0 && quota.remaining! <= Math.max(2, Math.floor(quota.limit! * 0.1));
+  return <SbButton label={`AI: ${text}. Open Settings, Plugin Marketplace`} tone={status.kind !== "verified" || low ? "warn" : undefined} onClick={() => openSettingsSection(wb, "connections")}><PlugIcon size={14} /><span className="sb-text">{text}</span></SbButton>;
 }
 
 export function VoiceItem() {

@@ -1,0 +1,115 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { AuthSession } from "../lib/auth.js";
+import { ModelItem } from "./statusItems.js";
+
+const mock = vi.hoisted(() => ({
+  bridge: true, state: undefined as unknown,
+  effect: undefined as (() => () => void) | undefined,
+  listener: undefined as ((event: string) => void) | undefined,
+  session: undefined as ((session: AuthSession) => void) | undefined,
+  status: vi.fn(), request: vi.fn(), quota: vi.fn(),
+  transport: {} as { onEvent: (fn: (name: string) => void) => () => void; request: typeof vi.fn },
+}));
+vi.mock("react", async (original) => ({
+  ...await original<typeof import("react")>(),
+  useState: () => [mock.state, (value: unknown) => { mock.state = value; }],
+  useEffect: (effect: () => () => void) => { mock.effect = effect; },
+}));
+vi.mock("../hooks/useTransport.js", () => ({ useTransport: () => mock.transport }));
+vi.mock("./useWorkbench.js", () => ({ useWorkbench: () => ({}) }));
+vi.mock("../lib/auth.js", () => ({ getAuthApi: () => mock.bridge ? {
+  status: mock.status, quota: mock.quota,
+  onSessionChanged: (cb: (s: AuthSession) => void) => { mock.session = cb; return () => { mock.session = undefined; }; },
+} : null }));
+
+const snap = (email: string, remaining: number | null, override: Partial<AuthSession> = {}): AuthSession => ({
+  authenticated: true, email, role: "user", plan: "free", baseUrl: "https://fixture.example.test",
+  verification: "verified", sidecarSync: "ready",
+  quota: { plan: "free", remaining, limit: 100, used_today: 1, reset_in_seconds: 90 }, ...override,
+});
+const label = () => ModelItem().props.label as string;
+const flush = async () => { for (let i=0; i<8; i++) await Promise.resolve(); };
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { resolve, promise };
+}
+function connect() {
+  expect(label()).toContain("checking");
+  return mock.effect!();
+}
+beforeEach(() => {
+  mock.bridge = true;
+  mock.state = undefined;
+  mock.session = undefined;
+  mock.status.mockReset();
+  mock.request.mockReset();
+  mock.quota.mockReset();
+  mock.transport = { request: mock.request, onEvent: (fn) => { mock.listener = fn; return () => { mock.listener = undefined; }; } };
+});
+
+describe("AiMagic toolbar account sample", () => {
+  it("drops late receipts across account swaps and on sign-out", async () => {
+    const stale = deferred<AuthSession>();
+    mock.status.mockResolvedValueOnce(snap("a@example.test", 47)).mockReturnValueOnce(stale.promise);
+    const off = connect();
+    await flush();
+    expect(label()).toContain("47/100");
+    mock.listener?.("chat.done");
+    expect(label()).not.toContain("47/100");
+    await flush();
+    mock.session?.(snap("b@example.test", 3));
+    expect(label()).toContain("3/100");
+    stale.resolve(snap("a@example.test", 47));
+    await flush();
+    expect(label()).toContain("3/100");
+    mock.session?.(snap("b@example.test", 3, { authenticated: false, verification: "signed-out" }));
+    expect(label()).toContain("sign in");
+    expect(label()).not.toContain("3/100");
+    expect(mock.quota).not.toHaveBeenCalled();
+    off();
+  });
+  it("keeps only latest refresh, clears failed samples and distinguishes genuine zero", async () => {
+    const late = deferred<AuthSession>();
+    mock.status.mockReturnValueOnce(late.promise).mockResolvedValueOnce(snap("a@example.test", 0))
+      .mockRejectedValueOnce(new Error("fixture offline"));
+    const off = connect();
+    await flush();
+    mock.listener?.("connections.changed");
+    await flush();
+    expect(label()).toContain("0/100");
+    late.resolve(snap("a@example.test", 52));
+    await flush();
+    expect(label()).toContain("0/100");
+    mock.listener?.("chat.done");
+    await flush();
+    expect(label()).toContain("unavailable");
+    expect(label()).not.toContain("0/100");
+    off();
+  });
+  it("distinguishes expired, unverified, missing quota and a replacement transport before effects", async () => {
+    mock.status.mockResolvedValueOnce(snap("a@example.test", 8,{expired: true, authenticated: false}));
+    const off = connect();
+    await flush();
+    expect(label()).toContain("session expired");
+    mock.session?.(snap("a@example.test", 8, { verification: undefined }));
+    expect(label()).toContain("configured, not verified");
+    mock.session?.(snap("a@example.test", null));
+    expect(label()).toContain("verified, quota unavailable");
+    mock.session?.(snap("a@example.test", 7));
+    expect(label()).toContain("7/100");
+    mock.transport = { ...mock.transport };
+    expect(label()).toContain("checking");
+    expect(label()).not.toContain("7/100");
+    off();
+  });
+  it("configuration alone is unverified without a Desktop bridge", async () => {
+    mock.bridge = false;
+    mock.request.mockResolvedValueOnce([{id:"aimagic", configured: true}]);
+    const off = connect();
+    await flush();
+    expect(label()).toContain("configured, not verified");
+    expect(mock.status).not.toHaveBeenCalled();
+    off();
+  });
+});
