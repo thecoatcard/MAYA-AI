@@ -92,6 +92,7 @@ export class Agent {
   private revised = new Map<string, string>();
   private specCache?: { src: ToolSpec[]; plan: boolean; specs: ToolSpec[]; tokens: number };
   private approved = new Map<string, ApprovedBy>();
+  private acceptedTodo = new WeakSet<Part>();
   constructor(private o: AgentOptions) {}
 
   /** Whether this session has been tainted by untrusted content (delegates to permissions). */
@@ -109,9 +110,7 @@ export class Agent {
     const ctrl = (this.ctrl = new AbortController());
     const signal = this.o.ctx.signal ? AbortSignal.any([this.o.ctx.signal, ctrl.signal]) : ctrl.signal;
     const ctx: ToolContext = { ...this.o.ctx, signal };
-    const check = () => {
-      if (signal.aborted) throw new Error("Aborted");
-    };
+    const check = () => signal.throwIfAborted();
     // A previous turn may have died mid-flight (or the session was resumed): make the history valid first.
     repairHistory(this.history);
     this.revisions = 0;
@@ -176,7 +175,14 @@ export class Agent {
       };
       if (step === 0) ensureFits(forModel(this.history.slice(-1)));
       if (this.o.compaction !== false) {
-        await compactHistory(this.history, model, { overheadTokens, ...compaction }, signal);
+        await compactHistory(this.history, {
+          generate: async request => {
+            const started = Date.now();
+            const reply = await model.generate(request);
+            this.o.onUsage?.(reply.usage ?? {}, { ms: Date.now() - started });
+            return reply;
+          },
+        }, { overheadTokens, ...compaction }, signal);
       }
       check();
       const messages = this.requestMessages();
@@ -199,16 +205,21 @@ export class Agent {
       let thoughtAcc = "";
       const onDelta = (d: StreamDelta) => {
         if (d.type === "thought") { thoughtAcc += d.text; this.o.onThought?.(thoughtAcc, false); return; }
-        if (d.type === "reset") thoughtAcc = "";
+        if (d.type === "reset") {
+          thoughtAcc = "";
+          this.o.onThought?.("", false);
+        }
         this.o.onDelta!(d);
       };
       const reply = streaming ? await model.stream!(req, onDelta) : await model.generate(req);
       const modelMs = Date.now() - t0;
-      const ttftMs = tFirst ?? modelMs;
+      const ttftMs = tFirst;
+      if (signal.aborted) this.reportUsage(reply, modelMs, ttftMs);
       check();
 
       // An empty reply (no parts, or only thoughts) must never enter history: the API rejects empty content.
       if (reply.parts.length === 0) {
+        this.reportUsage(reply, modelMs, ttftMs);
         if (++empties <= 1) { step--; continue; } // one free retry
         throw new Error(`Model returned an empty reply${reply.finishReason ? ` (${reply.finishReason})` : ""}.`);
       }
@@ -217,11 +228,13 @@ export class Agent {
       let out = reply.parts.filter((p) => p.type === "text").map((p) => (p as any).text).join("");
       const calls = reply.parts.filter((p): p is Call => p.type === "call");
       if (calls.length === 0) {
+        const hasAnswer = out.trim().length > 0;
+        const normalFinish = reply.finishReason === undefined || reply.finishReason === "STOP";
         if (reply.finishReason === "MAX_TOKENS") out += "\n\n[Reply truncated: the model hit its output limit.]";
         else if (!out && reply.finishReason && reply.finishReason !== "STOP") out = `[No reply text: ${reply.finishReason}]`;
         if (out && !streaming) this.o.onText?.(out);
         this.replyDone(reply, modelMs, ttftMs);
-        if (out && reply.finishReason !== "MAX_TOKENS") this.finishTodos(failedCall);
+        if (hasAnswer && normalFinish) this.finishTodos(failedCall);
         return out;
       }
       if (out && !streaming) this.o.onText?.(out);
@@ -242,8 +255,8 @@ export class Agent {
           try {
             await this.runBatch(calls.slice(i, j), ctx, limit, signal, out);
           } finally {
-            // Even on abort: keep the contiguous prefix of finished results, in call order (repairHistory answers the rest).
-            for (const p of out) { if (!p) break; results.push(p); }
+            // Preserve every completed result, even beyond a gap. repairHistory fills only unanswered IDs.
+            for (const p of out) if (p) results.push(p);
           }
           check();
           i = j;
@@ -257,7 +270,7 @@ export class Agent {
       if (results.some((p) => p.type === "result" && p.isError)) failedCall = true;
       // Progress nudge: models forget to update the checklist. The reminder rides on the last tool result (data the
       // model sees), never the system prompt, so the cache-stable prefix is untouched. Not in plan mode; capped.
-      if (calls.some((c) => c.name === "todo_write")) { sinceTodo = 0; sinceNudge = Infinity; } else { sinceTodo++; sinceNudge++; }
+      if (results.some((p) => this.acceptedTodo.has(p))) { sinceTodo = 0; sinceNudge = Infinity; } else { sinceTodo++; sinceNudge++; }
       if (this.todos.some((t) => t.status !== "completed") && sinceTodo >= TODO_NUDGE_AFTER && sinceNudge >= TODO_NUDGE_AFTER && nudges < TODO_NUDGE_MAX && this.o.permissions.modes?.get() !== "plan") {
         const last = results[results.length - 1];
         if (last?.type === "result") { last.output += todoReminder(this.todos); nudges++; sinceNudge = 0; }
@@ -295,9 +308,13 @@ export class Agent {
     await Promise.all(Array.from({ length: Math.min(limit, batch.length) }, worker));
   }
 
-  private replyDone(reply: Message, modelMs: number, ttftMs: number) {
+  private replyDone(reply: Message, modelMs: number, ttftMs?: number) {
     if (reply.thoughts) this.o.onThought?.(reply.thoughts, true);
-    this.o.onUsage?.(reply.usage ?? {}, { ms: modelMs, ttftMs });
+    this.reportUsage(reply, modelMs, ttftMs);
+  }
+
+  private reportUsage(reply: Message, modelMs: number, ttftMs?: number) {
+    this.o.onUsage?.(reply.usage ?? {}, { ms: modelMs, ...(ttftMs === undefined ? {} : { ttftMs }) });
   }
 
   /** Oversized output is kept head+tail in history; repeating the exact same call returns (a much larger slice of) the full text. */
@@ -338,7 +355,9 @@ export class Agent {
       this.todos = p.data.todos;
       this.o.onTool?.(c.name, p.data, "run", c.id);
       this.o.onTodos?.(this.todos);
-      return { type: "result", id: c.id, name: c.name, output: `Todos updated (${this.todos.length}).` };
+      const result: Part = { type: "result", id: c.id, name: c.name, output: `Todos updated (${this.todos.length}).` };
+      this.acceptedTodo.add(result);
+      return result;
     }
     const pilot = this.o.executeTool
       ? await this.o.executeTool(c, ctx, () => this.o.onTool?.(c.name, c.args, "run", c.id)) : undefined;
@@ -364,7 +383,9 @@ export class Agent {
     const edited = outcome.editedFields
       ? `\n[Approved with the user's edits; final ${outcome.editedFields.join(", ")}.]` : "";
     try {
-      return { type: "result", id: c.id, name: c.name, output: this.clip(c, outcome.output) + edited };
+      const result: Part = { type: "result", id: c.id, name: c.name, output: this.clip(c, outcome.output) + edited };
+      if (c.name === "todo_write") this.acceptedTodo.add(result);
+      return result;
     } catch (e) {
       return fail(redactSecrets(e instanceof Error ? e.message : String(e)), "error");
     }

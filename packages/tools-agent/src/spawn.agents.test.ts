@@ -195,7 +195,7 @@ describe("concurrency cap", () => {
     const w = g.acquire(ac.signal).then(() => order.push(1));
     await expect(g.acquire()).rejects.toThrow(/Too many agents/);
     ac.abort();
-    await expect(w).rejects.toThrow(/Aborted/);
+    await expect(w).rejects.toBe(ac.signal.reason);
     const w2 = g.acquire().then(() => order.push(2));
     g.release();
     await w2;
