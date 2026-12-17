@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { ConfirmDialog } from "../../components/ConfirmDialog.js";
 import { ExternalIcon, FolderIcon, PlusIcon } from "../../components/Icons.js";
 import { APP_NAME } from "../../lib/appName.js";
@@ -16,6 +16,8 @@ import { SHORTCUT_GROUPS } from "../../lib/settings/shortcuts.js";
 import { Input } from "../../ui/index.js";
 import { Group, Row } from "./ui.js";
 import { WorkspaceIndex } from "./WorkspaceIndex.js";
+import { getAuthApi } from "../../lib/auth.js";
+import { deleteReviewedConversations, reviewConversations, type ConversationReview } from "./conversationReview.js";
 
 /* ---------------- Files and working folder ---------------- */
 
@@ -127,17 +129,69 @@ export function AgentsSection() {
 export function DataSection() {
   const { ws, tp, chat } = useApp();
   const wb = useWorkbench();
-  const [confirm, setConfirm] = useState(false);
+  const [review, setReview] = useState<ConversationReview | null>(null);
+  const [error, setError] = useState("");
+  const [checking, setChecking] = useState(false);
   const [busy, setBusy] = useState(false);
+  const scope = useRef(0);
+  const pending = useRef(false);
   const n = ws.sessions.length;
+  const cwd = ws.workspace?.cwd;
+  const available = !!cwd && !ws.changingWorkspace && ws.backend === "ready";
+
+  useLayoutEffect(() => {
+    const invalidate = () => {
+      scope.current++;
+      setReview(null);
+      setChecking(false);
+      setError("");
+    };
+    invalidate();
+    const unlisten = tp.onEvent((event) => { if (event === "workspace") invalidate(); });
+    const unauth = getAuthApi()?.onSessionChanged(invalidate);
+    return () => { scope.current++; unlisten(); unauth?.(); };
+  }, [tp, cwd, available]);
+
+  const prepare = async () => {
+    if (!available || !cwd || checking || pending.current) return;
+    const generation = ++scope.current;
+    setChecking(true);
+    setError("");
+    try {
+      const targets = reviewConversations(generation, cwd, await tp.request("sessions.list"));
+      if (scope.current !== generation) return;
+      if (targets.ids.length) setReview(targets);
+      else setError("No saved conversations were found in this folder.");
+    } catch {
+      if (scope.current === generation) setError("Could not verify the conversation list. Nothing was deleted. Try again.");
+    } finally {
+      if (scope.current === generation) setChecking(false);
+    }
+  };
+
   const wipe = async () => {
+    if (!review || pending.current || !available || review.cwd !== cwd || review.scope !== scope.current) return;
+    pending.current = true;
     setBusy(true);
-    let failed = 0;
-    for (const s of ws.sessions) { try { await tp.request("sessions.delete", { id: s.id }); } catch { failed++; } }
-    chat.reset();
-    ws.refreshSessions();
-    setBusy(false); setConfirm(false);
-    notify.push({ text: failed ? `Deleted ${n - failed} of ${n} conversations (${failed} could not be deleted).` : `Deleted ${n} conversation${n === 1 ? "" : "s"}.`, tone: failed ? "warn" : "ok", key: "wipe-sessions" });
+    const current = () => scope.current === review.scope;
+    try {
+      const { deleted, failed, skipped, unconfirmed } = await deleteReviewedConversations(review, current, id => tp.request("sessions.delete", { id }));
+      if (current()) {
+        chat.reset();
+        ws.refreshSessions();
+        setReview(null);
+      }
+      const parts = [
+        `Deleted ${deleted} of ${review.ids.length} reviewed conversations.`,
+        failed ? `${failed} could not be deleted.` : "",
+        unconfirmed ? `${unconfirmed} in-flight deletion could not be confirmed.` : "",
+        skipped ? `${skipped} not attempted after the workspace or account changed.` : "",
+      ].filter(Boolean);
+      notify.push({ text: parts.join(" "), tone: failed || skipped || unconfirmed ? "warn" : "ok", key: "wipe-sessions" });
+    } finally {
+      pending.current = false;
+      setBusy(false);
+    }
   };
   return (
     <>
@@ -146,12 +200,13 @@ export function DataSection() {
       </Group>
       <Group title="Conversations" hint="Saved in the working folder, per folder. Pictures attached to a conversation are deleted with it.">
         <Row label={`${n} saved conversation${n === 1 ? "" : "s"}`} hint="Deleting cannot be undone.">
-          <button type="button" className="btn small danger-ghost" disabled={n === 0} onClick={() => setConfirm(true)}>Delete all conversations...</button>
+          <button type="button" className="btn small danger-ghost" disabled={!available || checking || busy} onClick={() => void prepare()}>{checking ? "Checking conversations…" : "Delete all conversations..."}</button>
         </Row>
       </Group>
-      {confirm && (
-        <ConfirmDialog title="Delete all conversations?" confirmLabel="Delete all" busy={busy} onConfirm={() => void wipe()} onCancel={() => setConfirm(false)}>
-          <p>All {n} saved conversation{n === 1 ? "" : "s"} in this folder, and the pictures attached to them, will be deleted. Tasks, memory and your files are not touched.</p>
+      {error && <p role="status">{error}</p>}
+      {review && review.scope === scope.current && available && review.cwd === cwd && (
+        <ConfirmDialog title="Delete all conversations?" confirmLabel="Delete all" busy={busy} onConfirm={() => void wipe()} onCancel={() => setReview(null)}>
+          <p>The {review.ids.length} reviewed conversation{review.ids.length === 1 ? "" : "s"} in this folder, and the pictures attached to them, will be deleted. Tasks, memory and your files are not touched.</p>
         </ConfirmDialog>
       )}
     </>
