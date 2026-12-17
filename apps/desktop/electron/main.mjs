@@ -227,7 +227,7 @@ registerSecretsIpc({ ipcMain, guard, store: { status: () => store().status(), se
 registerAuthIpc({
   ipcMain,
   guard,
-  store: { env: () => store().env(), set: (s, f) => store().set(s, f), clear: (s) => store().clear(s) },
+  store: { status: () => store().status(), env: () => store().env(), set: (s, f) => store().set(s, f), clear: (s) => store().clear(s) },
   apply: async () => {
     authSidecarRevision++;
     authSidecarSyncPending = true;
