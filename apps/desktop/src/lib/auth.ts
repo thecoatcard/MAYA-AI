@@ -19,7 +19,7 @@ export interface AuthSession {
   offline?: boolean;
 }
 
-export type LiveSetupReason = "sign-in" | "storage" | "unavailable" | "renewal-unknown" | "revoked" | "gateway-unavailable" | "check-failed";
+export type LiveSetupReason = "sign-in" | "storage" | "unavailable" | "renewal-unknown" | "renewal-expired" | "account-denied" | "revoked" | "gateway-unavailable" | "check-failed";
 
 export interface LiveSetupStatus {
   enrollment?: "not_enrolled" | "enrolled" | "revoked" | "unavailable";

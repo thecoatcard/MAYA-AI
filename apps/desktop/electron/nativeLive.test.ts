@@ -15,23 +15,95 @@ const registration = { product: "coatcard", installation_id: "device-fixture", a
 const saved = { account: email, installationId: registration.installation_id, accessToken: access, refreshToken: refresh, expiresAt: now + 900_000 };
 const response = (body: object, status = 200) => Response.json(body, { status });
 
-function setup(existing: typeof saved | null = null) {
+type SavedDevice = typeof saved & { refreshExpiresAt?: number };
+function setup(existing: SavedDevice | null = null, clock = () => now) {
   let data = existing;
   const auth = vi.fn(() => ({ AIMAGIC_TOKEN: token, AIMAGIC_BASE_URL: origin }));
   const vault = {
     available: vi.fn(() => true), load: vi.fn(() => data),
-    save: vi.fn((value: typeof saved) => { data = value; }),
+    save: vi.fn((value: SavedDevice) => { data = value; }),
     clear: vi.fn(() => { data = null; }),
     ensureWritable: vi.fn(() => {}),
   };
   const confirm = vi.fn(async (_message: string) => true);
   const deliver = vi.fn(async (_identity: unknown) => {});
   const fetch = vi.fn<typeof globalThis.fetch>();
-  const live = nativeLiveController({ auth, vault, confirm, deliver, fetch, platform: "windows", version: "0.2.0", now: () => now });
+  const live = nativeLiveController({ auth, vault, confirm, deliver, fetch, platform: "windows", version: "0.2.0", now: clock });
   return { auth, vault, confirm, deliver, fetch, live };
 }
 
 describe("explicit Coatcard Live enrollment", () => {
+  it("stores the authoritative renewal expiration and never posts expired material after restart", async () => {
+    const s = setup();
+    const refreshExpiry = now + 1_800_000;
+    s.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({ available: true }))
+      .mockResolvedValueOnce(response({ ...registration, refresh_expires_at: new Date(refreshExpiry).toISOString() }, 201));
+    expect(await s.live.enroll()).toEqual({ ok: true });
+    const stored = s.vault.load();
+    expect(stored).toMatchObject({ refreshExpiresAt: refreshExpiry });
+
+    const restarted = setup(stored, () => refreshExpiry);
+    restarted.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({ available: true }))
+      .mockResolvedValueOnce(response({ email }));
+    expect(await restarted.live.status()).toMatchObject({ reason: "renewal-expired", canRecover: true });
+    expect(await restarted.live.prepare()).toMatchObject({ ok: false, reason: "renewal-expired" });
+    expect(restarted.fetch.mock.calls.every(([, init]) => init?.method === "GET")).toBe(true);
+    expect(restarted.vault.save).not.toHaveBeenCalled();
+    expect(restarted.confirm).not.toHaveBeenCalled();
+  });
+
+  it.each(["malformed", new Date(now).toISOString()])("never stores a receipt with invalid or already expired renewal (%s)", async (expires) => {
+    const s = setup();
+    s.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({ available: true }))
+      .mockResolvedValueOnce(response({ ...registration, refresh_expires_at: expires }, 201));
+    expect(await s.live.enroll()).toMatchObject({ ok: false });
+    expect(s.vault.save).not.toHaveBeenCalled();
+    expect(s.fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it("rechecks renewal expiry after the availability wait, before creating the pending marker", async () => {
+    let current = now;
+    const s = setup({ ...saved, expiresAt: now, refreshExpiresAt: now + 5 }, () => current);
+    s.fetch.mockResolvedValueOnce(response({ email })).mockImplementationOnce(async () => {
+      current += 5;
+      return response({ available: true });
+    });
+    expect(await s.live.prepare()).toMatchObject({ reason: "renewal-expired" });
+    expect(s.fetch).toHaveBeenCalledTimes(2);
+    expect(s.vault.save).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [401, { error: "account_unavailable" }, "account-denied"],
+    [401, { error: "unknown" }, undefined],
+    [503, { error: "temporary" }, undefined],
+  ])("never rotates on an exact denial or unrecognized status (%s %j)", async (code, body, reason) => {
+    const s = setup(saved);
+    s.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response(body, code));
+    const result = await s.live.prepare();
+    expect(result.ok).toBe(false);
+    expect(result.reason).toBe(reason);
+    expect(s.fetch.mock.calls.map(([, init]) => init?.method)).toEqual(["GET", "GET"]);
+    expect(s.vault.save).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [503, { error: "Unavailable" }, "check-failed"],
+    [200, {}, "check-failed"],
+    [401, { error: "invalid_token" }, "sign-in"],
+    [401, { error: "session_superseded" }, "sign-in"],
+    [403, { code: "ACCOUNT_BLOCKED" }, "account-denied"],
+  ])("keeps profile check failures distinct from confirmed sign-in and account states (%s)", async (code, body, reason) => {
+    const s = setup(saved);
+    s.fetch.mockImplementation(async () => response(body, code));
+    expect(await s.live.status()).toMatchObject({ available: false, reason });
+    expect(await s.live.prepare()).toMatchObject({ ok: false, reason });
+    expect(await s.live.enroll()).toMatchObject({ ok: false, reason });
+    expect(s.fetch.mock.calls.map(([url]) => url)).toEqual(Array(3).fill(origin + "/auth/me"));
+    expect(s.vault.save).not.toHaveBeenCalled();
+    expect(s.vault.clear).not.toHaveBeenCalled();
+    expect(s.confirm).not.toHaveBeenCalled();
+  });
   it.each([
     [200, { product: "coatcard", capabilities: { live: true } }, "enrolled", true],
     [401, { error: "installation_revoked", code: "UNAUTHORIZED" }, "revoked", false],
@@ -150,7 +222,7 @@ describe("explicit Coatcard Live enrollment", () => {
   it("recovers once when the gateway rejects a locally fresh access token", async () => {
     const original = { ...saved, expiresAt: now + 15 * 60_000 };
     const s = setup(original);
-    s.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({}, 401))
+    s.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({ error: "token_expired" }, 401))
       .mockResolvedValueOnce(response({ available: true })).mockResolvedValueOnce(response({ ...registration, access_token: "rotated-native-access-token", refresh_token: "rotated-native-refresh-token" }))
       .mockResolvedValueOnce(response({ product: "coatcard", capabilities: { live: true } }));
     expect(await s.live.prepare()).toEqual({ ok: true });
@@ -162,14 +234,16 @@ describe("explicit Coatcard Live enrollment", () => {
   });
 
   it("rotates an expiring native token once and persists the new installation pair before handoff", async () => {
-    const s = setup({ ...saved, expiresAt: now + 5 * 60_000 });
+    const original = { ...saved, expiresAt: now + 5 * 60_000, refreshExpiresAt: now + 60_000 };
+    const s = setup(original);
+    const refreshExpiresAt = now + 1_800_000;
     s.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({ available: true }))
-      .mockResolvedValueOnce(response({ ...registration, access_token: "rotated-native-access-token", refresh_token: "rotated-native-refresh-token" }))
+      .mockResolvedValueOnce(response({ ...registration, access_token: "rotated-native-access-token", refresh_token: "rotated-native-refresh-token", refresh_expires_at: new Date(refreshExpiresAt).toISOString() }))
       .mockResolvedValueOnce(response({ product: "coatcard", capabilities: { live: true } }));
     expect(await s.live.prepare()).toEqual({ ok: true });
     expect(s.vault.clear).not.toHaveBeenCalled();
-    expect(s.vault.save).toHaveBeenNthCalledWith(1, { ...saved, expiresAt: now + 5 * 60_000, rotationPending: true });
-    expect(s.vault.save).toHaveBeenNthCalledWith(2, { ...saved, accessToken: "rotated-native-access-token", refreshToken: "rotated-native-refresh-token" });
+    expect(s.vault.save).toHaveBeenNthCalledWith(1, { ...original, rotationPending: true });
+    expect(s.vault.save).toHaveBeenNthCalledWith(2, { ...saved, accessToken: "rotated-native-access-token", refreshToken: "rotated-native-refresh-token", refreshExpiresAt });
     const [url, init] = s.fetch.mock.calls[2];
     expect(url).toBe(origin + "/auth/v2/installations/refresh");
     expect(JSON.parse(String(init?.body))).toEqual({ installation_id: saved.installationId, refresh_token: refresh });
