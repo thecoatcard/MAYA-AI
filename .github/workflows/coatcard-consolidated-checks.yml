@@ -28,7 +28,7 @@ jobs:
         run: |
           node -e "const f=require('node:fs');const p='apps/desktop/package.json';const j=JSON.parse(f.readFileSync(p));if(j.version!=='0.2.0')process.exit(1);j.version='0.2.1';f.writeFileSync(p,JSON.stringify(j,null,2));"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          pnpm --filter @coatcard/desktop package:win
+          pnpm --filter @coatcard/desktop package:win --review-installer
       - name: Verify manifest and upgrade public 0.2.0 in a disposable profile
         shell: pwsh
         run: |
@@ -94,6 +94,12 @@ jobs:
           $marker = Join-Path $userData 'upgrade-profile-fixture.txt'
           [System.IO.File]::WriteAllText($marker, 'isolated profile bytes survive upgrade')
           $before = (Get-FileHash -LiteralPath $marker -Algorithm SHA256).Hash
+          @'
+          import { join } from 'node:path';
+          import { seedLegacyWorkspace } from './apps/desktop/scripts/legacy-upgrade-fixture.mjs';
+          seedLegacyWorkspace(join(process.env.COATCARD_QA_UPGRADE_ROOT, 'profile', 'workspace'));
+          '@ | node --input-type=module -
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Install-ReviewApp $to
           $upgradedVersion = Get-InstalledAppVersion
           $upgradedPeVersion = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
@@ -104,13 +110,14 @@ jobs:
           import { join, dirname } from 'node:path';
           import { spawnSync } from 'node:child_process';
           import { offlineSmokeEnv } from './apps/desktop/scripts/offline-smoke-env.mjs';
+          import { UPGRADE_SMOKE_OK } from './apps/desktop/electron/productSmoke.mjs';
           const { COATCARD_QA_UPGRADE_ROOT: root, COATCARD_QA_UPGRADE_EXE: exe } = process.env;
           const profile = join(root, 'profile');
           const dirs = { profile, workspace: join(profile, 'workspace'), appData: join(profile, 'roaming'), localAppData: join(profile, 'local'), temp: join(profile, 'tmp'), userData: join(profile, 'userdata') };
           for (const dir of Object.values(dirs)) mkdirSync(dir, { recursive: true });
-          const check = spawnSync(exe, ['--user-data-dir=' + dirs.userData], { env: offlineSmokeEnv(process.env, dirs), cwd: dirname(exe), encoding: 'utf8', windowsHide: true, timeout: 90000 });
-          if (check.status !== 0 || !check.stdout?.includes('SMOKE offline capabilities: workers=off; file pilots=off')) throw Error(String(check.error || check.stderr || check.status));
-          console.log('Upgraded 0.2.1 launched offline with the private fixture profile');
+          const check = spawnSync(exe, ['--user-data-dir=' + dirs.userData], { env: offlineSmokeEnv(process.env, { ...dirs, productOnly: true, legacy: true }), cwd: dirname(exe), encoding: 'utf8', windowsHide: true, timeout: 90000 });
+          if (check.status !== 0 || !check.stdout?.includes(UPGRADE_SMOKE_OK)) throw Error(String(check.error || check.stderr || check.status));
+          console.log('Upgraded 0.2.1 read legacy workspace mode and session through the offline product bridge');
           '@ | node --input-type=module -
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if ((Get-FileHash -LiteralPath $marker -Algorithm SHA256).Hash -ne $before) { throw 'Upgrade modified existing profile fixture' }

@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { createInterface } from "node:readline";
 import { startUpdates } from "./updates.mjs";
+import { checkProductWorkspace } from "./productSmoke.mjs";
 import { superviseSidecar, createWindowRecovery, writeSidecarLine, shouldRecoverLoad, forwardCurrentLine, rejectOwnedCalls } from "./sidecarStartup.mjs";
 import { resolveAppFile } from "./appPath.mjs";
 import { classifyOpen, classifyExternalUrl, MAX_PATH } from "./openPolicy.mjs";
@@ -31,6 +32,8 @@ const isAppUrl = (url) => {
 };
 const smoke = process.env.COATCARD_SMOKE === "1";
 const offlineSmoke = smoke && process.env.COATCARD_SMOKE_OFFLINE === "1";
+const productSmoke = smoke && process.env.COATCARD_SMOKE_PRODUCT_ONLY === "1";
+if (productSmoke && !offlineSmoke) throw new Error("Product smoke requires an offline isolated profile.");
 if (offlineSmoke) {
   const dir = process.env.COATCARD_SMOKE_USER_DATA;
   if (!dir || !path.isAbsolute(dir)) throw new Error("Offline package smoke requires an isolated userData directory");
@@ -415,6 +418,12 @@ async function runSmoke() {
       const off = window.coatcard.onLine((l) => { const m = JSON.parse(l); if (m.id === id) { clearTimeout(t); off(); resolve(m); } });
       window.coatcard.send(JSON.stringify({ id, method: ${JSON.stringify(method)}, params: ${JSON.stringify(params ?? {})} }));
     })`);
+    if (productSmoke) {
+      console.log(await checkProductWorkspace(rpc, { legacy: process.env.COATCARD_SMOKE_LEGACY_FIXTURE === "1" }));
+      clearTimeout(timer);
+      app.exit(0);
+      return;
+    }
     const api = await win.webContents.executeJavaScript(
       `({ pick: typeof window.coatcard.pickFolder, open: typeof window.coatcard.openPath, ext: typeof window.coatcard.openExternal, win: ["minimize","toggleMaximize","close","isMaximized","onMaximizeChange"].map((k) => typeof window.coatcard.win?.[k]).join(","), versions: ["electron","chrome","node"].map((k) => typeof window.coatcard.versions?.[k]).join(",") })`);
     console.log("SMOKE api:", JSON.stringify(api));
@@ -552,7 +561,8 @@ app.whenReady().then(() => {
   hardenSession(session.defaultSession);
   startup.start();
   createWindow();
-  startUpdates(app, ipcMain, guard, (status) => sendToWindow("update_status", status));
+  startUpdates(app, ipcMain, guard, (status) => sendToWindow("update_status", status),
+    offlineSmoke ? { platform: "offline-smoke" } : {});
   if (smoke) runSmoke();
 });
 

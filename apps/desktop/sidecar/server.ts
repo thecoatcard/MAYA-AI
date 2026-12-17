@@ -64,7 +64,11 @@ const deps: Deps = {
   sessions: diskSessionStore,
   probes: realProbes(() => workspace.cwd),
   makeAgent({ ask, askUser, showPreview, cwd, modes, reviewPlan, executeTool, onText, onDelta, onTool, onToolStart, onToolEnd, onThought, onUsage, onTodos, onOutput, thinking, onAgentStep }) {
-    const model = geminiPoolFromEnv();
+    // Loading saved history instantiates an agent even though it does not generate.
+    // The isolated product smoke never constructs a network-capable model.
+    const model = process.env.COATCARD_SMOKE_OFFLINE === "1" && process.env.COATCARD_SMOKE_PRODUCT_ONLY === "1"
+      ? { async generate() { throw new Error("Generation is disabled in offline product smoke."); } }
+      : geminiPoolFromEnv();
     const guardedWorker = guardedWorkersEnabled(process.env) ? nativeGuardedWorker(workspace, cwd) : undefined;
     const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd });
     const base = systemFor(cwd, modes);

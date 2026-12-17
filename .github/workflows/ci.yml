@@ -36,3 +36,16 @@ jobs:
 
       - name: Test
         run: pnpm test
+
+      - name: Mocked connector product contracts
+        if: runner.os == 'Linux'
+        run: >-
+          pnpm exec vitest run
+          packages/rag/src/rag.test.ts packages/tools-github/src/index.test.ts
+          packages/tools-gmail/src/gmail.test.ts packages/tools-notion/src/markdown.test.ts
+          packages/tools-office/src/xlsxStructure.test.ts packages/tools-web/src/html.test.ts packages/mcp/src/units.test.ts
+          -t 'finds an exact identifier|separates GitHub total|decodes RFC2047|preserves mixed nested list|extracts sheets|parses direct and uddg|merges user'
+
+      - name: Disposable packaged Windows product smoke (no install or publication)
+        if: runner.os == 'Windows' && github.event_name == 'pull_request'
+        run: pnpm --filter @coatcard/desktop package:win --product-only
