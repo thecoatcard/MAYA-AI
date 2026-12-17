@@ -8,6 +8,7 @@ const MAX_PCM_BASE64 = Math.ceil(MAX_SAMPLE_RATE * BYTES_PER_SAMPLE * MAX_AUDIO_
 
 const UNAVAILABLE = "Speech synthesis is unavailable right now. Try again later.";
 const INVALID_AUDIO = "AiMagic did not return playable speech audio.";
+class UnsupportedChannelsError extends Error {}
 const ACCESS = "Sign in to AiMagic to use Speak.";
 const QUOTA = "AiMagic quota limit reached. Try again later.";
 const NETWORK = "Could not reach AiMagic for text-to-speech. Check your connection and try again.";
@@ -50,6 +51,13 @@ export async function synthesizeSpeech(text: string, env: NodeJS.ProcessEnv, sig
     const result = (await response.json()) as { audio?: unknown; mimeType?: string };
     const data = result?.audio;
     const [mimeType, ...params] = (result?.mimeType ?? "").toLowerCase().split(";").map((part) => part.trim());
+    // The desktop player consumes one mono stream. Reject ambiguous or non-mono
+    // layouts rather than interpreting interleaved channels as successive samples.
+    // Older gateway responses omit channels and continue to use the mono contract.
+    const channels = params.filter((p) => /^channels(?:\s*=|\s*$)/.test(p));
+    if (channels.length && (channels.length !== 1 || !/^channels\s*=\s*(?:1|"1")$/.test(channels[0]!))) {
+      throw new UnsupportedChannelsError("AiMagic did not return playable speech audio. This app supports mono speech only.");
+    }
     const fields = new URLSearchParams(params.join("&"));
     const sampleRate = Number(fields.get("rate") ?? DEFAULT_SAMPLE_RATE);
     if (
@@ -67,7 +75,8 @@ export async function synthesizeSpeech(text: string, env: NodeJS.ProcessEnv, sig
       throw new Error();
     }
     return { pcmBase64: data, sampleRate };
-  } catch {
+  } catch (error) {
+    if (error instanceof UnsupportedChannelsError) throw error;
     throw new Error(INVALID_AUDIO);
   }
 }

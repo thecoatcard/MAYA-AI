@@ -87,6 +87,30 @@ it("rejects non-PCM, malformed, and out-of-range audio", async () => {
   expect(JSON.stringify(reply).length).toBeLessThan(MAX_LINE);
 });
 
+it.each([
+  "audio/L16;rate=24000;channels=2",
+  "audio/pcm;rate=24000;CHANNELS = \"2\"",
+  "audio/L16;rate=24000;channels=1;channels=2",
+  "audio/L16;rate=24000;channels=garbled",
+  "audio/L16;rate=24000;channels",
+])("V25: rejects unsupported or ambiguous layouts before returning PCM (%s)", async (mimeType) => {
+  const { fetchMock, speak } = setup({ AIMAGIC_TOKEN: TOKEN });
+  fetchMock.mockResolvedValue(audio(PCM, mimeType));
+  const reply = await speak("hello");
+  expect(reply.result).toBeUndefined();
+  expect(reply.error).toMatch(/mono speech only/);
+});
+
+it.each([
+  "audio/L16;rate=24000",
+  "audio/L16;rate=24000;channels=1",
+  "audio/pcm;rate=24000;Channels = \"1\"",
+])("V25: preserves explicit or legacy mono samples byte-for-byte (%s)", async (mimeType) => {
+  const { fetchMock, speak } = setup({ AIMAGIC_TOKEN: TOKEN });
+  fetchMock.mockResolvedValue(audio(PCM, mimeType));
+  expect((await speak("hello")).result).toEqual({ pcmBase64: PCM, sampleRate: 24_000 });
+});
+
 it("caps concurrent work, cancels a UUID, and admits a replacement", async () => {
   const { fetchMock, speak, call, rpc } = setup({ AIMAGIC_TOKEN: TOKEN });
   fetchMock.mockImplementation(() => new Promise(() => {}));
