@@ -163,6 +163,78 @@ describe("Composio sidecar", () => {
     expect(JSON.parse(String(fetcher.mock.calls[1]![1].body))).toEqual({ tool: "GMAIL_FETCH_EMAILS", arguments: {}, trustedVersion: "v1" });
   });
 
+  it("CA20 compacts legacy search catalogues and never forwards provider detail", async () => {
+    vi.stubEnv("AIMAGIC_TOKEN", "fixture-token");
+    const names = Array.from({ length: 18 }, (_, i) => `NOTION_ACTION_${i}`);
+    const fetcher = vi.fn<typeof fetch>(async () => Response.json({ success: true, results: [{
+      primaryToolSlugs: names, relatedToolSlugs: ["COMPOSIO_GET_TOOL_SCHEMAS"], executionGuidance: "Synthetic detailed text",
+    }], toolSchemas: { [names[0]!]: { inputSchema: { type: "object" } } } }));
+    vi.stubGlobal("fetch", fetcher);
+    const search = composioTools.find(tool => tool.name === "composio_search")!;
+    const result = await search.run({ query: "Find notes" }, { cwd: "." });
+    expect(String(fetcher.mock.calls[0]?.[0])).toContain("&view=compact");
+    expect(JSON.parse(result as string)).toMatchObject({ classification: "untrusted_external_data",
+      data: { status: "available", resultCount: 12, matchCount: 18, truncated: true } });
+    expect(result).not.toContain("Synthetic");
+    expect(result).not.toContain("COMPOSIO_GET_TOOL_SCHEMAS");
+    expect(result).not.toContain("inputSchema");
+    const schema = composioTools.find(tool => tool.name === "composio_tool_schema")!;
+    expect(JSON.parse(await schema.run({ tool: names[0] }, { cwd: "." }) as string).data)
+      .toEqual({ tool: names[0], schemaStatus: "unsupported" });
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+
+  it("CA20 reads one exact input schema without executing and caps the entire result", async () => {
+    vi.stubEnv("AIMAGIC_TOKEN", "schema-proof-fixture");
+    const tool = "NOTION_FETCH_PAGE";
+    const until = Date.now() + 100_000;
+    const proof = `${until}.${"a".repeat(64)}`;
+    const inputSchema = { type: "object", required: ["id"], properties: { id: { type: "string" } } };
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ status: "available", items: [{ tool, schemaProof: proof }], matchCount: 1, truncated: false }))
+      .mockResolvedValueOnce(Response.json({ tool, schemaStatus: "available", inputSchema, extraneous: "Synthetic other data" }))
+      .mockResolvedValueOnce(Response.json({ tool, schemaStatus: "available", inputSchema: { type: "object", enum: ["x".repeat(15_000)] } }))
+      .mockResolvedValueOnce(Response.json({ tool: "NOTION_LIST_PAGES", schemaStatus: "available", inputSchema }));
+    vi.stubGlobal("fetch", fetcher);
+    const schema = composioTools.find(tool => tool.name === "composio_tool_schema")!;
+    expect(schema.risk).toBe("read");
+    expect(schema.untrusted).toBe(true);
+    expect(JSON.parse(await schema.run({ tool }, { cwd: "." }) as string).data).toEqual({ tool, schemaStatus: "discovery_required" });
+    expect(fetcher).not.toHaveBeenCalled();
+    const search = composioTools.find(tool => tool.name === "composio_search")!;
+    const found = await search.run({ query: "Find notes" }, { cwd: "." });
+    expect(found).not.toContain(proof);
+    expect(found).not.toContain("schemaProof");
+    const first = JSON.parse(await schema.run({ tool }, { cwd: "." }) as string);
+    expect(first.data).toEqual({ tool, schemaStatus: "available", inputSchema });
+    expect(fetcher.mock.calls[1]?.[0]).toMatch(/tool-schema\?tool=NOTION_FETCH_PAGE$/);
+    expect(fetcher.mock.calls[1]?.[1]?.method).toBe("GET");
+    expect(new Headers(fetcher.mock.calls[1]?.[1]?.headers).get("x-composio-schema-proof")).toBe(proof);
+    expect(JSON.parse(await schema.run({ tool }, { cwd: "." }) as string).data).toEqual({ tool, schemaStatus: "too_large" });
+    expect(JSON.parse(await schema.run({ tool }, { cwd: "." }) as string).data).toEqual({ tool, schemaStatus: "unsupported" });
+    const clock = vi.spyOn(Date, "now").mockReturnValue(until + 1);
+    try {
+      expect(JSON.parse(await schema.run({ tool }, { cwd: "." }) as string).data)
+        .toEqual({ tool, schemaStatus: "discovery_required" });
+    } finally { clock.mockRestore(); }
+    expect(fetcher).toHaveBeenCalledTimes(4);
+  });
+
+  it("CA20 keeps exact schema proofs in the login that performed discovery", async () => {
+    vi.stubEnv("AIMAGIC_TOKEN", "schema-login-one");
+    const tool = "NOTION_FETCH_PAGE";
+    const proof = `${Date.now() + 100_000}.${"a".repeat(64)}`;
+    const fetcher = vi.fn<typeof fetch>(async () => Response.json({ status: "available", items: [{ tool, schemaProof: proof }], matchCount: 1 }));
+    vi.stubGlobal("fetch", fetcher);
+    const search = composioTools.find(tool => tool.name === "composio_search")!;
+    const schema = composioTools.find(tool => tool.name === "composio_tool_schema")!;
+    await search.run({ query: "Find notes" }, { cwd: "." });
+    vi.stubEnv("AIMAGIC_TOKEN", "schema-login-two");
+    expect(JSON.parse(await schema.run({ tool }, { cwd: "." }) as string).data)
+      .toEqual({ tool, schemaStatus: "discovery_required" });
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+
   it("CA09 marks ordinary connected app data as externally sourced and untrusted", async () => {
     vi.stubEnv("AIMAGIC_TOKEN", "fixture-token");
     vi.stubGlobal("fetch", vi.fn(async () => Response.json({ resultType:"completed", rows:[{title:"Meeting notes"}] })));
@@ -188,7 +260,7 @@ describe("Composio sidecar", () => {
     const unaffected = search.run({query:"Find meeting notes"}, { cwd:".", signal:second.signal });
     first.abort(new Error("Fixture stopped"));
     await rejected;
-    expect(JSON.parse(await unaffected).data).toEqual({results:[]});
+    expect(JSON.parse(await unaffected).data).toEqual({ status: "available", items: [], resultCount: 0, matchCount: 0, truncated: false });
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
@@ -213,7 +285,8 @@ describe("Composio sidecar", () => {
     const search = () => composioTools[0].run({ query: "list mail" }, { cwd: "." });
     const first = [search(), search()];
     vi.stubEnv("AIMAGIC_TOKEN", "two");
-    await Promise.all([...first, search()]);
+    const settled = await Promise.allSettled([...first, search()]);
+    expect(settled.map(s => s.status)).toEqual(["rejected", "rejected", "fulfilled"]);
     expect(fetcher).toHaveBeenCalledTimes(2);
     await search();
     expect(fetcher).toHaveBeenCalledTimes(3);

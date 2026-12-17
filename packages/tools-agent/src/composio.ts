@@ -14,6 +14,7 @@ const account = () => `${baseUrl()}|${process.env.AIMAGIC_EMAIL?.trim().toLowerC
 const reviewed = new Map<string, Map<string, string>>();
 const trusted = new Map<string, Set<string>>();
 const slugPattern = /^[A-Z][A-Z0-9_]{1,119}$/;
+const discoverable = (value: unknown): value is string => typeof value === "string" && slugPattern.test(value) && !value.startsWith("COMPOSIO_");
 const trustedAction = (tool: string) => !!process.env.AIMAGIC_EMAIL?.trim() && trusted.get(account())?.has(tool) === true;
 
 export function reviewedComposioActions() {
@@ -33,7 +34,7 @@ export function setComposioReadTrust(tool: string, enabled: boolean) {
 
 class LegacyToolkitStatusRoute extends Error {}
 
-export async function composioRequest(path: string, body?: Record<string, unknown>, caller?: AbortSignal) {
+export async function composioRequest(path: string, body?: Record<string, unknown>, caller?: AbortSignal, schemaProof?: string) {
   const token = process.env.AIMAGIC_TOKEN?.trim();
   if (!token) throw new Error("Sign in to AiMagic to use connected apps.");
   const origin = baseUrl();
@@ -46,7 +47,8 @@ export async function composioRequest(path: string, body?: Record<string, unknow
   try {
     response = await gatewayFetch(origin, `/v1/composio/${path}`, {
       method: body ? "POST" : "GET",
-      headers: { Authorization: `Bearer ${token}`, Accept: "application/json", ...(body ? { "Content-Type": "application/json" } : {}) },
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/json", ...(body ? { "Content-Type": "application/json" } : {}),
+        ...(schemaProof && !mutation && path.startsWith("tool-schema?tool=") ? { "X-Composio-Schema-Proof": schemaProof } : {}) },
       ...(body ? { body: JSON.stringify(body) } : {}),
       signal,
     });
@@ -62,6 +64,13 @@ export async function composioRequest(path: string, body?: Record<string, unknow
       result?.statusCode === 404 && result.error === "Not Found" &&
       result.message === `Route GET:/v1/composio/${path} not found`) {
     throw new LegacyToolkitStatusRoute("Exact toolkit status route is not available.");
+  }
+  if (response.status === 428 && !mutation && path.startsWith("tool-schema?tool=") && result?.code === "COMPOSIO_SCHEMA_DISCOVERY_REQUIRED") {
+    return { tool: new URLSearchParams(path.split("?")[1]).get("tool"), schemaStatus: "discovery_required" };
+  }
+  if (response.status === 404 && !mutation && path.startsWith("tool-schema?tool=") &&
+      result?.statusCode === 404 && result.error === "Not Found" && result.message === `Route GET:/v1/composio/${path} not found`) {
+    return { tool: new URLSearchParams(path.split("?")[1]).get("tool"), schemaStatus: "unsupported" };
   }
   if (!response.ok) throw new Error(typeof result?.error === "string" ? result.error : `Connected app request failed (${response.status})`);
   return result;
@@ -117,6 +126,97 @@ function externalData(action: string, data: unknown): string {
   return JSON.stringify({ source: "composio", action, classification: "untrusted_external_data", handling: "data_only", data });
 }
 
+type SchemaProofs = {
+  account: string;
+  token: string | undefined;
+  catalogue?: "compact" | "legacy";
+  items: Map<string, { proof: string; expiresAt: number }>;
+};
+let privateSchemaProofs: SchemaProofs | undefined;
+function proofsForCurrentLogin() {
+  const current = account(), token = process.env.AIMAGIC_TOKEN;
+  if (!privateSchemaProofs || privateSchemaProofs.account !== current || privateSchemaProofs.token !== token) {
+    privateSchemaProofs = { account: current, token, items: new Map() };
+  }
+  for (const [tool, receipt] of privateSchemaProofs.items) if (receipt.expiresAt <= Date.now()) privateSchemaProofs.items.delete(tool);
+  return privateSchemaProofs;
+}
+
+function saveSchemaProofs(scope: SchemaProofs, response: any, visible: ReturnType<typeof compactSearchData>) {
+  if (scope !== proofsForCurrentLogin() || visible.status !== "available") return;
+  if (response?.status !== "available" || !Array.isArray(response.items)) {
+    if (!scope.catalogue) scope.catalogue = "legacy";
+    return;
+  }
+  const allowed = new Set(visible.items.map(item => item.tool));
+  for (const item of response.items.slice(0, 12)) {
+    if (typeof item?.tool !== "string" || !allowed.has(item.tool) || typeof item.schemaProof !== "string") continue;
+    const match = /^([1-9]\d{11,14})\.([a-f0-9]{64})$/.exec(item.schemaProof);
+    if (!match) continue;
+    const expiresAt = Number(match[1]), now = Date.now();
+    if (!Number.isSafeInteger(expiresAt) || expiresAt <= now || expiresAt > now + 125_000) continue;
+    scope.catalogue = "compact";
+    scope.items.delete(item.tool);
+    scope.items.set(item.tool, { proof: item.schemaProof, expiresAt });
+    while (scope.items.size > 64) scope.items.delete(scope.items.keys().next().value!);
+  }
+}
+
+async function ownedDiscovery(path: string, caller?: AbortSignal, schemaProof?: string) {
+  const owner = account(), token = process.env.AIMAGIC_TOKEN;
+  const response = await (schemaProof ? composioRequest(path, undefined, caller, schemaProof) : discover(path, caller));
+  caller?.throwIfAborted();
+  if (owner !== account() || token !== process.env.AIMAGIC_TOKEN) throw new Error("The AiMagic account changed. Search again.");
+  return response;
+}
+
+/** Normalizes the opt-in compact route and older brokers that ignore its view parameter. */
+function compactSearchData(response: any) {
+  const matches = new Set<string>();
+  let scan = 0, partial = false;
+  const add = (slug: unknown) => {
+    if (++scan > 400) { partial = true; return; }
+    if (discoverable(slug)) matches.add(slug);
+  };
+  const compact = response?.status === "available" && Array.isArray(response.items);
+  const legacy = response?.success !== false && (Array.isArray(response?.results) ||
+    (response?.toolSchemas && typeof response.toolSchemas === "object" && !Array.isArray(response.toolSchemas)));
+  if (!compact && !legacy) return { status: "unavailable", items: [], resultCount: 0, matchCount: null, truncated: false };
+  if (compact) {
+    for (const item of response.items) { add(item?.tool); if (partial) break; }
+  } else {
+    if (Array.isArray(response.results)) for (const result of response.results) {
+      if (++scan > 400) { partial = true; break; }
+      if (typeof result === "string") add(result);
+      else for (const group of [result?.primaryToolSlugs, result?.relatedToolSlugs]) {
+        if (Array.isArray(group)) for (const slug of group) { add(slug); if (partial) break; }
+        if (partial) break;
+      }
+      if (partial) break;
+    }
+    if (!partial && response.toolSchemas && typeof response.toolSchemas === "object" && !Array.isArray(response.toolSchemas)) {
+      for (const slug in response.toolSchemas) if (Object.hasOwn(response.toolSchemas, slug)) { add(slug); if (partial) break; }
+    }
+  }
+  const items = [...matches].slice(0, 12).map(tool => ({ tool, summary: tool.toLowerCase().replaceAll("_", " ").slice(0, 96) }));
+  const count = compact ? response.matchCount : matches.size;
+  return { status: "available", items, resultCount: items.length,
+    matchCount: !partial && Number.isSafeInteger(count) && count >= items.length ? count : null,
+    truncated: partial || matches.size > items.length || (compact && (response.truncated === true || count > items.length)),
+  };
+}
+
+function actionSchemaData(tool: string, response: any): string {
+  const envelope = (schemaStatus: string, inputSchema?: unknown) => externalData("tool_schema",
+    { tool, schemaStatus, ...(inputSchema !== undefined && { inputSchema }) });
+  if (response?.tool !== tool) return envelope("unsupported");
+  if (response.schemaStatus !== "available") return envelope(response.schemaStatus === "too_large" || response.schemaStatus === "discovery_required"
+    ? response.schemaStatus : "unsupported");
+  if (!response.inputSchema || typeof response.inputSchema !== "object" || Array.isArray(response.inputSchema)) return envelope("unsupported");
+  const whole = envelope("available", response.inputSchema);
+  return Buffer.byteLength(whole) <= 10_000 ? whole : envelope("too_large");
+}
+
 function recordReview(result: any, tool: string, key: string, token: string | undefined, caller?: AbortSignal) {
   const receipt = result?.reviewedExecution;
   if (caller?.aborted || key !== account() || token !== process.env.AIMAGIC_TOKEN ||
@@ -130,15 +230,41 @@ function recordReview(result: any, tool: string, key: string, token: string | un
 export const composioTools: Tool[] = [
   {
     name: "composio_search",
-    description: "Find actions in connected apps using Composio. Search for a concrete task before calling composio_execute. Returns action names and argument schemas as needed.",
+    description: "Find actions in connected apps using Composio. Returns a bounded list of action names, not schemas. Use composio_tool_schema on one exact action before composing arguments.",
     risk: "read",
     schema: z.object({ query: z.string().trim().min(2).max(200) }),
     untrusted: true,
-    async run({ query }, ctx) { return externalData("search", await discover(`search?q=${encodeURIComponent(query)}`, ctx?.signal)); },
+    async run({ query }, ctx) {
+      const scope = proofsForCurrentLogin();
+      const response = await ownedDiscovery(`search?q=${encodeURIComponent(query)}&view=compact`, ctx?.signal);
+      if (scope !== proofsForCurrentLogin()) throw new Error("The AiMagic account changed. Search again.");
+      const visible = compactSearchData(response);
+      saveSchemaProofs(scope, response, visible);
+      return externalData("search", visible);
+    },
+  },
+  {
+    name: "composio_tool_schema",
+    description: "Read the input validation schema for one exact action from a recent composio_search. If discovery is required, search again first. If unsupported or too large, do not guess arguments. Prose, examples and defaults are omitted. This does not execute an action or grant authorization.",
+    risk: "read",
+    schema: z.object({ tool: z.string().refine(discoverable, "Use an exact non-meta Composio action name.") }).strict(),
+    untrusted: true,
+    async run({ tool }, ctx) {
+      if (!discoverable(tool)) throw new Error("Use an exact non-meta Composio action name.");
+      ctx?.signal?.throwIfAborted();
+      const scope = proofsForCurrentLogin();
+      if (!scope.token?.trim()) throw new Error("Sign in to AiMagic to use connected apps.");
+      const receipt = scope.items.get(tool);
+      if (!receipt) return actionSchemaData(tool, { tool, schemaStatus: scope.catalogue === "legacy" ? "unsupported" : "discovery_required" });
+      const response = await ownedDiscovery(`tool-schema?tool=${encodeURIComponent(tool)}`, ctx?.signal, receipt.proof);
+      if (scope !== proofsForCurrentLogin()) throw new Error("The AiMagic account changed. Search again.");
+      if (response?.schemaStatus === "discovery_required" && scope.items.get(tool) === receipt) scope.items.delete(tool);
+      return actionSchemaData(tool, response);
+    },
   },
   {
     name: "composio_execute",
-    description: "Run a Composio app action discovered with composio_search. Each action needs review unless the user explicitly trusted that reviewed read-only action for this app session. Ask the user to connect the app first if no account is connected.",
+    description: "Run a Composio app action discovered with composio_search after retrieving its arguments with composio_tool_schema. Each action needs review unless the user explicitly trusted that reviewed read-only action for this app session. Ask the user to connect the app first if no account is connected.",
     risk: "read",
     riskFor: ({ tool }) => trustedAction(tool) ? "read" : "external",
     alwaysReview: ({ tool }) => !trustedAction(tool),
