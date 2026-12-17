@@ -12,9 +12,18 @@ const BODY_TOP = 1.45, BODY_BOTTOM = 5.2;
 
 const chartSchema = z.object({
   type: z.enum(["bar", "line", "pie", "doughnut"]).default("bar"),
-  labels: z.array(z.string()).describe("Category labels (x axis / pie slices)."),
-  series: z.array(z.object({ name: z.string(), values: z.array(z.number()) })).min(1).describe("One or more data series; values align with labels. Pie/doughnut use the first series."),
+  labels: z.array(z.string()).min(1).describe("Category labels (x axis / pie slices)."),
+  series: z.array(z.object({ name: z.string(), values: z.array(z.number().finite()) })).min(1).describe("One finite value per category label, in order. Pie/doughnut require exactly one series."),
   title: z.string().optional(),
+}).superRefine((chart, ctx) => {
+  if ((chart.type === "pie" || chart.type === "doughnut") && chart.series.length !== 1) {
+    ctx.addIssue({ code: "custom", path: ["series"], message: "Pie and doughnut charts require exactly one data series." });
+  }
+  chart.series.forEach(({ values }, i) => {
+    if (values.length !== chart.labels.length) {
+      ctx.addIssue({ code: "custom", path: ["series", i, "values"], message: `Expected one value per category label (${chart.labels.length}); received ${values.length}.` });
+    }
+  });
 });
 
 const columnSchema = z.object({
@@ -122,7 +131,14 @@ export const createPptx: Tool = {
     slideNumbers: z.boolean().optional(),
     slides: z.array(slideSchema).min(1),
   }),
-  async run({ path, title, author, theme, slideNumbers, slides }, { cwd }) {
+  async run({ path, title, author, theme, slideNumbers, slides: inputSlides }, { cwd }) {
+    // Direct tool callers must also fail before any theme or output file access.
+    const slides = (inputSlides as Slide[]).map((slide, index): Slide => {
+      if (slide.chart === undefined) return slide;
+      const parsed = chartSchema.safeParse(slide.chart);
+      if (!parsed.success) throw new Error(`Slide ${index + 1} chart: ${parsed.error.issues.map((issue) => issue.message).join(" ")}`);
+      return { ...slide, chart: parsed.data };
+    });
     const abs = inside(cwd, path);
     const docTheme = await resolveDocTheme(cwd);
     const primary = hex(theme?.primary, stripHexHash(docTheme.colors.primary));
@@ -201,7 +217,7 @@ export const createPptx: Tool = {
     const addChart = (slide: any, c: NonNullable<Slide["chart"]>, x: number, y: number, w: number, h: number) => {
       const type = { bar: pptx.charts.BAR, line: pptx.charts.LINE, pie: pptx.charts.PIE, doughnut: pptx.charts.DOUGHNUT }[c.type];
       const pieLike = c.type === "pie" || c.type === "doughnut";
-      const series = (pieLike ? c.series.slice(0, 1) : c.series).map((s) => ({ name: s.name, labels: c.labels, values: c.labels.map((_, i) => s.values[i] ?? 0) }));
+      const series = c.series.map((s) => ({ name: s.name, labels: c.labels, values: s.values }));
       const palette = [primary, accent, "F2A541", "6AB187", "C8553D", "8E7DBE", "5C5C5C"];
       slide.addChart(type, series, {
         x, y, w, h, chartColors: pieLike ? c.labels.map((_, i) => palette[i % palette.length]!) : palette.slice(0, series.length),

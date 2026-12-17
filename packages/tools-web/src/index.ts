@@ -78,9 +78,10 @@ export function webTools(cfg: WebConfig = {}): Tool[] {
       try { out = await engine.search({ query: a.query, max, kind, region: a.region, time: a.time_range }); }
       catch (e) { throw new Error(errMsg(e)); }
       const head = `Web search (${out.backend === "ddgs" ? "ddgs" : "native DuckDuckGo"}${"cached" in out && out.cached ? ", cached" : ""}) for "${a.query.replace(/\s+/g, " ").trim().slice(0, 120)}" - ${kind}, ${out.results.length} result(s), retrieved ${today()}.`;
-      if (!out.results.length) return `${head}\nNo results. Try different keywords or a broader query.`;
+      const summary = `${head}${out.note ? `\n${out.note}` : ""}`;
+      if (!out.results.length) return `${summary}\nNo results. Try different keywords or a broader query.`;
       const body = out.results.map((r, i) => `${i + 1}. ${r.title}\n   ${r.url}${r.source || r.date ? `\n   ${[r.source, r.date].filter(Boolean).join(" | ")}` : ""}${r.snippet ? `\n   ${r.snippet}` : ""}`).join("\n");
-      return `${head}${out.note ? `\n${out.note}` : ""}\n${untrustedWeb(body, { source: "web_search" })}`;
+      return `${summary}\n${untrustedWeb(body, { source: "web_search" })}`;
     },
   };
 

@@ -31,6 +31,10 @@ export function explainError(e: any): Error {
   return new Error(msg);
 }
 
+const PR_FILES_PER_PAGE = 100;
+const MAX_PR_FILE_PAGE = 30;
+const prFilePage = z.number().int().min(1).max(MAX_PR_FILE_PAGE).default(1)
+  .describe("Changed-files page (1–30; 100 files per page). Pass the next page explicitly when indicated.");
 const MAX_FILE = 20000;
 const MAX_BODY = 8000;
 const cut = (s: string | null | undefined, n = MAX_BODY) => {
@@ -140,15 +144,29 @@ export function githubTools(cfg: GithubConfig = {}): Tool[] {
     },
     {
       name: "gh_get_pr",
-      description: "Get a pull request: title, branches, description and changed files (first 100, no diff).",
+      description: "Get pull request details, the reported changed-file total if available, and one page of up to 100 changed files (no diff). Pass page for more.",
       risk: "read",
       untrusted: true,
-      schema: z.object({ ...repo, number: z.number().int() }),
-      async run({ owner, repo, number }) {
+      schema: z.object({ ...repo, number: z.number().int(), page: prFilePage }),
+      async run({ owner, repo, number, page: requestedPage }) {
+        const page = prFilePage.parse(requestedPage);
         const { data: p } = await gh().pulls.get({ owner, repo, pull_number: number });
-        const f = await gh().pulls.listFiles({ owner, repo, pull_number: number, per_page: 100 });
+        const f = await gh().pulls.listFiles({ owner, repo, pull_number: number, per_page: PR_FILES_PER_PAGE, page });
         const files = f.data.map((x: any) => `- ${x.filename} (${x.status}, +${x.additions}/-${x.deletions})`).join("\n");
-        return untrusted(`#${p.number} [${p.state}${p.merged ? ", merged" : ""}] ${p.title}\n${p.head?.ref} -> ${p.base?.ref}\nby @${p.user?.login}\n\n${cut(p.body)}\n\nChanged files (${f.data.length}):\n${files || "(none)"}`);
+        const count = f.data.length;
+        const offset = (page - 1) * PR_FILES_PER_PAGE;
+        const reported = p.changed_files;
+        const total = typeof reported === "number" && Number.isSafeInteger(reported) && reported >= 0 &&
+          (!count || reported >= offset + count) ? reported : undefined;
+        const nextLink = typeof f.headers?.link === "string" && /(?:^|;)\s*rel\s*=\s*"next"/i.test(f.headers.link);
+        const knownMore = total !== undefined && total > page * PR_FILES_PER_PAGE;
+        const possibleMore = !knownMore && !nextLink && total === undefined && count === PR_FILES_PER_PAGE;
+        const continuation = (knownMore || nextLink || possibleMore)
+          ? page < MAX_PR_FILE_PAGE
+            ? `\n${possibleMore ? "More files may be available" : "More files available"}; pass page: ${page + 1} to continue.`
+            : `\nChanged-file listing is limited to ${MAX_PR_FILE_PAGE} pages by this tool.`
+          : "";
+        return untrusted(`#${p.number} [${p.state}${p.merged ? ", merged" : ""}] ${p.title}\n${p.head?.ref} -> ${p.base?.ref}\nby @${p.user?.login}\n\n${cut(p.body)}\n\nChanged files total (GitHub reported): ${total ?? "unknown"}\nChanged files shown (page ${page}): ${count}\n${files || "(none on this page)"}${continuation}`);
       },
     },
     {
