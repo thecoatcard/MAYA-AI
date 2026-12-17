@@ -229,7 +229,7 @@ const STYLE_PROMPT = 'If style is unspecified, call ask_user (header "Email styl
 export function gmailTools(cfg?: Partial<GmailConfig>): Tool[] {
   const search: Tool = {
     name: "gmail_search",
-    description: "Search Gmail with native Gmail syntax (e.g. 'from:bob newer_than:7d has:attachment is:unread', 'label:work', quoted phrases). Returns newest first as JSON: uid, from, subject, date, snippet. Page back with offset (number of newest hits to skip). Omit query to list the latest mail. Use the uid with gmail_read.",
+    description: "Search Gmail with native Gmail syntax (e.g. 'from:bob newer_than:7d has:attachment is:unread', 'label:work', quoted phrases). Returns newest first as JSON: uid, from, subject, date, snippet, mailbox, and a scoped message selector. Page back with offset (number of newest hits to skip). Omit query to list the latest mail. Pass the message selector unchanged to gmail_read.",
     risk: "read",
     untrusted: true,
     schema: z.object({
@@ -239,6 +239,9 @@ export function gmailTools(cfg?: Partial<GmailConfig>): Tool[] {
     }),
     async run(a) {
       return withImap(cfg, (client) => withMailbox(client, a.mailbox ?? "INBOX", async () => {
+        const selected = client.mailbox;
+        const mailbox = (selected && selected.path) || a.mailbox || "INBOX";
+        const uidValidity = selected && selected.uidValidity != null ? String(selected.uidValidity) : undefined;
         const q: any = {};
         if (a.query?.trim()) q.gmraw = a.query.trim();
         if (a.unseenOnly) q.seen = false;
@@ -252,7 +255,7 @@ export function gmailTools(cfg?: Partial<GmailConfig>): Tool[] {
           for await (const m of client.fetch(uids, { uid: true, envelope: true, source: { start: 0, maxLength: 6000 } } as any, { uid: true })) {
             const snippet = m.source ? (await parse(m.source)).text.replace(/\s+/g, " ").slice(0, 160) : "";
             out.push({
-              uid: m.uid, from: (m.envelope?.from ?? []).map((f: any) => f.address ? `${f.name ?? ""} <${f.address}>`.trim() : "").join(", "),
+              uid: m.uid, mailbox, message: { uid: m.uid, mailbox, ...(uidValidity ? { uidValidity } : {}) }, from: (m.envelope?.from ?? []).map((f: any) => f.address ? `${f.name ?? ""} <${f.address}>`.trim() : "").join(", "),
               subject: m.envelope?.subject ?? "", date: m.envelope?.date ? new Date(m.envelope.date).toISOString() : "", snippet,
             });
           }
@@ -266,14 +269,29 @@ export function gmailTools(cfg?: Partial<GmailConfig>): Tool[] {
 
   const read: Tool = {
     name: "gmail_read",
-    description: "Read one email by uid (from gmail_search): headers and plain-text body (truncated at 20k chars; message source capped at 2 MB). Attachments are listed by name/size, never downloaded.",
+    description: "Read one email using the scoped message selector from gmail_search, or a legacy numeric uid plus mailbox (default INBOX): headers and plain-text body (truncated at 20k chars; message source capped at 2 MB). Attachments are listed by name/size, never downloaded.",
     risk: "read",
     untrusted: true,
-    schema: z.object({ uid: z.number().int(), mailbox: z.string().default("INBOX") }),
+    schema: z.object({
+      uid: z.number().int().optional(),
+      mailbox: z.string().min(1).optional(),
+      message: z.object({ uid: z.number().int().positive(), mailbox: z.string().min(1), uidValidity: z.string().regex(/^\d+$/).optional() }).strict().optional(),
+    }).strict(),
     async run(a) {
-      return withImap(cfg, (client) => withMailbox(client, a.mailbox ?? "INBOX", async () => {
-        const m: any = await client.fetchOne(String(a.uid), { uid: true, bodyStructure: true, source: { start: 0, maxLength: MAX_SOURCE } } as any, { uid: true });
-        if (!m || !m.source) throw new Error(`No message with uid ${a.uid} in ${a.mailbox}`);
+      const scoped = a.message;
+      if (scoped && (a.uid !== undefined || a.mailbox !== undefined)) throw new Error("Pass the scoped message or the legacy UID and mailbox, not both.");
+      const uid = scoped?.uid ?? a.uid;
+      const mailbox = scoped ? scoped.mailbox : (a.mailbox ?? "INBOX");
+      if (!Number.isSafeInteger(uid) || uid <= 0 || typeof mailbox !== "string" || !mailbox.trim()) {
+        throw new Error("Pass the message selector from gmail_search, or a valid legacy UID.");
+      }
+      return withImap(cfg, (client) => withMailbox(client, mailbox, async () => {
+        const selected = client.mailbox;
+        if (scoped?.uidValidity && (!selected || String(selected.uidValidity) !== scoped.uidValidity)) {
+          throw new Error("The mailbox has changed. Search it again before reading this message.");
+        }
+        const m: any = await client.fetchOne(String(uid), { uid: true, bodyStructure: true, source: { start: 0, maxLength: MAX_SOURCE } } as any, { uid: true });
+        if (!m || !m.source) throw new Error(`No message with uid ${uid} in ${mailbox}`);
         const capped = (m.source as Buffer).length >= MAX_SOURCE;
         const parsed = await parse(m.source);
         const { headers, text } = parsed;
