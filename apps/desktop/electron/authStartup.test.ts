@@ -56,7 +56,7 @@ it("supplies the real auth IPC registration with the encrypted store availabilit
   expect(stop).toBeGreaterThan(start);
   const status = vi.fn().mockReturnValueOnce({ available: false }).mockReturnValueOnce({ available: true });
   const register = vi.fn();
-  runInNewContext(text.slice(start, stop), { registerAuthIpc: register, ipcMain: {}, guard() {}, store: () => ({ status }) });
+  runInNewContext(text.slice(start, stop), { registerAuthIpc: register, ipcMain: {}, guard() {}, app: { getVersion: () => "0.0.0-fixture" }, store: () => ({ status }) });
   const options = register.mock.calls.at(0) as unknown as [{ store: { status(): { available: boolean } } }];
   expect(options[0].store.status()).toEqual({ available: false });
   expect(options[0].store.status()).toEqual({ available: true });
