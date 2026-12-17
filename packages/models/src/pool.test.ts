@@ -209,44 +209,43 @@ describe("fallbackPool.stream", () => {
   });
 });
 
-describe("malformed function call recovery", () => {
-  it("prefers a different model over another key and keeps existing tool results", async () => {
-    const first = vi.fn(async () => malformed);
-    const sameModel = vi.fn(ok("same model").generate);
-    const otherModel = vi.fn(async (_r: GenerateRequest) => ok("recovered").generate());
-    const p = fallbackPool([slot("a", "k1", "m1", { generate: first }), slot("b", "k2", "m1", { generate: sameModel }), slot("c", "k1", "m2", { generate: otherModel })]);
-    const toolResult: Message = { role: "user", parts: [{ type: "result", id: "call1", name: "browser_click", output: "clicked once" }] };
-    const tools = [{ name: "browser_snapshot", description: "Read the page", parameters: { type: "object" } }];
-    const reply = await p.generate({ ...req, messages: [toolResult], tools });
-    expect(reply.parts).toEqual([{ type: "text", text: "recovered" }]);
+describe("terminal malformed function call", () => {
+  it("does not redispatch a malformed turn even when alternate providers are ready", async () => {
+    const first = vi.fn(async () => ({ ...malformed, usage: { inputTokens: 9 } }));
+    const alternate = vi.fn(ok("unexpected redispatch").generate);
+    const p = fallbackPool([slot("a", "k1", "m1", { generate: first }), slot("b", "k2", "m2", { generate: alternate })]);
+    const toolResult: Message = { role: "user", parts: [{ type: "result", id: "done", name: "fixture_tool", output: "completed once" }] };
+    await expect(p.generate({ ...req, messages: [toolResult] })).rejects.toMatchObject({
+      code: "MALFORMED_FUNCTION_CALL", usage: { inputTokens: 9 },
+    });
     expect(first).toHaveBeenCalledOnce();
-    expect(sameModel).not.toHaveBeenCalled();
-    expect(otherModel).toHaveBeenCalledWith(expect.objectContaining({
-      messages: [toolResult], tools, system: expect.stringMatching(/Continue from the existing conversation and tool results/),
-    }));
+    expect(first).toHaveBeenCalledWith(expect.objectContaining({ messages: [toolResult] }));
+    expect(alternate).not.toHaveBeenCalled();
   });
 
-  it("clears partial streaming text and discards malformed tool parts", async () => {
+  it("clears partial streamed text without forwarding the proposed call or choosing another model", async () => {
+    const alternate = vi.fn(ok("unexpected redispatch").generate);
     const p = fallbackPool([
       slot("a", "k1", "m1", {
         generate: async () => malformed,
         stream: async (_req, emit) => {
           emit({ type: "text", text: "partial" });
-          return { ...malformed, parts: [{ type: "call", id: "invalid", name: "browser_click", args: {} }] };
+          return { ...malformed, parts: [{ type: "call", id: "invalid", name: "fixture_tool", args: {} }] };
         },
       }),
-      slot("b", "k1", "m2", ok("recovered")),
+      slot("b", "k1", "m2", { generate: alternate }),
     ]);
     const events: unknown[] = [];
-    expect((await p.stream!(req, (event) => events.push(event))).parts).toEqual([{ type: "text", text: "recovered" }]);
-    expect(events).toEqual([{ type: "text", text: "partial" }, { type: "reset" }, { type: "text", text: "recovered" }]);
+    await expect(p.stream!(req, event => events.push(event))).rejects.toMatchObject({ code: "MALFORMED_FUNCTION_CALL" });
+    expect(events).toEqual([{ type: "text", text: "partial" }, { type: "reset" }]);
+    expect(alternate).not.toHaveBeenCalled();
   });
 
-  it("tries a single configured slot once more and preserves a specific failure", async () => {
+  it("does not call a lone slot again after a malformed reply", async () => {
     const generate = vi.fn(async () => malformed);
     const p = fallbackPool([slot("a", "k1", "m1", { generate })]);
     await expect(p.generate(req)).rejects.toMatchObject({ code: "MALFORMED_FUNCTION_CALL" });
-    expect(generate).toHaveBeenCalledTimes(2);
+    expect(generate).toHaveBeenCalledOnce();
   });
 });
 

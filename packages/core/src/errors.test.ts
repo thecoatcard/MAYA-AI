@@ -25,6 +25,13 @@ describe("describeError", () => {
   it("network", () => expect(describeError(new Error("getaddrinfo ENOTFOUND generativelanguage.googleapis.com")).kind).toBe("network"));
   it("timeout", () => expect(describeError(new Error("request timed out")).kind).toBe("timeout"));
   it("cancelled", () => expect(describeError(Object.assign(new Error("This operation was aborted"), { name: "AbortError" })).kind).toBe("cancelled"));
+  it("keeps only a safe support reference on terminal malformed-call output", () => {
+    const error = { code: "MALFORMED_FUNCTION_CALL", message: "Unparsed provider detail", requestId: "req-fixture-safe" };
+    expect(describeError(error)).toMatchObject({ requestId: "req-fixture-safe", retryable: false, message: expect.stringContaining("wasn’t executed") });
+    expect(JSON.stringify(describeError(error))).not.toContain(error.message);
+    expect(describeError({ ...error, requestId: "invalid reference" }).requestId).toBeUndefined();
+  });
+
   it("explains an invalid model tool call without encouraging a replay of the whole turn", () => {
     const u = describeError(new Error("Model returned an empty reply (MALFORMED_FUNCTION_CALL)."));
     expect(u).toMatchObject({ kind: "tool", retryable: false, detail: "MALFORMED_FUNCTION_CALL" });

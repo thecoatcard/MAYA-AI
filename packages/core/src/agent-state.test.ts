@@ -11,6 +11,38 @@ const commands = (...parts: Part[]): Message => ({ role: "model", parts });
 const settings = (model: ModelProvider) => ({ model, tools: new ToolRegistry(), permissions: new Permissions(async () => "allow", ["read"]), system: "", ctx: { cwd: "." } });
 
 describe("agent delivery, accounting and parallel history", () => {
+  it.each([false, true])("stops a malformed provider turn before any tool dispatch, without replay (stream=%s)", async (streaming) => {
+    const outcome = msg("", { parts: [call("proposed", "fixture-read")], usage: { inputTokens: 5 }, finishReason: "MALFORMED_FUNCTION_CALL" });
+    const generate = vi.fn<ModelProvider["generate"]>(async () => outcome);
+    const stream = vi.fn<NonNullable<ModelProvider["stream"]>>(async (_r, onDelta) => {
+      onDelta({ type: "text", text: "Abandoned fragment" });
+      return outcome;
+    });
+    const run = vi.fn(async () => "should not be called");
+    const tool: Tool = { name: "fixture-read", description: "mock only", risk: "read", schema: z.object({}), run };
+    const onDelta = vi.fn();
+    const onUsage = vi.fn();
+    const a = new Agent({ ...settings({ generate, ...(streaming ? { stream } : {}) }), tools: new ToolRegistry([tool]), onDelta, onUsage });
+    await expect(a.send("work")).rejects.toMatchObject({ code: "MALFORMED_FUNCTION_CALL" });
+    expect(streaming ? stream : generate).toHaveBeenCalledOnce();
+    expect(run).not.toHaveBeenCalled();
+    expect(a.history.flatMap(m => m.parts).some(p => p.type === "call")).toBe(false);
+    expect(onUsage.mock.calls.map(([u]) => u)).toEqual([{ inputTokens: 5 }]);
+    if (streaming) expect(onDelta.mock.calls.at(-1)).toEqual([{ type: "reset" }]);
+  });
+
+  it("keeps the last successfully executed step when the following model call is malformed", async () => {
+    const generate = vi.fn<ModelProvider["generate"]>()
+      .mockResolvedValueOnce(commands(call("first", "fixture-read")))
+      .mockResolvedValueOnce(msg("", { parts: [], finishReason: "MALFORMED_FUNCTION_CALL" }));
+    const run = vi.fn(async () => "recorded fixture");
+    const tool: Tool = { name: "fixture-read", description: "mock only", risk: "read", schema: z.object({}), run };
+    const a = new Agent({ ...settings({ generate }), tools: new ToolRegistry([tool]) });
+    await expect(a.send("work")).rejects.toMatchObject({ code: "MALFORMED_FUNCTION_CALL" });
+    expect(run).toHaveBeenCalledOnce();
+    expect(generate).toHaveBeenCalledTimes(2);
+    expect(a.history.at(-1)?.parts).toMatchObject([{ type: "result", id: "first", output: "recorded fixture" }]);
+  });
   it("reports each completed provider reply including compaction and an empty retry", async () => {
     const generate = vi.fn<ModelProvider["generate"]>()
       .mockResolvedValueOnce(msg("summary", { usage: { inputTokens: 1 } }))

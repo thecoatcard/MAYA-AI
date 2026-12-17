@@ -1,4 +1,4 @@
-import { registerSecret, supportRequestId, type GenerateRequest, type Message, type ModelProvider, type Part, type StreamDelta } from "@coatcard/core";
+import { assertProviderCalls, MALFORMED_FUNCTION_CALL, MalformedFunctionCallError, registerSecret, supportRequestId, type GenerateRequest, type Message, type ModelProvider, type Part, type StreamDelta } from "@coatcard/core";
 
 import { gatewayFetch, normalizeBaseUrl } from "./gateway-policy.mjs";
 export { DEFAULT_AIMAGIC_BASE_URL, normalizeBaseUrl, gatewayRequestInit, gatewayFetch } from "./gateway-policy.mjs";
@@ -47,7 +47,7 @@ export class AiMagicError extends Error {
 }
 
 
-async function parseErrorResponse(res: Response, streamHeaderId?: string): Promise<AiMagicError> {
+async function parseErrorResponse(res: Response, streamHeaderId?: string): Promise<AiMagicError | MalformedFunctionCallError> {
   let body: any = null;
   try {
     const ct = res.headers.get("content-type") ?? "";
@@ -71,6 +71,7 @@ async function parseErrorResponse(res: Response, streamHeaderId?: string): Promi
   const retryAfterMs = Number.isFinite(resetSec) && resetSec > 0 ? resetSec * 1000 : undefined;
   const limit = Number.isFinite(Number(body?.limit)) ? Number(body.limit) : undefined;
   const requestId = streamHeaderId ?? (typeof body?.request_id === "string" ? body.request_id : undefined);
+  if (code === MALFORMED_FUNCTION_CALL) return new MalformedFunctionCallError(usageOf(body?.usageMetadata), requestId);
   return new AiMagicError(msg, { status: res.status, code, retryAfterMs, limit, requestId });
 }
 
@@ -83,6 +84,7 @@ async function jsonRequest<T>(
     body?: unknown;
     signal?: AbortSignal;
     fetchImpl?: typeof fetch;
+    onRequestId?: (requestId?: string) => void;
   } = {},
 ): Promise<T> {
   if (opts.token) registerSecret(opts.token);
@@ -107,7 +109,9 @@ async function jsonRequest<T>(
       code: "NETWORK_ERROR",
     });
   }
-  if (!res.ok) throw await parseErrorResponse(res);
+  const requestId = opts.onRequestId ? supportRequestId(res.headers.get("x-request-id")) : undefined;
+  opts.onRequestId?.(requestId);
+  if (!res.ok) throw await parseErrorResponse(res, requestId);
   return (await res.json()) as T;
 }
 
@@ -284,13 +288,15 @@ const usageOf = (u: any): Message["usage"] | undefined =>
 function partsToMessage(content: any, finishReason?: string, usageMetadata?: any): Message {
   let n = 0;
   const parts: Part[] = ((content?.parts ?? []) as any[]).flatMap((p): Part[] => {
-    if (p.functionCall) {
+    if (p && Object.hasOwn(p, "functionCall")) {
+      const call = p.functionCall;
       return [
         {
           type: "call",
-          id: p.functionCall.id ?? `call_${Date.now()}_${n++}`,
-          name: p.functionCall.name ?? "",
-          args: (p.functionCall.args ?? {}) as Record<string, unknown>,
+          id: call?.id ?? `call_${Date.now()}_${n++}`,
+          name: call?.name ?? "",
+          // Omission supports zero-argument calls; explicit null and nonobjects must not be normalized into valid calls.
+          args: (call?.args === undefined ? {} : call.args) as Record<string, unknown>,
         },
       ];
     }
@@ -328,9 +334,12 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
   return {
     async generate(req) {
       const payload = buildBackendPayload(req, opts.model);
+      let requestId: string | undefined;
       const data = await jsonRequest<{
         text?: string;
         functionCalls?: Array<{ id?: string; name: string; args?: Record<string, unknown> }> | null;
+        finishReason?: string;
+        request_id?: string;
         usageMetadata?: any;
       }>("/v1/generate", {
         method: "POST",
@@ -339,14 +348,18 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
         body: payload,
         signal: req.signal,
         fetchImpl: f,
+        onRequestId: id => { requestId = id; },
       });
-      req.onFirstChunk?.();
       const rawParts: any[] = [];
       if (data.text) rawParts.push({ text: data.text });
       if (Array.isArray(data.functionCalls)) {
         for (const fc of data.functionCalls) rawParts.push({ functionCall: fc });
       }
-      return partsToMessage({ role: "model", parts: rawParts }, "STOP", data.usageMetadata);
+      const invalidCallsField = data.functionCalls != null && !Array.isArray(data.functionCalls);
+      const reply = partsToMessage({ role: "model", parts: rawParts }, invalidCallsField ? MALFORMED_FUNCTION_CALL : data.finishReason ?? "STOP", data.usageMetadata);
+      assertProviderCalls(reply, requestId ?? data.request_id);
+      req.onFirstChunk?.();
+      return reply;
     },
 
     async stream(req, onDelta: (d: StreamDelta) => void) {
@@ -407,14 +420,14 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
         if (!dataStr) return;
         let chunk: any;
         try { chunk = JSON.parse(dataStr); } catch { return; }
-        if (chunk?.error) {
+        if (chunk?.error && chunk.code !== MALFORMED_FUNCTION_CALL) {
           throw new AiMagicError(String(chunk.error), {
             status: Number(chunk.status) || 502,
             code: String(chunk.code || "STREAM_ERROR"), requestId,
           });
         }
         started = true;
-        reason = chunk?.candidates?.[0]?.finishReason
+        reason = (chunk?.code === MALFORMED_FUNCTION_CALL ? MALFORMED_FUNCTION_CALL : chunk?.candidates?.[0]?.finishReason)
           ?? (chunk?.promptFeedback?.blockReason ? `BLOCKED:${chunk.promptFeedback.blockReason}` : undefined)
           ?? reason;
         if (chunk?.usageMetadata) {
@@ -422,15 +435,19 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
             if (Number.isFinite(value) && value >= 0) usage[key] = value;
           }
         }
+        if (reason === MALFORMED_FUNCTION_CALL) {
+          throw new MalformedFunctionCallError(Object.keys(usage).length ? usage : undefined, requestId);
+        }
         for (const p of chunk?.candidates?.[0]?.content?.parts ?? []) {
           req.signal?.throwIfAborted();
+          if (!p || typeof p !== "object") continue;
           const last = acc[acc.length - 1];
           if (
             typeof p.text === "string" &&
-            !p.functionCall &&
+            !Object.hasOwn(p, "functionCall") &&
             last &&
             typeof last.text === "string" &&
-            !last.functionCall &&
+            !Object.hasOwn(last, "functionCall") &&
             !!last.thought === !!p.thought
           ) {
             last.text += p.text;
@@ -495,7 +512,7 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
       } catch (error) {
         cancelReader();
         if (req.signal?.aborted) throw req.signal.reason ?? error;
-        if (error instanceof AiMagicError) throw error;
+        if (error instanceof AiMagicError || error instanceof MalformedFunctionCallError) throw error;
         throw new AiMagicError("Could not finish the AiMagic response. Check your internet connection.", {
           status: 0, code: "NETWORK_ERROR", requestId,
         });
@@ -505,7 +522,9 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
       }
 
       const result = partsToMessage({ role: "model", parts: acc }, reason);
-      return Object.keys(usage).length ? { ...result, usage } : result;
+      const reply = Object.keys(usage).length ? { ...result, usage } : result;
+      assertProviderCalls(reply, requestId);
+      return reply;
     },
   };
 }

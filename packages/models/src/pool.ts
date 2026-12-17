@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { redactError, registerSecret, supportRequestId, type GenerateRequest, type Message, type ModelProvider, type StreamDelta } from "@coatcard/core";
+import { assertProviderCalls, isMalformedFunctionCall, redactError, registerSecret, supportRequestId, type GenerateRequest, type Message, type ModelProvider, type StreamDelta } from "@coatcard/core";
 import { aimagicModel, gatewayFetch, normalizeBaseUrl } from "./aimagic.js";
 
 export interface Slot {
@@ -198,13 +198,6 @@ interface Attempt {
 }
 type Call = (slot: Slot, request: GenerateRequest, touch: () => void, att: { delta(d: StreamDelta): void }) => Promise<Message>;
 
-class MalformedFunctionCallError extends Error {
-  readonly code = "MALFORMED_FUNCTION_CALL";
-  constructor() { super("The model returned an invalid tool call (MALFORMED_FUNCTION_CALL)."); }
-}
-
-const TOOL_CALL_REPAIR = "The previous model attempt produced an invalid tool call. Continue from the existing conversation and tool results. If another tool is needed, send one function call using the exact declared name and arguments that match its schema. If no tool is needed, respond in plain text.";
-
 export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
   const now = o.now ?? Date.now;
   const clock = o.clock ?? (() => performance.now());
@@ -256,7 +249,6 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
     let lastRequestId: string | undefined;
     const fatalSlots = new Set<Slot>();
     let lastFatal: { error: unknown } | undefined;
-    let malformed: { model: string; error: MalformedFunctionCallError } | undefined;
     let waited = 0;
     const turn = rr++;
     const deadline = new Error("Model request time budget exceeded");
@@ -288,14 +280,8 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
       redactError(e);
       if (req.signal?.aborted) throw e;
       if (sink) lastRequestId = supportRequestId((e as { requestId?: unknown } | null)?.requestId) ?? lastRequestId;
-      if (e instanceof MalformedFunctionCallError) {
-        errors.push(`${slot.id}: malformed tool call`);
-        st.fallbacks++;
-        o.onFallback?.(slot.id, "fatal", e);
-        if (malformed) throw e;
-        malformed = { model: slot.model, error: e };
-        return;
-      }
+      // A malformed turn is terminal. A new inference could repeat actions already completed in this turn.
+      if (isMalformedFunctionCall(e)) throw e;
       const kind = classify(e);
       errors.push(`${slot.id}: ${kind}`);
       if (kind !== "fatal") reasons.set(slot.id, reasonOf(kind, e));
@@ -355,12 +341,10 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
             if ((d.type === "text" || d.type === "thought") && d.text.length > 0) claim(a, true);
           },
         };
-        const system = malformed ? `${req.system}\n\n${TOOL_CALL_REPAIR}` : req.system;
         a.promise = guarded(ac.signal, attemptMs, async (signal, touch) => {
           attemptSignal = signal;
-          const reply = await call(slot, { ...req, system, messages, signal, onFirstChunk: undefined }, touch, hooks);
-          // Even a partial reply with text or calls is invalid when this finish reason is set.
-          if (reply.finishReason === "MALFORMED_FUNCTION_CALL") throw new MalformedFunctionCallError();
+          const reply = await call(slot, { ...req, messages, signal, onFirstChunk: undefined }, touch, hooks);
+          assertProviderCalls(reply);
           return reply;
         }).then(
           (m) => (req.signal?.removeEventListener("abort", link), { ok: true as const, m }),
@@ -415,7 +399,7 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
       for (;;) {
         check(req.signal);
         const eligible = ready.filter((slot) => !used.has(slot) && !fatalSlots.has(slot) && readyAt(slot) <= now());
-        const slot = (malformed && eligible.find((candidate) => candidate.model !== malformed?.model)) || eligible[0];
+        const slot = eligible[0];
         if (!slot) break;
         const m = await attempt(slot, eligible, used);
         if (m) return m;
@@ -424,7 +408,6 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
       const next = Math.min(...slots.filter((s) => !fatalSlots.has(s)).map(readyAt));
       const wait = next - now();
       if (!Number.isFinite(next) || waited + wait > maxWait || now() - startedAt + wait > maxTotal) {
-        if (malformed) throw malformed.error;
         if (lastFatal) throw lastFatal.error;
         throw unavailable(Number.isFinite(next) ? Math.max(wait, 0) : undefined);
       }
@@ -452,7 +435,7 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
         (slot, request, touch, att) => {
           const p = slot.provider;
           if (!p.stream) return p.generate(request).then((m) => {
-            if (m.finishReason === "MALFORMED_FUNCTION_CALL") return m;
+            assertProviderCalls(m);
             if (m.thoughts) att.delta({ type: "thought", text: m.thoughts });
             const t = m.parts.map((x) => (x.type === "text" ? x.text : "")).join("");
             if (t) att.delta({ type: "text", text: t });

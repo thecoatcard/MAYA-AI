@@ -5,6 +5,7 @@ import type { ApprovedBy, Permissions } from "./permissions.js";
 import { TOOL_DENIED_MESSAGE, ToolExecutor, type ToolExecution } from "./tool-executor.js";
 import { repairHistory } from "./repair.js";
 import { redactSecrets } from "./redact.js";
+import { assertProviderCalls, isMalformedFunctionCall, MalformedFunctionCallError } from "./errors.js";
 import { compactHistory, CONTEXT_TOKENS, estimateTokens, historyEntryCount, MAX_HISTORY_MESSAGES, type CompactionOptions } from "./compaction.js";
 import { isSmallTalk, looksComplex, truncateOutput } from "./prompt.js";
 import { forModel, type ImagePart } from "./images.js";
@@ -208,7 +209,10 @@ export class Agent {
         onFirstChunk: () => { tFirst ??= Date.now() - t0; },
       };
       let thoughtAcc = "";
+      let hasPartial = false;
       const onDelta = (d: StreamDelta) => {
+        if (d.type === "text" || d.type === "thought") hasPartial ||= d.text.length > 0;
+        if (d.type === "reset") hasPartial = false;
         if (d.type === "thought") { thoughtAcc += d.text; this.o.onThought?.(thoughtAcc, false); return; }
         if (d.type === "reset") {
           thoughtAcc = "";
@@ -216,7 +220,20 @@ export class Agent {
         }
         this.o.onDelta!(d);
       };
-      const reply = streaming ? await model.stream!(req, onDelta) : await model.generate(req);
+      let reply: Message;
+      try {
+        reply = streaming ? await model.stream!(req, onDelta) : await model.generate(req);
+        assertProviderCalls(reply);
+      } catch (error) {
+        if (isMalformedFunctionCall(error)) {
+          if (error instanceof MalformedFunctionCallError && error.usage) {
+            this.o.onUsage?.(error.usage, { ms: Date.now() - t0, ...(tFirst === undefined ? {} : { ttftMs: tFirst }) });
+          }
+          if (hasPartial) onDelta({ type: "reset" });
+        }
+        check();
+        throw error;
+      }
       const modelMs = Date.now() - t0;
       const ttftMs = tFirst;
       if (signal.aborted) this.reportUsage(reply, modelMs, ttftMs);

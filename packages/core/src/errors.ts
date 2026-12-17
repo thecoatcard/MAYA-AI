@@ -1,4 +1,33 @@
 import { redactSecrets } from "./redact.js";
+import type { Message, Usage } from "./types.js";
+
+export const MALFORMED_FUNCTION_CALL = "MALFORMED_FUNCTION_CALL";
+export class MalformedFunctionCallError extends Error {
+  readonly code = MALFORMED_FUNCTION_CALL;
+  readonly requestId?: string;
+  constructor(readonly usage?: Usage, requestId?: unknown) {
+    super("The model returned an invalid tool request. That request was not executed.");
+    this.name = "MalformedFunctionCallError";
+    this.requestId = supportRequestId(requestId);
+  }
+}
+
+export function isMalformedFunctionCall(error: unknown): boolean {
+  return typeof error === "object" && error !== null && (error as { code?: unknown }).code === MALFORMED_FUNCTION_CALL;
+}
+
+/** Check the complete reply before any sibling tool is dispatched. Schema validation still belongs to the tool executor. */
+export function assertProviderCalls(message: Message, requestId?: unknown): void {
+  const ids = new Set<string>();
+  let malformed = message.finishReason === MALFORMED_FUNCTION_CALL;
+  for (const p of message.parts) {
+    if (p.type !== "call") continue;
+    if (typeof p.id !== "string" || !p.id.trim() || ids.has(p.id) || typeof p.name !== "string" || !p.name.trim() ||
+        !p.args || typeof p.args !== "object" || Array.isArray(p.args)) malformed = true;
+    ids.add(p.id);
+  }
+  if (malformed) throw new MalformedFunctionCallError(message.usage, requestId);
+}
 
 export type ErrorKind = "models_quota" | "models_overloaded" | "models_auth" | "models_unavailable" | "network" | "timeout" | "auth" | "cancelled" | "tool" | "unknown";
 
@@ -61,8 +90,10 @@ export function describeError(e: unknown): UserError {
   }
   if (x?.name === "AbortError" || x?.code === "ABORT_ERR" || /^(aborted|cancell?ed|the operation was aborted)\b/i.test(msg) || /\bAborted\b/.test(msg) && msg.length < 40)
     return mk({ kind: "cancelled", title: "Stopped", message: "The request was cancelled.", retryable: true });
-  if (x?.code === "MALFORMED_FUNCTION_CALL" || /\bMALFORMED_FUNCTION_CALL\b/.test(msg))
-    return { kind: "tool", title: "Couldn't prepare a tool call", message: "The AI returned an invalid tool request.", hint: "Ask Maya to continue from the last successful step, or break the task into smaller steps.", retryable: false, detail: "MALFORMED_FUNCTION_CALL" };
+  if (isMalformedFunctionCall(e) || /\bMALFORMED_FUNCTION_CALL\b/.test(msg)) {
+    const requestId = supportRequestId(x?.requestId);
+    return { kind: "tool", title: "Couldn't prepare a tool call", message: "The AI returned an invalid tool request. That request wasn’t executed.", hint: "Review what finished, then ask Maya to continue from the last successful step rather than restarting.", retryable: false, detail: MALFORMED_FUNCTION_CALL, ...(requestId ? { requestId } : {}) };
+  }
   if (x?.name === "TimeoutError" || /timed? ?out|ETIMEDOUT|DEADLINE_EXCEEDED|no response/i.test(msg))
     return mk({ kind: "timeout", title: "Took too long", message: "The AI did not respond in time.", hint: "Try again. If this keeps happening, check your connection.", retryable: true });
   if (/ENOTFOUND|ECONNREFUSED|ECONNRESET|EAI_AGAIN|ENETUNREACH|fetch failed|network|offline|getaddrinfo/i.test(msg))

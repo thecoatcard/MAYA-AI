@@ -11,6 +11,30 @@ const sse = (text: string) => new Response(text, { headers: { "Content-Type": "t
 afterEach(() => vi.unstubAllGlobals());
 
 describe("AiMagic app-session Text Chat", () => {
+  it("preserves the provider's explicit malformed terminal outcome without reading a later STOP", async () => {
+    const malformed = 'data: {"candidates":[{"finishReason":"MALFORMED_FUNCTION_CALL"}],"usageMetadata":{"promptTokenCount":7}}\n\n';
+    const cancel = vi.fn();
+    const wire = chunk("partial") + malformed + chunk("not part of the answer", "STOP");
+    const body = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(wire)); }, cancel });
+    const fetchImpl = vi.fn<typeof fetch>(async () => new Response(body, { headers: { "x-request-id": "req-malformed-fixture" } }));
+    const delta = vi.fn();
+    await expect(aimagicModel({ token, baseUrl, fetchImpl }).stream!(req, delta)).rejects.toMatchObject({
+      code: "MALFORMED_FUNCTION_CALL", usage: { inputTokens: 7 }, requestId: "req-malformed-fixture",
+    });
+    expect(delta.mock.calls).toEqual([[{ type: "text", text: "partial" }]]);
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it("rejects explicit nonobject arguments without rejecting legitimate omitted no-argument calls", async () => {
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ functionCalls: [{ name: "fixture_tool", args: "fixture text" }] }))
+      .mockResolvedValueOnce(Response.json({ functionCalls: [{ name: "fixture_tool" }] }))
+      .mockResolvedValueOnce(Response.json({ finishReason: "MALFORMED_FUNCTION_CALL" }, { headers: { "x-request-id": "req-generate-fixture" } }));
+    const m = aimagicModel({ token, baseUrl, fetchImpl });
+    await expect(m.generate(req)).rejects.toMatchObject({ code: "MALFORMED_FUNCTION_CALL" });
+    await expect(m.generate(req)).resolves.toMatchObject({ parts: [{ type: "call", name: "fixture_tool", args: {} }] });
+    await expect(m.generate(req)).rejects.toMatchObject({ code: "MALFORMED_FUNCTION_CALL", requestId: "req-generate-fixture" });
+  });
   it("keeps a safe existing support request ID across streaming errors", async () => {
     const headers = { "content-type": "text/event-stream", "x-request-id": "req-fixture-850b" };
     const failed = new ReadableStream({ start(controller) { controller.error(new Error("fixture transport detail")); } });
