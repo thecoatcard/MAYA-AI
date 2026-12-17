@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { getAuthApi } from "../lib/auth.js";
+import { readComposioConnectionRequired, type ComposioConnectionRequired } from "../lib/composioChatConnection.js";
 import { useFilePilotRecovery } from "./useFilePilotRecovery.js";
 import type { Transport } from "../transport.js";
 import type { ChatItem, ChatMsg, FilePilotReceipt, ImageRef, Perm } from "../lib/types.js";
@@ -41,6 +43,13 @@ export function useChat(tp: Transport) {
   const filePilotRecovery = useFilePilotRecovery(tp);
   const [items, setItems] = useState<ChatItem[]>([]);
   const [perms, setPerms] = useState<Perm[]>([]);
+  const [connectionRequired, setConnectionRequired] = useState<ComposioConnectionRequired | null>(null);
+  const connectionRef = useRef<ComposioConnectionRequired | null>(null);
+  const shownConnectionTurns = useRef(new Set<string>());
+  const eligibleConnectionTurns = useRef(new Set<string>());
+  const isCurrentConnection = useCallback((required: ComposioConnectionRequired) => connectionRef.current === required, []);
+  const clearConnectionRequired = useCallback(() => { connectionRef.current = null; setConnectionRequired(null); }, []);
+  useEffect(() => getAuthApi()?.onSessionChanged(() => { eligibleConnectionTurns.current.clear(); clearConnectionRequired(); }), [clearConnectionRequired]);
   const [filePilotReceipt, setFilePilotReceipt] = useState<FilePilotReceipt | null>(null);
   const [checklist, setChecklist] = useState(emptyChecklist);
   const [turns, setTurns] = useState<TurnsState>({});
@@ -98,10 +107,12 @@ export function useChat(tp: Transport) {
       if (ev === "turn.start") {
         if (endedTurns.current.has(turn)) return;
         runningTurns.current.add(turn);
+        if (sessionRef.current.id && d?.sessionId === sessionRef.current.id) eligibleConnectionTurns.current.add(turn);
       }
       if (ev === "chat.done" || ev === "turn.end") {
         if (!known.current.has(turn)) return; // late completion from a conversation no longer active
         endedTurns.current.add(turn);
+        eligibleConnectionTurns.current.delete(turn);
         if (ev === "chat.done") runningTurns.current.delete(turn);
       }
       if (endedTurns.current.has(turn) && ["text.delta", "text", "todos"].includes(ev)) return;
@@ -152,6 +163,17 @@ export function useChat(tp: Transport) {
         });
         break;
 
+      case "chat.connection-required": {
+        const required = readComposioConnectionRequired(d);
+        const id = required?.turnId;
+        if (!required || !id || required.sessionId !== sessionRef.current.id || !known.current.has(id) ||
+          !runningTurns.current.has(id) || !eligibleConnectionTurns.current.has(id) || endedTurns.current.has(id) || shownConnectionTurns.current.has(id)) break;
+        if (shownConnectionTurns.current.size >= 64) shownConnectionTurns.current.delete(shownConnectionTurns.current.values().next().value!);
+        shownConnectionTurns.current.add(id);
+        connectionRef.current = required;
+        setConnectionRequired(required);
+        break;
+      }
       case "chat.filePilot.receipt": if (d && typeof d.id === "string" && typeof d.path === "string") setFilePilotReceipt({ id: d.id, path: d.path }); break;
       case "permission.request":
         if (d?.taskId || typeof d?.id !== "string" || (turn && endedTurns.current.has(turn))) break;
@@ -190,11 +212,15 @@ export function useChat(tp: Transport) {
         break;
       }
       case "session":
+        if ((d?.id ?? null) !== sessionRef.current.id) { clearConnectionRequired(); shownConnectionTurns.current.clear(); eligibleConnectionTurns.current.clear(); }
         sessionRef.current = { id: d?.id ?? null, title: d?.title ?? null };
         setSessionId(sessionRef.current.id);
         setSessionTitle(sessionRef.current.title);
         break;
       case "sidecar.disconnected":
+        clearConnectionRequired();
+        shownConnectionTurns.current.clear();
+        eligibleConnectionTurns.current.clear();
         batcher.current?.cancel();
         stoppingRef.current = null;
         setStopping(false);
@@ -247,7 +273,7 @@ export function useChat(tp: Transport) {
         break;
       }
     }
-  }), [tp, notice, questions.finish, plans.finish]);
+  }), [tp, notice, questions.finish, plans.finish, clearConnectionRequired]);
 
   /**
    * A message typed while a question is pending is sent as the free-text answer to the FIRST pending question when that
@@ -396,6 +422,9 @@ export function useChat(tp: Transport) {
 
   const reset = useCallback((messages: RestoredMsg[] = [], id: string | null = null, title: string | null = null, todos: unknown = []) => {
     conversationRevision.current++;
+    clearConnectionRequired();
+    shownConnectionTurns.current.clear();
+    eligibleConnectionTurns.current.clear();
     batcher.current?.cancel();
     submission.current = null;
     stoppingRef.current = null;
@@ -410,7 +439,7 @@ export function useChat(tp: Transport) {
     setTurns({}); known.current.clear(); endedTurns.current.clear(); runningTurns.current.clear();
     sessionRef.current = { id, title };
     setBusy(false); setSessionId(id); setSessionTitle(title);
-  }, [resetQuestions, resetPlans]);
+  }, [resetQuestions, resetPlans, clearConnectionRequired]);
 
   resetRef.current = reset;
 
@@ -427,5 +456,5 @@ export function useChat(tp: Transport) {
 
   const firstUser = items.find((i) => i.kind === "msg" && i.role === "user");
   const title = sessionTitle || (firstUser?.kind === "msg" ? firstUser.text.replace(/\s+/g, " ").slice(0, 60) : "") || "New conversation";
-  return { items, turns, outputs, plans: plans.state, pendingPlan: plans.pending, replyPlan: plans.reply, perms, permissionDelivery, questions: questions.state, answerQuestion, pendingQuestion: pending, todos: checklist.todos, todoActivity: checklist.activity, busy, stopping, sessionId, title, send, regenerate, abort, reply, filePilotReceipt, filePilotRecovery, previewPerm, revisePerm, addTranscript, reset, notice, setBusy };
+  return { connectionRequired, isCurrentConnection, clearConnectionRequired, items, turns, outputs, plans: plans.state, pendingPlan: plans.pending, replyPlan: plans.reply, perms, permissionDelivery, questions: questions.state, answerQuestion, pendingQuestion: pending, todos: checklist.todos, todoActivity: checklist.activity, busy, stopping, sessionId, title, send, regenerate, abort, reply, filePilotReceipt, filePilotRecovery, previewPerm, revisePerm, addTranscript, reset, notice, setBusy };
 }

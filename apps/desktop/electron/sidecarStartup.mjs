@@ -1,9 +1,21 @@
+export class StartupReadinessError extends Error {
+  constructor(kind, message) { super(message); this.kind = kind; }
+}
+
+function readinessFailure(error) {
+  if (error instanceof StartupReadinessError && error.kind === "timeout")
+    return "The desktop service took too long to respond.";
+  if (error instanceof StartupReadinessError && error.kind === "rejected")
+    return "The desktop service could not apply its configuration.";
+  return "The desktop service could not confirm its configuration.";
+}
+
 // Supervise a process generation until its main-only configuration RPC is acknowledged.
 export function superviseSidecar({ spawn, attach, initialize, retire, publish, reconnected, schedule = setTimeout, now = Date.now, healthyMs = 60_000 }) {
-  let current, retries = 0, stopped = false;
-  let snapshot = { phase: "starting", failures: 0, lastFailure: null };
+  let current, retries = 0, failureId = 0, stopped = false;
+  let snapshot = { phase: "starting", failures: 0, message: null, recoveryId: 0 };
   const status = (phase, message = null) => {
-    snapshot = { phase, failures: retries, message, lastFailure: message ?? snapshot.lastFailure };
+    snapshot = { phase, failures: retries, message, recoveryId: phase === "ready" && retries ? failureId : 0 };
     publish(snapshot);
   };
   function start() {
@@ -19,6 +31,7 @@ export function superviseSidecar({ spawn, attach, initialize, retire, publish, r
       if (entry.child) retire(entry.child);
       if (entry.readyAt !== undefined && now() - entry.readyAt >= healthyMs) retries = 0;
       const failed = ++retries;
+      failureId++;
       status(failed <= 3 ? "retrying" : "failed", message);
       if (failed <= 3) schedule(() => { if (retries === failed) start(); }, 500);
     }
@@ -38,7 +51,7 @@ export function superviseSidecar({ spawn, attach, initialize, retire, publish, r
         settle(true);
         status("ready");
         if (retries) reconnected();
-      }, () => fail("The desktop service could not load its configuration."));
+      }, (error) => fail(readinessFailure(error)));
     } catch {
       fail("The desktop service could not start.");
     }

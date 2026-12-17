@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { createInterface } from "node:readline";
 import { startUpdates } from "./updates.mjs";
 import { checkProductWorkspace } from "./productSmoke.mjs";
-import { superviseSidecar, createWindowRecovery, writeSidecarLine, shouldRecoverLoad, forwardCurrentLine, rejectOwnedCalls } from "./sidecarStartup.mjs";
+import { StartupReadinessError, superviseSidecar, createWindowRecovery, writeSidecarLine, shouldRecoverLoad, forwardCurrentLine, rejectOwnedCalls } from "./sidecarStartup.mjs";
 import { resolveAppFile } from "./appPath.mjs";
 import { classifyOpen, classifyExternalUrl, MAX_PATH } from "./openPolicy.mjs";
 import { loadState, saveState, fitNormalBounds, exceedsWorkArea, MIN_WIDTH, MIN_HEIGHT } from "./windowState.mjs";
@@ -67,19 +67,19 @@ let mainCallSeq = 0;
 /** Ask the sidecar something on the main process' own behalf (e.g. the current workspace). */
 function sidecarCall(method, params = {}, timeoutMs = 5000) {
   return new Promise((resolve, reject) => {
-    if (!child || !child.stdin.writable) return reject(new Error("sidecar not running"));
+    if (!child || !child.stdin.writable) return reject(new StartupReadinessError("unconfirmed", "sidecar not running"));
     const owner = child;
     const id = `m:${++mainCallSeq}`;
     const done = (fn, v) => { clearTimeout(t); lineListeners.delete(h); pendingCalls.delete(id); fn(v); };
-    const t = setTimeout(() => done(reject, new Error("sidecar timeout")), timeoutMs);
+    const t = setTimeout(() => done(reject, new StartupReadinessError("timeout", "sidecar timeout")), timeoutMs);
     const h = (line) => {
       if (child !== owner || !MAIN_ID.test(line)) return;
       let m; try { m = JSON.parse(line); } catch { return; }
       if (m.id !== id) return;
-      if (m.error) done(reject, new Error(String(m.error))); else done(resolve, m.result);
+      if (m.error) done(reject, new StartupReadinessError("rejected", String(m.error))); else done(resolve, m.result);
     };
     lineListeners.add(h);
-    pendingCalls.set(id, { owner, reject: () => done(reject, new Error("Desktop service disconnected.")) });
+    pendingCalls.set(id, { owner, reject: () => done(reject, new StartupReadinessError("unconfirmed", "Desktop service disconnected.")) });
     try { writeSidecarLine(owner, JSON.stringify({ id, method, params }) + "\n", MAX_LINE + 1); }
     catch (error) { done(reject, error); }
   });
@@ -101,11 +101,20 @@ function sendToWindow(channel, data) {
   }
 }
 
+const retiredDirectConnectorEnv = new Set([
+  "COATCARD_MAIL_PROVIDER", "GMAIL_USER", "GMAIL_APP_PASSWORD", "GMAIL_IMAP_HOST", "GMAIL_IMAP_PORT",
+  "GMAIL_SMTP_HOST", "GMAIL_SMTP_PORT", "GITHUB_TOKEN", "GH_TOKEN", "NOTION_TOKEN",
+]);
+
 function createSidecar() {
   const executable = app.isPackaged ? process.execPath : "node";
+  const env = sidecarRuntimeEnv(process.env, app.isPackaged);
+  for (const name of Object.keys(env)) {
+    if (retiredDirectConnectorEnv.has(name.toUpperCase())) delete env[name];
+  }
   const c = spawn(executable, ["--import", "tsx", "sidecar/server.ts"], {
     cwd: desktopDir,
-    env: { ...sidecarRuntimeEnv(process.env, app.isPackaged), ...(app.isPackaged ? { ELECTRON_RUN_AS_NODE: "1" } : {}), COATCARD_USER_DATA: app.getPath("userData"), COATCARD_NATIVE_DESKTOP: "1", COATCARD_DESKTOP_DURABLE_PILOT: isDurablePilotLaunch ? "1" : "0" }, // recent-folders list lives there
+    env: { ...env, ...(app.isPackaged ? { ELECTRON_RUN_AS_NODE: "1" } : {}), COATCARD_USER_DATA: app.getPath("userData"), COATCARD_NATIVE_DESKTOP: "1", COATCARD_DESKTOP_DURABLE_PILOT: isDurablePilotLaunch ? "1" : "0" }, // recent-folders list lives there
     stdio: ["pipe", "pipe", "inherit"],
     windowsHide: true,
     shell: false,
@@ -421,7 +430,11 @@ async function runSmoke() {
       const off = window.coatcard.onLine((l) => { const m = JSON.parse(l); if (m.id === id) { clearTimeout(t); off(); resolve(m); } });
       window.coatcard.send(JSON.stringify({ id, method: ${JSON.stringify(method)}, params: ${JSON.stringify(params ?? {})} }));
     })`);
+    const activeAiMagicOnly = (status) => Array.isArray(status) && status.length === 1 &&
+      status[0]?.id === "aimagic" && typeof status[0].configured === "boolean";
     if (productSmoke) {
+      const connections = await rpc("connections.status");
+      if (!activeAiMagicOnly(connections.result) || connections.result[0].configured) return fail("offline AiMagic-only connection status");
       console.log(await checkProductWorkspace(rpc, { legacy: process.env.COATCARD_SMOKE_LEGACY_FIXTURE === "1" }));
       clearTimeout(timer);
       app.exit(0);
@@ -463,30 +476,16 @@ async function runSmoke() {
     const sl = await rpc("sessions.list");
     console.log("SMOKE sessions.list:", JSON.stringify(sl.result)?.slice(0, 120));
     if (!Array.isArray(sl.result)) return fail("sessions.list");
-    // Secrets: IPC is sender-validated and strict; a renderer can neither read a secret nor push one into the sidecar.
-    const sec = await win.webContents.executeJavaScript(`(async () => { const s = window.coatcard.secrets; const st = await s.status(); const bad = await s.set({ service: "nope", fields: {} }); const extra = await s.set({ service: "github", fields: { token: "x" } }); return { shape: ["status","set","clear"].map((k) => typeof s[k]).join(), available: typeof st.available, hasServices: typeof st.services, bad, extra }; })()`);
-    console.log("SMOKE secrets:", JSON.stringify(sec));
-    if (sec.shape !== "function,function,function" || sec.available !== "boolean" || sec.bad.ok !== false || sec.extra.ok !== false) return fail("secrets IPC");
-    const apply = await rpc("secrets.apply", { env: { GITHUB_TOKEN: "ghp_" + "z".repeat(36) } }); // a renderer-sent line has no "m:" id
-    if (!apply.error) return fail("renderer could push secrets.apply");
-    const web = await rpc("secrets.status");
-    if (!web.result || web.result.available !== false) return fail("secrets.status rpc fallback");
-    if (process.env.COATCARD_SMOKE_SECRETS === "1") { // opt-in end to end check (run with --user-data-dir=<temp dir>): store -> sidecar sees it (masked) -> clear
-      const fake = "ghp_" + "s".repeat(36);
-      const e2e = await win.webContents.executeJavaScript(`(async () => { const s = window.coatcard.secrets; const st0 = await s.status(); if (!st0.available) return { skipped: st0.reason }; const set = await s.set({ service: "github", fields: { token: ${JSON.stringify(fake)} } }); return { set }; })()`);
-      console.log("SMOKE secrets e2e (set):", JSON.stringify(e2e));
-      if (!e2e.skipped) {
-        const after = (await rpc("connections.status")).result.find((c) => c.id === "github");
-        const cleared = await win.webContents.executeJavaScript(`window.coatcard.secrets.clear({ service: "github" })`);
-        const gone = (await rpc("connections.status")).result.find((c) => c.id === "github");
-        console.log("SMOKE secrets e2e:", JSON.stringify({ after, cleared: cleared.ok, gone }));
-        if (JSON.stringify([e2e, after, cleared, gone]).includes(fake)) return fail("secret leaked to the renderer");
-        if (!e2e.set.ok || after.source !== "app" || after.masked !== "gh***ss" || cleared.ok !== true || gone.source === "app") return fail("secrets e2e");
-      }
+    // Read-only check: the optional fixture no longer writes or clears a vault entry.
+    if (process.env.COATCARD_SMOKE_SECRETS === "1") {
+      const sec = await win.webContents.executeJavaScript("window.coatcard.secrets.status()");
+      const fields = Object.keys(sec?.services ?? {});
+      if (typeof sec?.available !== "boolean" || (sec.available
+        ? fields.length !== 1 || fields[0] !== "aimagic" || typeof sec.services.aimagic?.configured !== "boolean"
+        : fields.length !== 0)) return fail("AiMagic-only secrets status");
     }
     const cs = await rpc("connections.status");
-    console.log("SMOKE connections.status:", JSON.stringify(cs.result));
-    if (!Array.isArray(cs.result) || cs.result.length !== 4 || /AIza|AQ\.|ghp_|ntn_/.test(JSON.stringify(cs.result))) return fail("connections.status");
+    if (!activeAiMagicOnly(cs.result)) return fail("connections.status");
     if (offlineSmoke) {
       if (cs.result.some((c) => c.configured)) return fail("offline smoke found a configured connector");
       const guarded = process.env.COATCARD_DESKTOP_GUARDED_WORKERS === "1";

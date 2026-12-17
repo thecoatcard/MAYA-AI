@@ -27,7 +27,7 @@ Live work panel events (additive; all carry the turn's `turnId`):
 - Voice tool calls emit `step` with `turnId:"voice"` and `id:"<name>-<n>"` (no `turn.start`/`turn.end`). Task runs are unchanged.
 - `chat.send {thinking:true}` also asks the model for a higher thinking budget (thought summaries are always requested; a model that rejects thinking config is retried without it automatically). Activity log: one extra `tool ... done` entry when a tool succeeds.
 
-Permissions: `permission.request {id,tool,risk,args,preview?,taskId?}` / `permission.cancel {id}`; answer with `permission.reply {id,decision:"allow"|"allow-always"|"deny"|"revise",feedback?:{text:string(1..2000),scope?:"content"|"design"|"both"}}` (`revise` requires `feedback.text`, does not run the tool, and makes the model rework and ask again; not available for voice requests; shows in the work log as a `denied` step with detail "Revision requested: ..."). When the tool supports edits the request also carries `editable` (e.g. `["format","theme","accent"]`; the original values are in `args`). `permission.preview {id,patch:{format?:"plain"|"professional"|"custom",theme?:"indigo"|"emerald"|"slate"|"sunset",accent?:"#rrggbb"}}` returns `{preview}` re-rendered deterministically with the patch merged (cumulative; no model call, no events); an empty patch `{}` resets to the original; the stored patch is applied when you reply `allow`/`allow-always`; unknown/answered ids, unknown keys or a non-editable tool are errors. `preview` (optional, email tools): `{kind:"email",from?,to,cc?,subject,html?,text,attachments?,note?}`, html capped at 300 KB; render `html` in a sandboxed iframe (`srcdoc`, no scripts) and fall back to `text`. `gmail_preview` additionally emits `tool.preview {preview,turnId?|taskId?}`.
+Permissions: `permission.request {id,tool,risk,args,preview?,taskId?}` / `permission.cancel {id}`; answer with `permission.reply {id,decision:"allow"|"allow-always"|"deny"|"revise",feedback?:{text:string(1..2000),scope?:"content"|"design"|"both"}}` (`revise` requires `feedback.text`, does not run the tool, and makes the model rework and ask again; not available for voice requests; shows in the work log as a `denied` step with detail "Revision requested: ..."). When the tool supports edits the request also carries `editable` (e.g. `["format","theme","accent"]`; the original values are in `args`). `permission.preview {id,patch:{format?:"plain"|"professional"|"custom",theme?:"indigo"|"emerald"|"slate"|"sunset",accent?:"#rrggbb"}}` returns `{preview}` re-rendered deterministically with the patch merged (cumulative; no model call, no events); an empty patch `{}` resets to the original; the stored patch is applied when you reply `allow`/`allow-always`; unknown/answered ids, unknown keys or a non-editable tool are errors. `preview` (optional, email tools): `{kind:"email",from?,to,cc?,subject,html?,text,attachments?,note?}`, html capped at 300 KB; render `html` in a sandboxed iframe (`srcdoc`, no scripts) and fall back to `text`. `tool.preview {preview,turnId?,taskId?}` is an optional preview event; it is not a promise that a Connected Apps action supports a rich mail preview.
 
 ### Questions (`ask_user`: the AI asks the user when it is unsure)
 | Method | Params | Result |
@@ -199,8 +199,8 @@ Desktop UI: the **Extensions** sidebar page has three tabs, Skills (`skills.*`),
 ### Connections, settings, activity
 | Method | Params | Result |
 |---|---|---|
-| `connections.status` | `{}` | `[{id:"gemini"\|"github"\|"notion"\|"gmail",name,configured,detail}]` from env presence only (`"3 keys"`, `"token set"`, `"user@example.com configured"`; never a secret) |
-| `connections.test` | `{id}` | `{ok,message}`: a read-only call (AI Magic gateway probe; `gh_list_repos` limit 1; `notion_search` limit 1; `gmail_search` limit 1) with a 15 s timeout; messages are fixed strings or redacted errors, never remote data |
+| `connections.status` | `{}` | Model connection status; Connected Apps status is separate. |
+| `connections.test` | model connection only | Read-only model/gateway check. First-party mail, GitHub and Notion actions are managed through Connected Apps, not direct probes. |
 | `settings.get` | `{}` | `{models,liveModels,keyCount}` (model choices and AI Magic sign-in state; never credential values) |
 | `activity.list` | `{}` | ring buffer (200), oldest first: `[{ts,kind:"tool"\|"task"\|"voice"\|"error"\|"session",title,status}]`; tool args are summarised and redacted (file contents never included). Event `activity {item}` for each new item. |
 
@@ -209,7 +209,7 @@ The desktop requests `maya_chat` at Live setup. Maya routes spoken tool requests
 
 Use `voice.start`, `voice.audio {pcmBase64}`, `voice.audioEnd`, `voice.text {text}`, `voice.thinking {enabled}` and `voice.stop`. Events include `voice.audio`, `voice.transcript`, `voice.interrupted`, `voice.work`, `voice.turnComplete` and `voice.closed`. A Live turn boundary may precede the spoken tool result. Desktop work finishes with `chat.done`. Disconnecting cancels pending approvals.
 
-The text agent, task agents and the voice session share one tool-registry builder (`sidecar/registry.ts`): fs, office, gmail, github, notion, decide, ask_user, rag (search_codebase etc.), spawn_agent. The system prompt includes `loadProjectInstructions(cwd)` and `DECISION_GUIDANCE`.
+Text and task agents obtain tools from `sidecar/registry.ts`, including local Files and Office tools and approved Composio account actions. Live Voice has its own capability limits and does not imply access to every tool. The system prompt includes `loadProjectInstructions(cwd)` and `DECISION_GUIDANCE`.
 
 ## Browser dev (no Electron needed)
 ```
@@ -269,29 +269,15 @@ Each task has its OWN mode (`manual|auto-edit|plan|allow-all`). Default at creat
 
 `Task` / `task.update` summaries / `tasks.list` / `tasks.get` carry `mode`. Task steps (`task.step {taskId, step}`) carry `approvedBy?:"mode:auto-edit"|"mode:allow-all"|"rule"|"user"`: the task's own mode, a stored rule, or a click. Only `manual` tasks (and any call that still must ask: external/destructive actions in every mode) produce `permission.request {taskId}`. A plan-mode task sends `plan.request {taskId}`; approving it changes only that task's mode (`task.update` with the new `mode`).
 
-### Connections in Settings (app-stored keys)
-Keys can be entered in the app. The Electron **main process** owns an encrypted store (`<userData>/secrets.json`, Electron `safeStorage`; names plain, values encrypted; refused when encryption is unavailable, e.g. Linux without a keyring: enable the system credential store first). The renderer never receives a secret back: only `{configured, masked:"ab***yz" (or "••••"), updatedAt}` plus non-secret settings. A corrupted file fails closed (nothing loaded, `corrupt:true`, `clear` resets it). Packaged builds ignore environment-supplied credentials and model overrides; developers can still use the source workflow. The main process pushes them to the sidecar as the first line after every spawn and after each change (`secrets.apply`, accepted only with a main-process `"m:"` id and a fixed allowlist of names); the sidecar registers them for redaction. The chat agent is rebuilt (history kept) before its next turn so new keys apply at once; tasks and voice pick them up when they start.
+### Connections in Settings
 
-Preload (Electron only): `window.coatcard.secrets = { status(), set({service, fields}), clear({service}) }` over IPC `secrets_status` / `secrets_set` / `secrets_clear` (sender must be the app's own main frame; strict zod schemas).
-- `status() -> {available:boolean, reason?, corrupt?, services:{gemini,mail,github,notion}}`; when `available:false` (no secure storage) `services` is `{}` and `reason` explains how to enable the system credential store.
-  - `gemini: {configured, count, keys:[{index,masked}], models:string[], liveModels:string[], decisionModel:string|null, updatedAt}`
-  - `mail: {configured, provider:"gmail"|"outlook"|"custom", user, masked (password), imapHost, imapPort, smtpHost, smtpPort, updatedAt}` (hosts/ports are `null` for Gmail: the built-in defaults)
-  - `github` / `notion: {configured, masked, updatedAt}`
-- `set({service, fields}) -> {ok:true, status:<that service>, applied?:false} | {ok:false, error}`. `fields` (all strict, partial updates merge):
-  - gemini: `{keys?:string[] (ADD; 20-200 chars of A-Za-z0-9._-), removeKeys?:number[] (indexes from status), models?:string[]|null, liveModels?:string[]|null, decisionModel?:string|null}` (max 10 keys, 12 models)
-  - mail: `{provider?, user?, appPassword?(8-200 chars, spaces ok), imapHost?, imapPort?, smtpHost?, smtpPort?}`; hosts are bare hostnames (no scheme, path, credentials or spaces), ports 1-65535. `gmail` = imap.gmail.com:993 / smtp.gmail.com:465 (nothing stored); `outlook` = outlook.office365.com:993 / smtp.office365.com:587 (STARTTLS); `custom` needs `imapHost` and `smtpHost` (ports default 993 / 465). Port 465 and 993 use implicit TLS, 587 requires STARTTLS, 143 uses STARTTLS. An omitted `appPassword` keeps the stored one.
-  - github / notion: `{token}` (20-255 chars of A-Za-z0-9_.-)
-- `clear({service}) -> {ok:true, status} | {ok:false, error}` removes that service's stored values.
-- Errors are short fixed texts and never contain an input value.
+Use AI Magic sign-in for the managed session and Connected Apps for first-party Gmail/mail, Notion, or GitHub account actions. Connected Apps uses Composio and the authorized account; an unavailable toolkit or action does not fall back to SMTP/IMAP or a direct provider API. Review external and destructive connected actions before approval.
 
-Sidecar RPC (also what `dev:web` sees):
-| Method | Params | Result |
-|---|---|---|
-| `connections.status` | `{}` | as before, plus per entry `source?:"app"\|"env"`, `masked?`, gemini `keys?:[{index,masked,source}]`, gmail `user?` (only when configured). |
-| `connections.test` | `{service:"gemini"\|"mail"\|"gmail"\|"github"\|"notion", index?}` (or legacy `{id}`) | `{ok, message, detail}` (legacy `{id}` form: `{ok,message}`). User-initiated, **read-only**, 15 s timeout: Gemini = list one model with the key at `index` (default 0); mail = IMAP login + logout (nothing is read or sent); GitHub = `GET /user`; Notion = `GET /users/me`. Messages are fixed or redacted. |
-| `secrets.status` / `secrets.set` / `secrets.clear` | any | always `{available:false, reason}`: this process cannot store keys. In `dev:web` (no Electron, so no `window.coatcard.secrets`) the Settings UI should fall back to the read-only `connections.status`. |
+- Electron manages supported local settings and credentials in OS-protected storage and does not return credential values to the renderer. AI Magic and Live Voice authorization remain separate from the Connected Apps authorization.
+- The app no longer accepts, reads for integrations, or forwards legacy direct mailbox or provider credentials. This deactivation does not claim to erase older saved configuration or unlink a previously authorized Composio account.
+- `connections.status` and `connections.test` are for model connection settings, not mailbox or GitHub/Notion probes. In the development web UI, the Electron storage bridge is unavailable; only the supported read-only status path applies.
+- `connections.changed` tells the UI to refresh its supported settings view after an applied settings change. Connection state and tool availability should not imply that every provider action is available.
 
-Event `connections.changed {names:[env names]}` fires after keys were applied (refresh `connections.status`).
 
 Wire limits: one JSON-RPC line may be up to 24 MiB (was 2 MiB / 4 MiB) so `chat.send` can carry 4 images; the `dev:web` bridge body cap is 24 MiB as well.
 

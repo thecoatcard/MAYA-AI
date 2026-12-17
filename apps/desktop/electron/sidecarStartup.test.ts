@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import { describe, expect, it, vi } from "vitest";
-import { createWindowRecovery, superviseSidecar } from "./sidecarStartup.mjs";
+import { StartupReadinessError, createWindowRecovery, superviseSidecar } from "./sidecarStartup.mjs";
 
 const flush = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
 function deferred<T>() {
@@ -8,7 +8,7 @@ function deferred<T>() {
   const value = new Promise<T>((a, b) => { resolve = a; reject = b; });
   return { value, resolve, reject };
 }
-function setup() {
+function setup(now = Date.now) {
   const children: Array<{ process: EventEmitter; ack: ReturnType<typeof deferred<{ applied: number }>> }> = [];
   const schedule: Array<() => void> = [];
   const publish = vi.fn();
@@ -22,7 +22,7 @@ function setup() {
       return process;
     },
     initialize: (process: EventEmitter) => children.find((c) => c.process === process)!.ack.value,
-    attach, retire, publish, reconnected,
+    attach, retire, publish, reconnected, now,
     schedule: (fn: () => void) => schedule.push(fn),
   });
   return { children, schedule, publish, retire, reconnected, attach, ...supervisor };
@@ -63,9 +63,42 @@ describe("desktop sidecar startup", () => {
     s.children[1].ack.resolve({ applied: 0 });
     expect(await s.waitReady()).toBe(true);
     expect(s.reconnected).toHaveBeenCalledOnce();
-    expect(s.get()).toMatchObject({ phase: "ready", failures: 1, lastFailure: "The desktop service stopped unexpectedly." });
+    expect(s.get()).toMatchObject({ phase: "ready", failures: 1, message: null, recoveryId: 1 });
   });
 
+  it.each([
+    ["timeout", "The desktop service took too long to respond."],
+    ["unconfirmed", "The desktop service could not confirm its configuration."],
+    ["rejected", "The desktop service could not apply its configuration."],
+  ])("uses safe startup copy for %s without carrying the warning into readiness", async (kind, message) => {
+    const s = setup();
+    s.start();
+    s.children[0].ack.reject(new StartupReadinessError(kind, "private-fixture-problem"));
+    expect(await s.waitReady()).toBe(false);
+    expect(s.get()).toMatchObject({ phase: "retrying", message, recoveryId: 0 });
+    expect(JSON.stringify(s.publish.mock.calls)).not.toContain("private-fixture-problem");
+    s.schedule.shift()!();
+    s.children[1].ack.resolve({ applied: 0 });
+    expect(await s.waitReady()).toBe(true);
+    expect(s.get()).toEqual({ phase: "ready", failures: 1, message: null, recoveryId: 1 });
+  });
+
+  it("uses a new recovery identity even after the healthy retry budget resets", async () => {
+    let time = 0;
+    const s = setup(() => time);
+    s.start();
+    s.children[0].process.emit("exit", 1);
+    s.schedule.shift()!();
+    s.children[1].ack.resolve({ applied: 0 });
+    expect(await s.waitReady()).toBe(true);
+    const first = s.get().recoveryId;
+    time = 60_000;
+    s.children[1].process.emit("exit", 1);
+    s.schedule.shift()!();
+    s.children[2].ack.resolve({ applied: 1 });
+    expect(await s.waitReady()).toBe(true);
+    expect(s.get()).toMatchObject({ phase: "ready", failures: 1, recoveryId: first + 1 });
+  });
   it("DS06: fail-closed on rejected/malformed config, retry within budget, publish no payload/error details", async () => {
     const s = setup();
     s.start();

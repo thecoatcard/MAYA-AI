@@ -1,5 +1,5 @@
 // ONE tool-registry builder shared by the text agent, task agents and the voice session
-// (same set as apps/cli/src/main.ts: fs, office, gmail, github, notion, decide, ask_user, rag, spawn_agent).
+// Connected apps use only the shared AiMagic-backed Composio tools, as in the CLI.
 import { ToolRegistry, guardConfigDirs, type AgentManager, type MemoryStore, type ModeController, type ModelProvider, type Permissions, type SkillManager, type Tool } from "@coatcard/core";
 import { fsTools } from "@coatcard/tools-fs";
 import { officeTools } from "@coatcard/tools-office";

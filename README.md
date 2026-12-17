@@ -1,6 +1,6 @@
 # Maya AI
 
-A voice-first AI assistant that works on your machine: it reads and edits files, drives Office docs, GitHub, Notion and Gmail,
+A voice-first AI assistant that works on your machine: it reads and edits files, works with Office documents and uses Composio-connected GitHub, Notion and Gmail accounts,
 and can delegate to sub-agents. Desktop Live Voice stays unavailable until AiMagic enrollment is enabled. Text Chat is available through AiMagic.
 Runs as a CLI or as a desktop app (Electron shell + React UI + Node sidecar).
 The desktop startup guide introduces workspace setup, Gemini connections, and chat. Select **Hear the guide** for offline narration, or reopen it from **Settings → General**.
@@ -13,7 +13,7 @@ The desktop startup guide introduces workspace setup, Gemini connections, and ch
  React UI (apps/desktop/src) --events/RPC--> Node sidecar (apps/desktop/sidecar) --> @coatcard/core  (Agent loop, Permissions, ToolRegistry)
    (webview, no secrets)                                                         |-> @coatcard/models (Gemini + key-rotation pool)
      ^  Electron IPC (preload bridge; main <-> sidecar stdio JSON lines)  or  browser dev: SSE /events + POST /rpc   |-> @coatcard/voice  (speech and opt-in Live helpers)
-     |                                                                           '-> tools-* (fs, office, github, notion, gmail, agent)
+     |                                                                           '-> tools-* (fs, office, agent) + AI Magic Connected Apps
  Electron main (apps/desktop/electron) spawns/kills the sidecar        CLI (apps/cli) uses the same core + tools
 ```
 
@@ -26,7 +26,7 @@ The desktop startup guide introduces workspace setup, Gemini connections, and ch
 | `packages/voice` | Speech and Live session helpers; desktop Live is unavailable in this build |
 | `packages/tools-fs` | read/write/edit, glob, grep, bash |
 | `packages/tools-office` | docx / xlsx / pptx / pdf read and write |
-| `packages/tools-github`, `tools-gmail`, `tools-notion` | Service integrations (optional tokens) |
+| `packages/tools-github`, `tools-gmail`, `tools-notion` | Standalone connector libraries and tests, not the first-party app integration |
 | `packages/tools-web` | `web_search` (ddgs or DuckDuckGo fallback) and `web_fetch` (SSRF-guarded) |
 | `packages/rag` | Codebase search: incremental hybrid index, local (Ollama) or Gemini embeddings |
 | `packages/tools-agent` | Sub-agent spawning, the `decide` tool and `ask_user` (the model asks you when it is unsure) |
@@ -36,7 +36,7 @@ The desktop startup guide introduces workspace setup, Gemini connections, and ch
 ## Environment (see `.env.example`; copy to `.env`, never commit)
 
 `GEMINI_API_KEYS` (required, comma-separated; `GEMINI_API_KEY` for one), `COATCARD_MODELS`, `COATCARD_LIVE_MODELS`,
-`COATCARD_DECISION_MODEL`, `GITHUB_TOKEN`, `NOTION_TOKEN`, `GMAIL_USER`, `GMAIL_APP_PASSWORD`.
+`COATCARD_DECISION_MODEL`. These do not configure Connected Apps.
 Dev-only: `COATCARD_CWD` (sidecar working dir), `BRIDGE_PORT` (default 8787), `VITE_BRIDGE` (UI bridge URL), `BRIDGE_ORIGINS`.
 
 Latency tuning (all optional): `COATCARD_HEDGE_MS` (default OFF, since a hedge spends extra quota; a positive number = fixed ms, e.g. `2500`; `adaptive` = max(1.5 s, 2x recent median TTFT)) starts a
@@ -99,14 +99,14 @@ A skill is a folder with a `SKILL.md` (YAML frontmatter `name` = folder name, `d
 Coatcard is an MCP client (`packages/mcp`, official `@modelcontextprotocol/sdk` 1.32.2, stdio and streamable HTTP). Servers come from `~/.coatcard/mcp.json` (user), `<project>/.coatcard/mcp.json` (project) and, read-only for compatibility, `<project>/.mcp.json`:
 ```json
 { "version": 1, "mcpServers": {
-  "github": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-github@1.2.3"], "env": { "GITHUB_TOKEN": "${GITHUB_TOKEN}" } },
+  "example-tools": { "command": "node", "args": ["./local-mcp-server.js"] },
   "docs":   { "type": "http", "url": "https://example.com/mcp", "headers": { "Authorization": "Bearer ${DOCS_TOKEN}" } } } }
 ```
 Optional per server: `cwd`, `startupTimeoutMs` (default 20 s, 60 s for a first `npx`), `toolTimeoutMs` (60 s, max 10 min), `maxOutputChars` (40000), `disabled`, `tools.allow` (glob list). `${VAR}` / `${VAR:-default}` expand from the environment and `~/.coatcard/.env` (never the project `.env`); an unset variable stops that server with a clear error.
 - **Tools** are registered as `mcp__<server>__<tool>` (names sanitized to `[A-Za-z0-9_.-]`, max 64 chars, collisions resolved deterministically), with the server's JSON Schema. Servers start lazily (a cached tool list advertises them without spawning), are closed after 15 idle minutes, restart on demand with backoff, and are killed (whole process tree on Windows) on exit and on workspace switch. One broken server never breaks a turn.
 - **Risk is `external` by default**: every call asks, in every permission mode, and is blocked in plan mode. You can mark a specific tool read-only (`/mcp readonly <server> <tool>`, or the desktop tool table); it then runs without asking and in plan mode, and the flag is dropped automatically if the tool's description (or a project entry) changes.
 - **Servers from a repository do not start until you approve each entry** (`/mcp trust <server>` shows the exact command, env names and variables); approval is pinned to a hash of the entry, so any change disables it again. Headless runs skip unapproved servers.
-- **The child process gets a minimal environment** (PATH, temp, home dirs...) plus only the env you declare: your Gemini/GitHub/Notion/Gmail keys are not inherited. A project file cannot reference Coatcard's own credentials and cannot hold literal secrets (use `${VAR}`).
+- **The child process gets a minimal environment** (PATH, temp, home dirs...) plus only the env you declare: application and Connected Apps credentials are not inherited. A project file cannot reference Coatcard's own credentials and cannot hold literal secrets (use `${VAR}`).
 - Results are redacted, size-capped, summarised for images/resources, and wrapped in `<mcp-result ... trust="untrusted">`; the assistant cannot edit `mcp.json`, `mcp-state.json` or `trust.json`.
 - CLI: `/mcp` (list), `/mcp show|tools|enable|disable|trust|restart <server>`, `/mcp readonly <server> <tool> [off]`.
 - Not in this version: resources, prompts, sampling, OAuth flows (use static `headers`), SSE/WebSocket transports, image/audio content.
@@ -124,39 +124,11 @@ instead of guessing, after checking files/search/memory itself. The CLI prints t
 free text when allowed, Enter or `s` to skip); the desktop app shows a card (`question.request` / `question.reply`, see `apps/desktop/README.md`). A skipped or
 unavailable question (headless, closed stdin, Ctrl+C) tells the model to continue with a stated assumption. It never blocks forever: abort, cancel, close or shutdown resolve it as skipped.
 
-## Sending email
+## Connected Apps: Gmail, Notion and GitHub
 
-`gmail_send` and `gmail_draft` (Gmail SMTP/IMAP with an app password; see `.env.example`) produce well-formed mail in three styles.
+Coatcard's first-party Gmail/mail, Notion, and GitHub actions use Composio through AI Magic. In the desktop app, sign in to AI Magic and open **Settings → Connected Apps** to authorize the desired toolkit. The CLI needs a valid AI Magic session token and an already authorized toolkit on that same account. A provider may not offer every operation; if a toolkit or action is unavailable, there is no direct credential or transport fallback.
 
-**Flow.** When you ask to send or draft an email and have not said how it should look, the model first calls `ask_user` (header "Email style": *Professional (Recommended)*, *Custom page*, *Plain text*), batching any missing recipient, subject or details into the same question. It then composes the message, calls `gmail_preview` (renders exactly what would be sent, same code path, sends nothing) and finally `gmail_send`. Sending has `external` risk. Manual and Auto-edit ask with a preview, and Allow all auto-approves the send. When approval is required, the desktop `permission.request` event carries `preview` (`{kind:"email", from, to, cc, subject, html, text, attachments, note}`, html capped at 300 KB); the CLI prints the plain-text version in a bordered block and saves the HTML to `<cwd>/.coatcard/previews/<timestamp>.html` (open it in a browser to see the rendered email). `gmail_preview` also pushes the preview to the host (`tool.preview` sidecar event / CLI block). Tools can opt in to this with the optional `Tool.preview(args, ctx)` hook; it must never throw and is only computed when an approval prompt will be shown.
-
-**Arguments** (all new ones are optional; the default `format: "plain"` is the old behaviour):
-
-| Arg | Meaning |
-|---|---|
-| `format` | `plain` (text only), `professional`, `custom` |
-| `body` | plain: sent as is. professional: Markdown. custom: optional Markdown section |
-| `theme`, `accent` | `indigo` (custom default), `emerald`, `slate` (professional default), `sunset`; or any `#rrggbb` (text colour on buttons is picked for contrast) |
-| `preheader` | hidden inbox preview text |
-| `signature`, `senderName` | Markdown signature block, bold name above it |
-| `blocks` | custom: `hero`, `heading`, `paragraph`, `button`, `list`, `columns` (2), `card`, `divider`, `quote`, `image`, `footer` |
-| `html` | custom: HTML fragment, sanitised (below) |
-| `inlineImages`, `imagePath` | local png/jpg/gif (inside the working directory, 5 MB each) sent as inline CID attachments |
-
-**Rendering.** Professional and custom emails are table-based, 600 px wide (fluid below that), fully inline-styled with a system font stack, and ship with a `color-scheme` meta, a dark-mode-safe palette (a small `<style>` adds dark-mode and mobile enhancements only; nothing depends on it), a hidden preheader, bulletproof table buttons (no VML), `dir="auto"` for RTL text, and an automatic plain-text alternative (`multipart/alternative`; links as `text (url)`, lists, aligned tables). Markdown supports headings, bold/italic/strike, links, bare https URLs, lists (nested), code, blockquotes, rules and tables (rendered as email-safe tables). Everything is escaped; the subject is stripped of CR/LF. The code lives in `packages/tools-gmail/src/email/` (no extra dependencies).
-
-**Sanitizer** (the `html` escape hatch). Allowlisted tags, attributes and CSS properties only. Removed with their content: `script`, `style`, `iframe`, `object`, `embed`, `svg`, `math`, `video`, `audio`, `textarea`, `select`, comments. Dropped: `form`, `input`, `button`, `link`, `meta`, `base`, event handlers, unknown attributes, `position`, `url()`/`expression()`/`@import` in CSS. Links must be `https:`, `mailto:` or `tel:` (entity/whitespace obfuscated `javascript:` is caught); `data:`, `http:`, protocol-relative and relative links are dropped, and `target="_blank" rel="noopener noreferrer"` is added. Remote images must be `https` (with alt text); 1x1/2x2 tracking pixels are removed; local images become CID attachments. Widths are clamped to 600 px, fragments are limited to 300 KB. What the sanitizer removed is reported as a warning in the preview.
-
-**Limitations.** Outlook desktop (Word engine) ignores `border-radius`, gradients and some spacing: it falls back to solid colours and square corners, and the two-column block uses a ghost table there; web fonts are not used. Dark mode is applied by clients in their own way (Gmail/Outlook may invert colours; Apple Mail honours the `prefers-color-scheme` rules). Gmail clips messages over ~102 KB (a warning is shown). Remote images may be blocked until the recipient allows them, so every image has alt text. The HTML preview is rendered by your browser, not by each mail client; send yourself a test (use `gmail_draft`) for a final check. No tracking, no external CSS, no scripts, by design.
-
-**Revising before sending.** The approval is not just yes/no. Every approval for a tool with a preview (and `Tool.editable`, set to `["format","theme","accent"]` for `gmail_send`/`gmail_draft`) offers two ways to adjust the mail:
-
-- *Instant restyle, no model call.* Desktop: RPC `permission.preview {id, patch:{format?, theme?, accent?}}` returns `{preview}` re-rendered by the same renderer as the send (patch keys are strict: only `format` plain|professional|custom, `theme` indigo|emerald|slate|sunset, `accent` `#rrggbb`; anything else is rejected; merged args must still satisfy the tool schema). Patches accumulate on the pending approval; choosing a `theme` drops a previously set `accent`; an empty patch `{}` resets to the original args. On `permission.reply` with `allow`/`allow-always` the stored patch is applied to the call (and re-validated) before it runs, and the tool result states the final `format=�, theme=�`. CLI: `t` cycles the theme and reprints the bordered preview plus the new HTML file path.
-- *Ask the model.* `permission.reply {id, decision:"revise", feedback:{text (1..2000), scope?:"content"|"design"|"both"}}` (CLI: `r`, then "What should change?") does **not** run the tool. The model gets a normal (non-error) tool result saying the user did not approve yet and asked for changes (scope + the text), and is told to revise, call `gmail_preview` again and request approval again. The turn continues. Revision rounds do not count toward `maxSteps`; after 8 per turn the model is told to stop and ask the user in chat. In the work log a revision shows as a step with status `denied` and detail `Revision requested: �` (no new step status). Voice cannot revise.
-
-Format switch rule: switching to `professional`/`plain` on a call that only has `blocks`/`html` uses the plain-text rendering of the custom design as the body and says so in `preview.note` (layout, buttons, images are not carried over); if a `body` exists it is used and the blocks/html are ignored (also noted). Switching to `custom` works from a `body`.
-
-In core, `Ask` may resolve a decision string (old behaviour) or `{decision, feedback?, patch?}`; `Decision` gained `"revise"`; `Permissions.decide()` returns the full outcome and `check()` stays boolean. `allow-always` is still never honoured for external/destructive/exec tools.
+For email, choose the intended account, recipients, and message content. Review the outgoing action before sending. Drafting text in chat is not the same as saving a provider draft or sending a message; only claim the external action after the connected tool confirms it. The standalone rich-mail library has its own renderer and fixtures, but its SMTP/IMAP, preview and restyle capabilities are not first-party Coatcard account actions.
 
 ## Web search and fetch
 
@@ -179,4 +151,4 @@ Safety: queries leave your machine, so the tool descriptions tell the model neve
 ## Images, per-task modes, keys in the app
 - Paste or attach images (png/jpeg/webp/gif, 5 MB each, 4 per message) in the desktop app, or name an image file with `@shot.png` (desktop and CLI). Images are checked by content, stored under `.coatcard/attachments/`, and only the 3 most recent are re-sent to the model. Voice sessions do not take images.
 - Every background task has its own permission mode (`manual`, `auto-edit`, `plan`, `allow-all` after an explicit confirmation); changing the global mode never changes a task.
-- The desktop app can store Gemini keys, mail, GitHub and Notion credentials itself (OS-encrypted, never shown back); `.env` keeps working as the fallback. See `apps/desktop/README.md` for the RPC reference.
+- Desktop manages the AI Magic session in encrypted system storage. Legacy direct mail, GitHub, and Notion credentials are not an active integration or fallback. See `apps/desktop/README.md` for the RPC reference.

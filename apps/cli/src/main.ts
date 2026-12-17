@@ -9,13 +9,11 @@ import {
 import { geminiPoolFromEnv, prewarm } from "@coatcard/models";
 import { fsTools } from "@coatcard/tools-fs";
 import { officeTools, OFFICE_SKILLS_DIR, OFFICE_WORKFLOW_GUIDANCE } from "@coatcard/tools-office";
-import { gmailTools } from "@coatcard/tools-gmail";
-import { githubTools } from "@coatcard/tools-github";
-import { notionTools } from "@coatcard/tools-notion";
+
 import { webTools, webGuidance, webStepSummary } from "@coatcard/tools-web";
 import { ALLOW_ALL_CONFIRM_PROMPT, LineReader, PLAN_PROMPT, QUESTION_PROMPT, REVISE_PROMPT, cycleModeSafe, formatPermission, formatPlanReview, formatQuestion, guessScope, isAllowAllConfirmed, modePrompt, nextTheme, parseAnswer, parseModeArg, parsePermissionInput, parsePlanChoice } from "./prompt.js";
 import { printPreview } from "./preview.js";
-import { makeAskUserTool, makeDecideTool, makeExitPlanModeTool, makeSpawnAgentTool, makeMemoryTools, makeSkillTools, DECISION_GUIDANCE, MEMORY_GUIDANCE } from "@coatcard/tools-agent";
+import { composioTools, stripLegacyDirectConnectorEnv, makeAskUserTool, makeDecideTool, makeExitPlanModeTool, makeSpawnAgentTool, makeMemoryTools, makeSkillTools, DECISION_GUIDANCE, MEMORY_GUIDANCE } from "@coatcard/tools-agent";
 import { invokeSkill, skillsCommand } from "./skillsCmd.js";
 import { McpManager } from "@coatcard/mcp";
 import { mcpCommand } from "./mcpCmd.js";
@@ -33,6 +31,7 @@ const handled = offlineArgs(process.argv.slice(2), version, console.log, console
 if (handled !== undefined) process.exit(handled);
 // Keys: the current folder's .env first, then the one next to the Coatcard install.
 for (const f of [".env", fileURLToPath(new URL("../../../.env", import.meta.url))]) { try { process.loadEnvFile(f); } catch {} }
+stripLegacyDirectConnectorEnv(process.env);
 const friendlyError = (e: unknown) => { if (process.env.COATCARD_DEBUG) console.error(logDetail(e)); const u = describeError(e); return `${u.title}: ${u.message}${u.hint ? `
 ${u.hint}` : ""}`; };
 const aimagicToken = (process.env.AIMAGIC_TOKEN ?? "").trim();
@@ -168,7 +167,7 @@ const agents = new AgentManager();
 const registry = new ToolRegistry([
   ...guardConfigDirs([
     ...makeMemoryTools(memory),
-    ...fsTools, ...officeTools, ...gmailTools(), ...githubTools(), ...notionTools(), ...webTools(), makeDecideTool(), makeAskUserTool(),
+    ...fsTools, ...officeTools, ...composioTools, ...webTools(), makeDecideTool(), makeAskUserTool(),
     ...(ragOff ? [] : ragTools({ scope: () => sessionId })),
   ]),
   ...makeSkillTools(skills),

@@ -46,15 +46,6 @@ importers:
       '@coatcard/tools-fs':
         specifier: workspace:*
         version: link:../../packages/tools-fs
-      '@coatcard/tools-github':
-        specifier: workspace:*
-        version: link:../../packages/tools-github
-      '@coatcard/tools-gmail':
-        specifier: workspace:*
-        version: link:../../packages/tools-gmail
-      '@coatcard/tools-notion':
-        specifier: workspace:*
-        version: link:../../packages/tools-notion
       '@coatcard/tools-office':
         specifier: workspace:*
         version: link:../../packages/tools-office
@@ -85,15 +76,6 @@ importers:
       '@coatcard/tools-fs':
         specifier: workspace:*
         version: link:../../packages/tools-fs
-      '@coatcard/tools-github':
-        specifier: workspace:*
-        version: link:../../packages/tools-github
-      '@coatcard/tools-gmail':
-        specifier: workspace:*
-        version: link:../../packages/tools-gmail
-      '@coatcard/tools-notion':
-        specifier: workspace:*
-        version: link:../../packages/tools-notion
       '@coatcard/tools-office':
         specifier: workspace:*
         version: link:../../packages/tools-office

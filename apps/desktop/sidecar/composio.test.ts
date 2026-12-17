@@ -1,10 +1,32 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { composioRequest, composioTools, reviewedComposioActions, setComposioReadTrust } from "./composio.js";
+import { composioRequest, composioTools, getComposioToolkitStatus, reviewedComposioActions, setComposioReadTrust, stripLegacyDirectConnectorEnv } from "./composio.js";
 import { ModeController, Permissions } from "@coatcard/core";
 
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 
 describe("Composio sidecar", () => {
+  it("accepts only an exact authenticated toolkit row with explicit connection and auth flags", async () => {
+    vi.stubEnv("AIMAGIC_TOKEN", "fixture-account-token");
+    vi.stubEnv("AIMAGIC_BASE_URL", "");
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ items: [{ slug: "gmail_other", connected: false, isNoAuth: false }] }))
+      .mockResolvedValueOnce(Response.json({ items: [{ slug: "gmail", connected: false, isNoAuth: true }] }))
+      .mockResolvedValueOnce(Response.json({ items: [{ slug: "gmail", connected: false, isNoAuth: false }] }))
+      .mockResolvedValueOnce(Response.json({ items: [{ slug: "gmail", connected: true, isNoAuth: false }] }));
+    vi.stubGlobal("fetch", fetcher);
+    for (const want of ["unknown", "unknown", "disconnected", "connected"]) {
+      await expect(getComposioToolkitStatus("gmail")).resolves.toBe(want);
+    }
+    expect(fetcher.mock.calls.every(([url, init]) => String(url).endsWith("/v1/composio/toolkits?search=gmail") &&
+      (init?.headers instanceof Headers ? init.headers.get("Authorization") : (init?.headers as Record<string, unknown>)?.Authorization) === "Bearer fixture-account-token" && init?.method !== "POST")).toBe(true);
+  });
+
+  it("strips legacy direct settings from only the supplied process env", () => {
+    const fixture = { GMAIL_APP_PASSWORD: "legacy-one", GITHUB_TOKEN: "legacy-two", GH_TOKEN: "legacy-three", NOTION_TOKEN: "legacy-four",
+      COATCARD_MAIL_PROVIDER: "gmail", AIMAGIC_TOKEN: "current-identity", COATCARD_MODELS: "existing-model", KEEP: "unchanged" };
+    stripLegacyDirectConnectorEnv(fixture);
+    expect(fixture).toEqual({ AIMAGIC_TOKEN: "current-identity", COATCARD_MODELS: "existing-model", KEEP: "unchanged" });
+  });
   it.each(["execute", "connect", "disconnect", "toolkits"])(
     "classifies a deadline during the %s response body and never replays it",
     async (path) => {

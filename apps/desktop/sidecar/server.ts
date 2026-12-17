@@ -10,6 +10,7 @@ import { DECISION_GUIDANCE, MEMORY_GUIDANCE } from "@coatcard/tools-agent";
 import * as ragApi from "@coatcard/rag";
 import { Rpc, parseLine, userError, type Deps } from "./rpc.js";
 import { buildRegistry } from "./registry.js";
+import { getComposioToolkitStatus, stripLegacyDirectConnectorEnv } from "./composio.js";
 import { guardedWorkersEnabled, nativeGuardedWorker } from "./guarded-workers.js";
 import { buildChatFilePilotRegistry } from "./chat-file-pilot.js";
 import { toolInfos } from "./agents.js";
@@ -29,6 +30,8 @@ for (const f of desktopDotenvPaths(process.env)) {
     try { process.loadEnvFile(f); } catch { /* ignore */ }
   }
 }
+
+stripLegacyDirectConnectorEnv(process.env);
 
 if (process.env.COATCARD_SMOKE_OFFLINE !== "1") prewarm(); // TLS/DNS preconnect in normal operation
 
@@ -66,6 +69,7 @@ const deps: Deps = {
   rag: ragApi,
   sessions: diskSessionStore,
   probes: realProbes(() => workspace.cwd),
+  composioStatus: getComposioToolkitStatus,
   makeAgent({ ask, askUser, showPreview, cwd, modes, reviewPlan, executeTool, onText, onDelta, onTool, onToolStart, onToolEnd, onThought, onUsage, onTodos, onOutput, thinking, onAgentStep }) {
     // Loading saved history instantiates an agent even though it does not generate.
     // The isolated product smoke never constructs a network-capable model.

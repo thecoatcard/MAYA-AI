@@ -1,8 +1,8 @@
 import type { Turn } from "../hooks/useTurns.js";
 import { toolStepLabel } from "./toolLabels.js";
 
-export type TurnPhase = "preparing" | "thinking" | "working" | "writing" | "needs-input" | "ended" | "failed" | "cancelled" | "interrupted" | "completed";
-export const terminalTurnPhase = (phase: TurnPhase) => phase === "ended" || phase === "failed" || phase === "cancelled" || phase === "interrupted" || phase === "completed";
+export type TurnPhase = "preparing" | "thinking" | "working" | "writing" | "needs-input" | "ended" | "failed" | "cancelled" | "interrupted" | "completed" | "connection-required";
+export const terminalTurnPhase = (phase: TurnPhase) => phase === "ended" || phase === "failed" || phase === "cancelled" || phase === "interrupted" || phase === "completed" || phase === "connection-required";
 
 export const TURN_PHASE_LABEL: Record<TurnPhase, string> = {
   preparing: "Preparing",
@@ -15,6 +15,7 @@ export const TURN_PHASE_LABEL: Record<TurnPhase, string> = {
   cancelled: "Run stopped",
   interrupted: "Run interrupted",
   completed: "Reply finished",
+  "connection-required": "Connection required",
 };
 
 /** Own waiting gates override work; an active tool overrides an earlier still-open text stream. */

@@ -23,7 +23,7 @@ const dirs: string[] = [];
 const tmp = async (p = "cc-desk-") => { const d = await mkdtemp(join(tmpdir(), p)); dirs.push(d); return d; };
 afterEach(async () => { for (const d of dirs.splice(0)) await rm(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); });
 
-interface Opts { env?: NodeJS.ProcessEnv; probes?: Deps["probes"]; disk?: boolean; stateFile?: boolean; agent?: (h: AgentHandlers, history: Message[]) => TextAgentLike["send"]; taskAgent?: Deps["makeTaskAgent"]; startVoice?: Deps["startVoice"] }
+interface Opts { env?: NodeJS.ProcessEnv; probes?: Deps["probes"]; composioStatus?: Deps["composioStatus"]; disk?: boolean; stateFile?: boolean; agent?: (h: AgentHandlers, history: Message[]) => TextAgentLike["send"]; taskAgent?: Deps["makeTaskAgent"]; startVoice?: Deps["startVoice"] }
 async function setup(o: Opts = {}) {
   const cwd = await tmp();
   const stateDir = await tmp("cc-state-");
@@ -37,6 +37,7 @@ async function setup(o: Opts = {}) {
     sessions: o.disk === false ? undefined : diskSessionStore,
     env: o.env ?? {},
     probes: o.probes,
+    composioStatus: o.composioStatus,
     makeAgent: (h) => {
       handlers.push(h);
       const history: Message[] = [];
@@ -549,52 +550,132 @@ describe("memory", () => {
 });
 
 describe("connections", () => {
-  const env = {
+  const env: NodeJS.ProcessEnv = {
     AIMAGIC_TOKEN: "test-aimagic-token-1234567890", AIMAGIC_EMAIL: "me@example.com",
-    GITHUB_TOKEN: "ghp_" + "x".repeat(36), NOTION_TOKEN: "ntn_" + "y".repeat(40),
-    GMAIL_USER: "me@example.com", GMAIL_APP_PASSWORD: "abcd efgh ijkl mnop",
-  } as NodeJS.ProcessEnv;
+    GITHUB_TOKEN: "fixture retired github", NOTION_TOKEN: "fixture retired notion",
+    GMAIL_USER: "retired@example.test", GMAIL_APP_PASSWORD: "fixture retired mail",
+  };
 
-  it("status is derived from env presence only and never contains secrets", async () => {
+  it("reports only AiMagic and never includes inherited retired values", async () => {
     const s = await setup({ env });
     const st = await s.ok("connections.status");
-    expect(st.map((x: any) => x.id)).toEqual(["aimagic", "github", "notion", "gmail"]);
-    expect(st.every((x: any) => x.configured)).toBe(true);
-    expect(st[0].detail).toBe("Signed in as me@example.com");
-    expect(st[1].detail).toBe("token set");
-    expect(st[3].detail).toBe("me@example.com configured");
-    const json = JSON.stringify(st);
-    for (const secret of [env.AIMAGIC_TOKEN!, env.GITHUB_TOKEN!, env.NOTION_TOKEN!, "abcd efgh"]) expect(json).not.toContain(secret);
-    const none = await setup({ env: {} });
-    expect((await none.ok("connections.status")).every((x: any) => !x.configured)).toBe(true);
-    const half = await setup({ env: { GMAIL_USER: "a@b.c" } });
-    expect((await half.ok("connections.status"))[3]).toMatchObject({ configured: false });
+    expect(st).toMatchObject([{ id: "aimagic", configured: true, detail: "Signed in as me@example.com" }]);
+    for (const value of Object.values(env)) if (value !== env.AIMAGIC_EMAIL) expect(JSON.stringify(st)).not.toContain(value);
+    const none = await setup({ env: { GMAIL_USER: "a@b.c" } });
+    expect(await none.ok("connections.status")).toMatchObject([{ id: "aimagic", configured: false }]);
   });
 
-  it("test: success, failure with redacted message, timeout, unconfigured, read-only fixed messages", async () => {
-    const probes = {
-      aimagic: async () => "AiMagic responded.",
-      github: async () => { throw new Error(`401 Bad credentials for ${env.GITHUB_TOKEN}`); },
-      notion: () => new Promise<string>(() => {}), // hangs
-      gmail: async () => { throw new Error(`login failed with password ${env.GMAIL_APP_PASSWORD} (abcdefghijklmnop)`); },
-    };
+  it("tests AiMagic only and rejects old direct connection test requests", async () => {
+    const probes = { aimagic: vi.fn(async () => "AiMagic responded.") };
     const s = await setup({ env, probes });
     expect(await s.ok("connections.test", { id: "aimagic" })).toEqual({ ok: true, message: "AiMagic responded." });
-    const gh = await s.ok("connections.test", { id: "github" });
-    expect(gh.ok).toBe(false);
-    expect(gh.message).toContain("Bad credentials");
-    expect(gh.message).not.toContain("ghp_");
-    const gm = await s.ok("connections.test", { id: "gmail" });
-    expect(gm.ok).toBe(false);
-    expect(gm.message).not.toContain("abcd efgh");
-    const none = await setup({ env: {}, probes });
-    expect(await none.ok("connections.test", { id: "github" })).toMatchObject({ ok: false });
-    // timeout (use the helper directly with a short limit to keep the suite fast)
-    const { testConnection } = await import("./connections.js");
-    const t = await testConnection("notion", probes, env, 30);
-    expect(t.ok).toBe(false);
-    expect(t.message).toMatch(/timed out/);
+    expect(await s.ok("connections.test", { service: "aimagic" })).toMatchObject({ ok: true, detail: "AiMagic responded." });
+    for (const legacy of ["github", "notion", "gmail", "mail"]) {
+      expect((await s.call("connections.test", { service: legacy })).error).toMatch(/invalid params/);
+      expect((await s.call("connections.test", { id: legacy })).error).toMatch(/invalid params/);
+    }
+    expect(probes.aimagic).toHaveBeenCalledTimes(2);
     expect(TEST_TIMEOUT_MS).toBe(15_000);
+  });
+});
+
+describe("verified inline connector assistance", () => {
+  const env = () => ({ AIMAGIC_TOKEN: "fixture-token", AIMAGIC_EMAIL: "a@example.test" });
+
+  it("pauses unmistakable typed intent after one verified status read and does not send the model request", async () => {
+    const status = vi.fn(async () => "disconnected" as const);
+    const generate = vi.fn(async () => "unexpected model request");
+    const s = await setup({ env: env(), composioStatus: status, agent: () => generate });
+    await s.ok("chat.send", { text: "Check my Gmail." });
+    await until(() => evs(s, "chat.done").length === 1);
+    const start = evs(s, "turn.start")[0];
+    expect(evs(s, "chat.connection-required")).toEqual([{ sessionId: start.sessionId, turnId: start.turnId, toolkit: "gmail" }]);
+    expect(evs(s, "chat.done")[0]).toMatchObject({ outcome: "connection-required", sessionId: start.sessionId });
+    expect(status).toHaveBeenCalledOnce();
+    expect(generate).not.toHaveBeenCalled();
+    expect(s.agents[0].history?.[0].parts[0]).toMatchObject({ text: "Check my Gmail." });
+  });
+
+  it("does not infer a connection requirement for unknown status or quoted/ambiguous text", async () => {
+    const status = vi.fn(async () => "unknown" as const);
+    const generate = vi.fn(async () => "normal response");
+    const s = await setup({ env: env(), composioStatus: status, agent: () => generate });
+    for (const [i, text] of ['"check my Gmail"', "Check Gmail and Notion", "Open GitHub", "Search Notion", "Check my Gmail"].entries()) {
+      await s.ok("chat.send", { text });
+      await until(() => evs(s, "chat.done").length === i + 1);
+    }
+    expect(status).toHaveBeenCalledOnce();
+    expect(generate).toHaveBeenCalledTimes(5);
+    expect(evs(s, "chat.connection-required")).toEqual([]);
+  });
+
+  it("routes spoken user intent through the same pause without saving a duplicate voice transcript", async () => {
+    const status = vi.fn(async () => "disconnected" as const);
+    const generate = vi.fn(async () => "unexpected model request");
+    const s = await setup({ env: env(), composioStatus: status, agent: () => generate });
+    await s.ok("voice.start");
+    const voice = s.voiceEvents();
+    voice.onText("Check my Gmail", "user");
+    // Deliberately different model tool argument: only the actual user transcript chooses the card.
+    const answer = await voice.onChatRequest!("read my GitHub", new AbortController().signal);
+    await until(() => evs(s, "chat.done").length === 1);
+    expect(answer).toContain("Connect Gmail");
+    expect(evs(s, "chat.connection-required")).toMatchObject([{ toolkit: "gmail", via: "voice" }]);
+    expect(evs(s, "session")[0].id).toBe(evs(s, "chat.connection-required")[0].sessionId);
+    expect(status).toHaveBeenCalledOnce();
+    expect(generate).not.toHaveBeenCalled();
+    expect(s.agents[0].history?.filter(m => m.role === "user")).toMatchObject([{ via: "voice", parts: [{ text: "Check my Gmail" }] }]);
+    await expect(voice.onChatRequest!("check again", new AbortController().signal)).resolves.toContain("already handed off");
+    expect(evs(s, "chat.connection-required")).toHaveLength(1);
+    expect(status).toHaveBeenCalledOnce();
+    await s.ok("voice.stop");
+  });
+
+  it("does not preflight model-generated voice arguments without a matching user transcript", async () => {
+    const status = vi.fn(async () => "disconnected" as const);
+    const generate = vi.fn(async () => "normal response");
+    const s = await setup({ env: env(), composioStatus: status, agent: () => generate });
+    await s.ok("voice.start");
+    const voice = s.voiceEvents();
+    voice.onText("Check my Gmail", "model");
+    await voice.onChatRequest!("Check my Gmail", new AbortController().signal);
+    await until(() => evs(s, "chat.done").length === 1);
+    expect(status).not.toHaveBeenCalled();
+    expect(generate).toHaveBeenCalledOnce();
+    expect(evs(s, "chat.connection-required")).toEqual([]);
+    await s.ok("voice.stop");
+  });
+
+  it("bounds a slow connector preflight without treating its timeout as disconnected", async () => {
+    const status = vi.fn<NonNullable<Deps["composioStatus"]>>((_toolkit, _signal) => new Promise<"disconnected">(() => {}));
+    const generate = vi.fn(async () => "normal response");
+    const s = await setup({ env: env(), composioStatus: status, agent: () => generate });
+    await s.ok("chat.send", { text: "Check my Gmail" });
+    await until(() => evs(s, "chat.done").length === 1, 3_000);
+    expect(status).toHaveBeenCalledOnce();
+    expect(status.mock.calls[0]?.[1]).toMatchObject({ aborted: true });
+    expect(generate).toHaveBeenCalledOnce();
+    expect(evs(s, "chat.connection-required")).toEqual([]);
+  });
+
+  it("drops an earlier account's status for both typed CTA and watchdog reads", async () => {
+    let reply!: (status: "disconnected") => void;
+    const lookup = vi.fn(() => new Promise<"disconnected">(resolve => { reply = resolve; }));
+    const generate = vi.fn(async () => "unexpected stale generation");
+    const s = await setup({ env: env(), composioStatus: lookup, agent: () => generate });
+    await s.ok("chat.send", { text: "Check my Gmail" });
+    await until(() => lookup.mock.calls.length === 1);
+    s.rpc.secrets.apply({ env: { AIMAGIC_TOKEN: "fixture-replacement" } });
+    reply("disconnected");
+    await until(() => evs(s, "chat.done").length === 1);
+    expect(evs(s, "chat.connection-required")).toEqual([]);
+    expect(generate).not.toHaveBeenCalled();
+    expect(evs(s, "chat.done")[0].outcome).toBe("cancelled");
+    const status = s.ok("composio.toolkit-status", { toolkit: "gmail" });
+    await until(() => lookup.mock.calls.length === 2);
+    s.rpc.secrets.apply({ env: { AIMAGIC_TOKEN: "fixture-replacement-again" } });
+    reply("disconnected");
+    await expect(status).resolves.toEqual({ status: "unknown" });
   });
 });
 

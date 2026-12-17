@@ -2,7 +2,7 @@ import { redactSecrets } from "@coatcard/tools-fs";
 import { summarizeArgs } from "./activity.js";
 
 export type StepStatus = "running" | "done" | "error" | "denied" | "unreported";
-export type TurnOutcome = "completed" | "failed" | "cancelled" | "interrupted";
+export type TurnOutcome = "completed" | "failed" | "cancelled" | "interrupted" | "connection-required";
 export interface Step {
   turnId: string;
   id: string;

@@ -1,9 +1,9 @@
 import { appendChild, findSpawnParent, type ChildStep } from "../lib/extensions.js";
 
 /** Pure reducer folding `turn.start` / `step` / `turn.end` events into per-turn work logs. */
-export type TurnOutcome = "completed" | "failed" | "cancelled" | "interrupted";
+export type TurnOutcome = "completed" | "failed" | "cancelled" | "interrupted" | "connection-required";
 export const readOutcome = (value: unknown): TurnOutcome | undefined =>
-  value === "completed" || value === "failed" || value === "cancelled" || value === "interrupted" ? value : undefined;
+  value === "completed" || value === "failed" || value === "cancelled" || value === "interrupted" || value === "connection-required" ? value : undefined;
 
 export type StepStatus = "running" | "done" | "error" | "denied" | "unreported";
 export interface Step {

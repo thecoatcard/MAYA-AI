@@ -1,4 +1,5 @@
 export * from "./spawn.js";
+export * from "./composio.js";
 export * from "./decide.js";
 export * from "./ask.js";
 export * from "./plan.js";

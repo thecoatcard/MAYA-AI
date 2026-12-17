@@ -6,6 +6,8 @@ import type { useChat } from "../hooks/useChat.js";
 import type { useMode } from "../hooks/useMode.js";
 import type { useJobs } from "../hooks/useJobs.js";
 import { OutputsContext } from "../hooks/useToolOutput.js";
+import { useTransport } from "../hooks/useTransport.js";
+import { ComposioConnectCard } from "./ComposioConnectCard.js";
 import { Composer } from "./Composer.js";
 import { EmptyState } from "./EmptyState.js";
 import { MessageList } from "./MessageList.js";
@@ -34,6 +36,8 @@ interface Props {
 
 export function ChatView({ chat, mode, jobs, workspaceName, onManage, onNewConversation, voiceOn, voiceLive, voiceMicActive, voiceStatus, voiceCaption, onToggleVoice, muted, onToggleMute, onRunTask, hidden = false }: Props) {
   const { draftScope, conversationSwitching, conversationNavigationError, sideBarShown } = useWorkbench();
+  const tp = useTransport();
+  const needsConnection = !hidden && !conversationSwitching ? chat.connectionRequired : null;
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const draft = drafts[draftScope] ?? "";
   const setDraft = (value: string) => setDrafts(current => ({ ...current, [draftScope]: value }));
@@ -70,6 +74,10 @@ export function ChatView({ chat, mode, jobs, workspaceName, onManage, onNewConve
         {empty ? <EmptyState onPick={pickStarter} hasDraft={draft.length > 0} workspaceName={workspaceName} onManage={onManage} /> : <MessageList items={shown.items} turns={shown.turns} busy={chat.busy} onRegenerate={conversationSwitching ? undefined : chat.regenerate} questions={shown.questions} onAnswerQuestion={chat.answerQuestion}
           planWaiting={!!plan} planTurnId={plan?.req.turnId} permissionWaiting={chat.perms.some((permission) => !permission.revised)} />}
         <div className="dock" ref={composerDock}>
+          {needsConnection && <ComposioConnectCard key={JSON.stringify([draftScope, needsConnection.sessionId, needsConnection.turnId, needsConnection.toolkit])} request={needsConnection} tp={tp} isCurrent={chat.isCurrentConnection} onDismiss={chat.clearConnectionRequired} onContinue={() => {
+            chat.clearConnectionRequired();
+            composerDock.current?.querySelector<HTMLTextAreaElement>(".composer textarea")?.focus();
+          }} />}
           {conversationNavigationError && !sideBarShown && <p role="alert" className="hint">{conversationNavigationError}</p>}
           {recovery && <div className="dock-blocks" role="status" aria-live="polite">
             <div className="int">

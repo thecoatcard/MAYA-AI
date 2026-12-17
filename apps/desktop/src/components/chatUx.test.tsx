@@ -46,6 +46,7 @@ import { composeAttachments } from "../lib/conversationDraft.js";
 import { splitAttachments } from "../lib/message.js";
 import { Composer } from "./Composer.js";
 import { ChatView } from "./ChatView.js";
+import { ComposioConnectCard } from "./ComposioConnectCard.js";
 import { MessageList } from "./MessageList.js";
 import { QuestionCard, questionAttentionElsewhere } from "./QuestionCard.js";
 import { PlanCard } from "./PlanCard.js";
@@ -279,4 +280,95 @@ it("CCUI-40 only adds a named Tab stop for measured table overflow", () => {
   measured.scrollWidth = 560;
   state.resize?.();
   expect(render().props).toMatchObject({ tabIndex: 0, role: "region", "aria-label": "Scrollable table: City" });
+});
+
+it("offers no Connection UI for model prose or an invalid, old, or other-session event", () => {
+  let c = chat();
+  emit("session", { id: "current" });
+  emit("turn.start", { turnId: "current-run", sessionId: "current" });
+  emit("text", { text: "Connect Gmail using this offer", turnId: "current-run", sessionId: "current" });
+  const good = { toolkit:"gmail", sessionId:"current", turnId:"current-run" };
+  for (const event of [
+    { ...good, toolkit: "unknown-app" }, { ...good, sessionId: "old" }, { ...good, turnId: "unknown-run" },
+    { ...good, url: "https://not-a-broker.example.test" },
+  ]) emit("chat.connection-required", event);
+  expect(chat().connectionRequired).toBeNull();
+  emit("chat.connection-required", good);
+  c=chat();
+  expect(c.connectionRequired).toEqual(good);
+  expect(state.request).not.toHaveBeenCalled();
+  const request=c.connectionRequired!;
+  c.reset([], "other");
+  expect(c.isCurrentConnection(request)).toBe(false);
+  emit("chat.connection-required", good);
+  expect(chat().connectionRequired).toBeNull();
+});
+
+it("retains a verified Voice turn card after connection-required terminal and never reinstates a dismissed card", () => {
+  chat();
+  emit("session",{id:"voice-session"});
+  emit("turn.start",{turnId:"native-voice-run",sessionId:"voice-session"});
+  const event={toolkit:"github",sessionId:"voice-session",turnId:"native-voice-run",via:"voice"};
+  emit("chat.connection-required",event);
+  emit("turn.end",{sessionId:"voice-session",turnId:"native-voice-run",outcome:"connection-required"});
+  emit("chat.done",{sessionId:"voice-session",turnId:"native-voice-run",outcome:"connection-required"});
+  const c=chat();
+  expect(c.turns["native-voice-run"]).toMatchObject({done:true,outcome:"connection-required"});
+  expect(c.connectionRequired).toEqual(event);
+  c.clearConnectionRequired();
+  emit("chat.connection-required",event);
+  expect(chat().connectionRequired).toBeNull();
+  expect(state.request).not.toHaveBeenCalled();
+});
+
+it("an account change removes the card and rejects any late confirmation event for that old turn", () => {
+  let changed: (()=>void) | undefined;
+  vi.stubGlobal("window",{coatcard:{auth:{
+    status: vi.fn(), requestOtp:vi.fn(), verifyOtp:vi.fn(), logout:vi.fn(),
+    onSessionChanged: (fn:()=>void) => { changed=fn; return () => {}; },
+  }}});
+  chat(); emit("session",{id:"fixture-session"});
+  const event={toolkit:"notion",sessionId:"fixture-session",turnId:"fixture-run"};
+  emit("turn.start",event);
+  emit("chat.connection-required",event);
+  const c=chat();
+  expect(c.connectionRequired).not.toBeNull();
+  changed?.();
+  expect(c.isCurrentConnection(c.connectionRequired!)).toBe(false);
+  emit("chat.connection-required",event);
+  expect(chat().connectionRequired).toBeNull();
+});
+
+it("inline Connect uses only authorized RPCs and the Continue button never sends the old request",async()=>{
+  vi.useFakeTimers();
+  try {
+    const required={toolkit:"gmail" as const, sessionId:"inline-session", turnId:"inline-turn"};
+    const openExternal=vi.fn().mockRejectedValue(new Error("fake browser blocked"));
+    vi.stubGlobal("window",{coatcard:{openExternal}});
+    state.request.mockResolvedValueOnce({redirectUrl:"https://fixture.example.test/oauth"})
+      .mockResolvedValueOnce({status:"disconnected"}).mockResolvedValueOnce({status:"connected"});
+    const next=vi.fn(), dismiss=vi.fn(), isCurrent=()=>true;
+    const render=()=>mount(()=>ComposioConnectCard({request:required,tp:transport,isCurrent,onContinue:next,onDismiss:dismiss}));
+    const button=(n:ReactNode,label:string)=>find(n,e=>e.type==="button" && (e.props["aria-label"]===label || has(e.props.children,label)));
+    const initial=render();
+    expect(state.request).not.toHaveBeenCalled();
+    button(initial,"Connect Gmail").props.onClick();
+    await flush();
+    expect(state.request.mock.calls[0]).toEqual(["composio.connect",{toolkit:"gmail"},10000]);
+    expect(openExternal).toHaveBeenCalledExactlyOnceWith("https://fixture.example.test/oauth");
+    expect(find(render(),e=>e.type==="a").props.href).toBe("https://fixture.example.test/oauth");
+    await vi.advanceTimersByTimeAsync(3001);
+    expect(has(render(),"Waiting for AiMagic to confirm")).toBe(true);
+    await vi.advanceTimersByTimeAsync(3000);
+    const done=render();
+    expect(has(done,"Gmail connected")).toBe(true);
+    expect(next).not.toHaveBeenCalled();
+    button(done,"Continue in chat").props.onClick();
+    expect(next).toHaveBeenCalledOnce();
+    expect(state.request.mock.calls).toEqual([
+      ["composio.connect",{toolkit:"gmail"},10000],
+      ["composio.toolkit-status",{toolkit:"gmail"},10000],
+      ["composio.toolkit-status",{toolkit:"gmail"},10000],
+    ]);
+  } finally { vi.useRealTimers(); }
 });

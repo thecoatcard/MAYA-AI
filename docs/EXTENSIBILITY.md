@@ -225,11 +225,9 @@ Two files, same schema, project overrides user by server name (whole entry, no f
 {
   "version": 1,
   "mcpServers": {
-    "github": {
-      "type": "stdio",                     // "stdio" | "http"; "streamable-http" accepted as alias
-      "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-github"],
-      "env": { "GITHUB_TOKEN": "${GITHUB_TOKEN}" },
+    "example": {
+      "command": "node",
+      "args": ["./local-mcp-server.js"],
       "cwd": ".",                          // relative to project root, must stay inside it
       "startupTimeoutMs": 20000,
       "toolTimeoutMs": 60000,
@@ -286,7 +284,7 @@ New package `packages/mcp` (`McpManager`, `McpConnection`). Host-agnostic; CLI a
   buffer (64 KB) for the UI log, passed through `redactSecrets`, never forwarded to the model.
 - **Env passed to child:** a *minimal* base env (`PATH`, `SystemRoot`, `TEMP`, `HOME/USERPROFILE`,
   `APPDATA`, `LANG`) plus the server's declared `env` only. Not the full `process.env`
-  (which holds `GEMINI_API_KEYS`, `GMAIL_APP_PASSWORD`, `GITHUB_TOKEN`...). This is the main exfil
+  (which may hold sensitive application state or legacy configuration). This is the main exfil
   mitigation for hostile stdio servers.
 
 ### 2.5 Mapping into the ToolRegistry
@@ -366,7 +364,7 @@ A project `mcp.json` (or `.mcp.json`) is data from a repository = attacker-contr
   per-server env allow); credential-looking names (`*_API_KEY`, `*_TOKEN`, `*PASSWORD*`) get a
   warning icon: "this server will receive your <name>".
 - Remote `url`/`headers` in project scope may not interpolate `GEMINI_*`, `GMAIL_*`, `GITHUB_TOKEN`,
-  `NOTION_TOKEN` at all (copy of Claude's mitigation; those are Coatcard's own credentials).
+  `NOTION_TOKEN` at all. These protected names include older configurations; they are not supported first-party direct connector credentials.
 - User-scope entries need no prompt (user wrote them), but the UI "Add server" dialog shows the same
   summary before saving.
 
@@ -408,7 +406,7 @@ The agent loop's existing tool-error path is the single funnel.
 
 ### 2.11 Desktop "Connections" page extension
 
-Existing: Gemini/GitHub/Notion/Gmail rows (`connectionStatus`, `testConnection`). Add an "MCP
+Model connection status and tests are separate from managed Connected Apps (Composio). Add an "MCP
 servers" section below:
 - Row per server: status dot (stopped/starting/ready/failed/needs-approval), name, scope badge
   (project/user), transport, tool count, last error, Start/Stop/Restart, Test (15 s,
@@ -521,7 +519,7 @@ Layout, two columns:
 Left: form.
 - Name (validated live), Description (with a hint: "start with when to use it"), Model hint
   (select), Permission ceiling (segmented: plan / manual / auto-edit, with MODE_DESCRIPTIONS text),
-  Tools (checkbox tree grouped: Files, Shell, Office, Gmail, GitHub, Notion, Search, MCP per server;
+  Tools (checkbox tree grouped: Files, Shell, Office, Connected Apps, Search, MCP per server;
   each item has a risk chip read/write/external/destructive; "Read-only preset" and "Reviewer
   preset" buttons), Skills subset (multi-select), MCP subset, Max steps, Prompt body (Markdown editor
   with token estimate and a 16 KB bar). Save location: Project / User.
@@ -614,7 +612,7 @@ Details:
 
 ## 5. Threat model and mitigations
 
-Assets: Gemini keys, Gmail app password, GitHub/Notion tokens (all in env), files in the
+Assets: AI Magic session, Connected Apps authorization, any supported development model settings, files in the
 workspace and checkpoints, the user's mailbox/repos, persistent memory. Actors: malicious/compromised
 MCP server; malicious repository (project `.coatcard/`, `.mcp.json`, `.claude/`); malicious
 third-party skill/agent; hostile content (web page, issue, email) reaching the model via any tool.

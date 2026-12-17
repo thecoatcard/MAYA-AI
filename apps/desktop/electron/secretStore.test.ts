@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 // @ts-expect-error plain .mjs modules
-import { ENV_NAMES, MAIL_PROVIDERS, SecretError, applyPayload, createSecretStore, maskSecret } from "./secretStore.mjs";
+import { ENV_NAMES, SecretError, applyPayload, createSecretStore, maskSecret } from "./secretStore.mjs";
 // @ts-expect-error plain .mjs modules
 import { registerSecretsIpc } from "./secretsIpc.mjs";
 import { APP_ENV_NAMES } from "../sidecar/secrets.js";
@@ -38,16 +38,13 @@ describe("secret store", () => {
     const { store, file } = mk();
     const g = await store.set("aimagic", { token: AIMAGIC_TOKEN, email: "me@example.com", models: ["gemini-3.8-flash"], decisionModel: "gemini-decision-1" });
     expect(g).toMatchObject({ configured: true, masked: "te***90", email: "me@example.com", models: ["gemini-3.8-flash"], liveModels: [], decisionModel: "gemini-decision-1", updatedAt: "2026-01-02T03:04:05.000Z" });
-    expect(await store.set("github", { token: GH })).toEqual({ configured: true, masked: "gh***qq", updatedAt: "2026-01-02T03:04:05.000Z" });
-    await store.set("notion", { token: NT });
-    await store.set("mail", { user: "me@gmail.com", appPassword: PW });
     const disk = readFileSync(file, "utf8");
     for (const s of SECRETS) expect(disk).not.toContain(s);
-    expect(disk).toContain("GITHUB_TOKEN");
     const st = store.status();
     noSecrets(st);
-    expect(st).toMatchObject({ available: true, services: { mail: { configured: true, provider: "gmail", user: "me@gmail.com", masked: "ab***op", imapHost: null }, github: { configured: true }, notion: { configured: true } } });
-    expect(store.env()).toMatchObject({ AIMAGIC_TOKEN, AIMAGIC_EMAIL: "me@example.com", GITHUB_TOKEN: GH, NOTION_TOKEN: NT, GMAIL_USER: "me@gmail.com", GMAIL_APP_PASSWORD: PW });
+    expect(Object.keys(st.services)).toEqual(["aimagic"]);
+    expect(store.env()).toMatchObject({ AIMAGIC_TOKEN, AIMAGIC_EMAIL: "me@example.com" });
+
     expect(maskSecret("short")).toBe("••••");
     expect(maskSecret(undefined)).toBe("••••");
   });
@@ -84,42 +81,46 @@ describe("secret store", () => {
     expect(existsSync((store as any).file ?? "")).toBe(false);
   });
 
-  it("mail providers: gmail stores no hosts (tool defaults), outlook gets its defaults, custom needs hosts; password may be omitted later", async () => {
-    const { store } = mk();
-    await store.set("mail", { user: "me@gmail.com", appPassword: PW });
-    expect(store.env()).not.toHaveProperty("GMAIL_IMAP_HOST");
-    await store.set("mail", { provider: "outlook", user: "me@outlook.com" }); // keeps the stored password
-    expect(store.env()).toMatchObject({ COATCARD_MAIL_PROVIDER: "outlook", GMAIL_APP_PASSWORD: PW, GMAIL_IMAP_HOST: MAIL_PROVIDERS.outlook.imapHost, GMAIL_IMAP_PORT: "993", GMAIL_SMTP_HOST: MAIL_PROVIDERS.outlook.smtpHost, GMAIL_SMTP_PORT: "587" });
-    await expect(store.set("mail", { provider: "custom" })).rejects.toThrow(/IMAP host and an SMTP host/);
-    await store.set("mail", { provider: "custom", imapHost: "mail.example.org", smtpHost: "smtp.example.org", smtpPort: 2525 });
-    expect(store.status().services.mail).toMatchObject({ provider: "custom", imapHost: "mail.example.org", imapPort: 993, smtpHost: "smtp.example.org", smtpPort: 2525, configured: true });
-    await store.set("mail", { provider: "gmail" });
-    expect(store.env()).not.toHaveProperty("GMAIL_SMTP_HOST");
-    expect(store.env()).not.toHaveProperty("COATCARD_MAIL_PROVIDER");
-    expect(store.status().services.mail.provider).toBe("gmail");
-  });
-
-  it("clear removes a service's values from disk and env; other services stay", async () => {
-    const { store, file } = mk();
-    await store.set("github", { token: GH });
-    await store.set("notion", { token: NT });
-    await store.clear("github");
-    expect(store.env()).toEqual({ NOTION_TOKEN: NT });
-    expect(store.status().services.github).toMatchObject({ configured: false, masked: null });
-    expect(readFileSync(file, "utf8")).not.toContain("GITHUB_TOKEN");
-    expect(Object.fromEntries(Object.entries(applyPayload(store)).filter(([, v]) => v))).toEqual({ NOTION_TOKEN: NT });
-    expect(applyPayload(store).GITHUB_TOKEN).toBeNull();
+  it("keeps legacy ciphertext opaque and unchanged after AiMagic writes or clear", async () => {
+    const file = join(tmp(), "legacy-secrets.json");
+    // Legacy field names plus synthetic ciphertext; none of these should reach decryption.
+    const archived = Object.fromEntries([
+      "COATCARD_MAIL_PROVIDER", "GMAIL_USER", "GMAIL_APP_PASSWORD", "GMAIL_IMAP_HOST",
+      "GMAIL_IMAP_PORT", "GMAIL_SMTP_HOST", "GMAIL_SMTP_PORT", "GITHUB_TOKEN", "NOTION_TOKEN",
+    ].map((name, index) => [name, { v: Buffer.from("opaque-fixture-" + index).toString("base64"), t: "2026-01-02T03:04:05Z" }]));
+    const decryptString = vi.fn(fakeSafe().decryptString);
+    writeFileSync(file, JSON.stringify({ version: 1, entries: archived }));
+    const store = createSecretStore({ file, safeStorage: { ...fakeSafe(), decryptString } });
+    expect(Object.keys(store.status().services)).toEqual(["aimagic"]);
+    expect(store.env()).toEqual({});
+    expect(decryptString).not.toHaveBeenCalled();
+    expect(Object.keys(applyPayload(store)).sort()).toEqual(Object.keys(ENV_NAMES).sort());
+    for (const service of ["mail", "github", "notion"]) {
+      await expect(store.set(service, { token: "synthetic fixture only" })).rejects.toThrow("Unknown service");
+      await expect(store.clear(service)).rejects.toThrow("Unknown service");
+    }
+    expect(JSON.parse(readFileSync(file, "utf8")).entries).toEqual(archived);
+    await store.set("aimagic", { token: AIMAGIC_TOKEN, email: "fixture@example.test", liveModels: ["voice-fixture"] });
+    expect(applyPayload(store)).toMatchObject({ AIMAGIC_TOKEN, AIMAGIC_EMAIL: "fixture@example.test", COATCARD_LIVE_MODELS: "voice-fixture" });
+    const after = JSON.parse(readFileSync(file, "utf8")).entries;
+    expect(Object.fromEntries(Object.keys(archived).map(key => [key, after[key]]))).toEqual(archived);
+    for (const [buffer] of decryptString.mock.calls) {
+      expect(Object.values(archived).map(entry => entry.v)).not.toContain(buffer.toString("base64"));
+    }
+    await store.clear("aimagic");
+    expect(JSON.parse(readFileSync(file, "utf8")).entries).toEqual(archived);
+    expect(store.env()).toEqual({});
   });
 
   it("refuses to store when encryption is unavailable (fail closed), still lets you clear, reports why", async () => {
     const { store, file } = mk({ available: false });
     expect(store.status()).toMatchObject({ available: false, reason: expect.stringMatching(/credential store/) });
-    const e: any = await store.set("github", { token: GH }).catch((x: unknown) => x);
+    const e: any = await store.set("aimagic", { token: AIMAGIC_TOKEN }).catch((x: unknown) => x);
     expect(e.code).toBe("unavailable");
     expect(e.message).not.toContain(GH);
     expect(existsSync(file)).toBe(false);
     expect(store.env()).toEqual({});
-    await expect(store.clear("github")).resolves.toBeTruthy();
+    await expect(store.clear("aimagic")).resolves.toBeTruthy();
     // a keyring-less Linux (basic_text) is not "secure"
     const weak = createSecretStore({ file: join(tmp(), "s.json"), safeStorage: { ...fakeSafe(), getSelectedStorageBackend: () => "basic_text" } });
     expect(weak.status().available).toBe(false);
@@ -132,19 +133,19 @@ describe("secret store", () => {
     const { store } = mk({ file });
     expect(store.env()).toEqual({});
     expect(store.status()).toMatchObject({ available: true, corrupt: true });
-    await expect(store.set("github", { token: GH })).rejects.toThrow(/could not be read/);
+    await expect(store.set("aimagic", { token: AIMAGIC_TOKEN })).rejects.toThrow(/could not be read/);
     expect(readFileSync(file, "utf8")).toContain('"GITHUB_TOKEN"'); // untouched
-    await store.clear("github");
+    await store.clear("aimagic");
     expect(readdirSync(dir).some((f) => f.includes("corrupt"))).toBe(true);
-    await store.set("github", { token: GH });
-    expect(store.env()).toEqual({ GITHUB_TOKEN: GH });
+    await store.set("aimagic", { token: AIMAGIC_TOKEN });
+    expect(store.env()).toEqual({ AIMAGIC_TOKEN });
     // wrong shape / unknown names are corruption too
     writeFileSync(file, JSON.stringify({ version: 1, entries: { GITHUB_TOKEN: { v: "x", t: "t", extra: 1 } } }));
     expect(store.status()).toMatchObject({ corrupt: true });
     // a ciphertext that cannot be decrypted is skipped, not leaked
     writeFileSync(file, JSON.stringify({ version: 1, entries: { GITHUB_TOKEN: { v: "!!notbase64", t: "t" } } }));
-    const s = store.status() as any;
-    expect(s.services.github.configured === true || s.services.github.configured === false).toBe(true);
+    expect(Object.keys(store.status().services)).toEqual(["aimagic"]);
+    expect(store.env()).toEqual({});
   });
 
   it("env names match the sidecar allowlist", () => {
@@ -168,36 +169,47 @@ describe("secrets IPC", () => {
     expect([...s.handlers.keys()].sort()).toEqual(["secrets_clear", "secrets_set", "secrets_status"]);
     for (const ch of s.handlers.keys()) await expect((async () => s.handlers.get(ch)!({ untrusted: true }, { service: "github", fields: { token: GH } }))()).rejects.toThrow(/forbidden/);
     // an untrusted set must not have stored anything
-    expect(s.store.status().services.github.configured).toBe(false);
+    expect(s.store.status().services.aimagic.configured).toBe(false);
   });
 
   it("set/clear: strict schemas, friendly errors, no secret in any reply, apply called, apply failure does not fail the save", async () => {
     const s = setup();
-    const ok = await s.call("secrets_set", { service: "github", fields: { token: GH } });
-    expect(ok).toMatchObject({ ok: true, status: { configured: true, masked: "gh***qq" } });
+    const ok = await s.call("secrets_set", { service: "aimagic", fields: { token: AIMAGIC_TOKEN } });
+    expect(ok).toMatchObject({ ok: true, status: { configured: true, masked: "te***90" } });
     noSecrets(ok);
     expect(s.apply).toHaveBeenCalledTimes(1);
-    for (const bad of [{ service: "github", fields: { token: GH }, extra: 1 }, { service: "x", fields: {} }, null, "str", { service: "github" }, { fields: {} }]) {
+    for (const bad of [{ service: "aimagic", fields: { token: AIMAGIC_TOKEN }, extra: 1 }, { service: "x", fields: {} }, null, "str", { service: "github" }, { fields: {} }]) {
       const r = await s.call("secrets_set", bad);
       expect(r).toEqual({ ok: false, error: "Invalid request." });
     }
-    const invalid = await s.call("secrets_set", { service: "github", fields: { token: "bad token " + GH } });
+    const invalid = await s.call("secrets_set", { service: "aimagic", fields: { token: "short" } });
     expect(invalid.ok).toBe(false);
     noSecrets(invalid);
-    expect(await s.call("secrets_clear", { service: "github", extra: 1 })).toEqual({ ok: false, error: "Invalid request." });
-    const cleared = await s.call("secrets_clear", { service: "github" });
+    expect(await s.call("secrets_clear", { service: "aimagic", extra: 1 })).toEqual({ ok: false, error: "Invalid request." });
+    const cleared = await s.call("secrets_clear", { service: "aimagic" });
     expect(cleared).toMatchObject({ ok: true, status: { configured: false } });
     const st = await s.call("secrets_status");
     noSecrets(st);
     const flaky = setup(vi.fn(async () => { throw new Error(`boom ${GH}`); }));
-    const r = await flaky.call("secrets_set", { service: "notion", fields: { token: NT } });
+    const r = await flaky.call("secrets_set", { service: "aimagic", fields: { models: ["fixture"] } });
     expect(r).toMatchObject({ ok: true, applied: false });
     noSecrets(r);
     const un = createSecretStore({ file: join(tmp(), "x.json"), safeStorage: fakeSafe(false) });
     const h = new Map<string, any>();
     registerSecretsIpc({ ipcMain: { handle: (c: string, f: any) => h.set(c, f) }, guard: () => {}, store: un, apply: async () => {} });
-    const refused = await h.get("secrets_set")({}, { service: "github", fields: { token: GH } });
+    const refused = await h.get("secrets_set")({}, { service: "aimagic", fields: { token: AIMAGIC_TOKEN } });
     expect(refused).toMatchObject({ ok: false, error: expect.stringMatching(/credential store/) });
     noSecrets(refused);
+  });
+  it("rejects direct provider writes and clear requests at the public bridge without applying anything", async () => {
+    const s = setup();
+    for (const service of ["gmail", "mail", "github", "notion"]) {
+      expect(await s.call("secrets_set", { service, fields: { token: "retired fixture" } })).toEqual({ ok: false, error: "Invalid request." });
+      expect(await s.call("secrets_clear", { service })).toEqual({ ok: false, error: "Invalid request." });
+    }
+    const status = await s.call("secrets_status");
+    expect(Object.keys(status.services)).toEqual(["aimagic"]);
+    expect(s.apply).not.toHaveBeenCalled();
+    expect(s.store.env()).toEqual({});
   });
 });

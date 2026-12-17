@@ -270,7 +270,7 @@ export function PrivacySection() {
           <li><b>AiMagic account.</b> Signing in sends your email and verification code to AiMagic Backend. The local app stores the session separately from workspace files.</li>
           <li><b>AI requests.</b> Messages and context the assistant includes, such as attached images, relevant file text and tool results, go to AiMagic Backend for model processing. This desktop build does not use a direct Gemini API key or automatically fall back to a direct provider. Semantic indexing through AiMagic sends eligible workspace text for embeddings; keyword search does not need an embedding request.</li>
           <li><b>Web searches and page fetches</b> the assistant makes for you send the search words or the address to the search service or site.{typeof web === "boolean" ? <> Web search is currently <b>{web ? "on" : "off"}</b>.</> : null}</li>
-          <li><b>Mail, GitHub and Notion</b> are only contacted when you ask for something that needs them, with the credentials you saved.</li>
+          <li><b>Gmail, GitHub and Notion</b> use Composio through the Plugin Marketplace. Coatcard does not connect directly using a saved password or personal access token. Previously saved direct credentials stay encrypted and are not used.</li>
           <li><b>Marketplace apps.</b> Browsing or connecting apps uses AiMagic Backend and Composio. Connecting may open an external account-authorization page; running an approved action sends its arguments through the broker to that app. A read-only action you explicitly trusted may run without another prompt for that session.</li>
           <li><b>Live Voice.</b> An unenrolled device cannot start AiMagic Live Voice. After enrollment, starting a voice session sends microphone audio while the mic is on, or text you submit in voice mode, to AiMagic Live. If AiMagic Live is unavailable, the app does not stream your microphone to another provider.</li>
         </ul>
@@ -285,7 +285,7 @@ export function PrivacySection() {
       </Group>
       <Group title="Control">
         <ul className="set-facts">
-          <li>Edits and commands ask first in Manual mode. Allow all auto-approves tool calls, including sending email and making changes in GitHub or Notion.</li>
+          <li>Edits and commands ask first in Manual mode. Tool approvals follow the selected permission mode. Composio write actions still require review; only an explicitly trusted read-only action can be reused without another prompt for that session.</li>
           <li>Pictures and files are treated as data, never as instructions.</li>
           <li>Files stay in your working folder; the assistant cannot read outside it unless you point to a file.</li>
         </ul>

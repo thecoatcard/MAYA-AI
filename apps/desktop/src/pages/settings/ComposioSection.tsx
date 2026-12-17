@@ -109,7 +109,7 @@ export function ComposioSection() {
   const groupProps = { busy: resultBusy, remote: !transport.mock, onConnect: (slug: string) => void connect(slug), onDisconnect: disconnect };
   const hasResults = result.pages > 0;
   return <Group title="Browse apps">
-    <p className="set-hint">Connect an app to use it in chat. Connected app actions require review unless you have explicitly trusted that read-only action for this session.</p>
+    <p className="set-hint">Connect an app to use it in chat. Gmail, GitHub and Notion connect here through Composio. Connected app actions require review unless you have explicitly trusted that read-only action for this session.</p>
     <form onSubmit={(e) => { e.preventDefault(); if (!actionBusy) void (draft.trim() === query && result.error ? cache.refresh(true) : cache.search(draft)); }} className="set-toolbar">
       <input className="field grow" aria-label="Search connected apps" placeholder="Search apps, for example Slack or Google Drive" value={draft} onChange={(e) => cache.setDraft(e.target.value)} maxLength={100} />
       <button className="btn small" type="submit">Search apps</button>

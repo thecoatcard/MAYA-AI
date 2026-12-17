@@ -24,7 +24,8 @@ import { ActivityLog, summarizeArgs } from "./activity.js";
 import { listArtifacts } from "./artifacts.js";
 import { deleteArtifact, previewArtifact, renameArtifact, revealArtifact } from "./artifactOps.js";
 import { CONNECTION_IDS, TEST_TIMEOUT_MS, connectionStatus, testConnection, type Probes } from "./connections.js";
-import { composioRequest, reviewedComposioActions, setComposioReadTrust } from "./composio.js";
+import { CONNECTOR_TOOLKITS, composioRequest, connectorIntent, reviewedComposioActions, setComposioReadTrust,
+  type ConnectorToolkit, type ToolkitConnectionStatus } from "./composio.js";
 import { SECRETS_UNAVAILABLE, SecretsApplier } from "./secrets.js";
 import { settingsFromEnv } from "./env.js";
 import { memoryGet, memorySet, MEMORY_FILE, MEMORY_MAX_BYTES } from "./memory.js";
@@ -144,6 +145,7 @@ export interface Deps {
   sessions?: SessionStore;
   env?: NodeJS.ProcessEnv;
   probes?: Probes;
+  composioStatus?: (toolkit: ConnectorToolkit, signal: AbortSignal) => Promise<ToolkitConnectionStatus>;
   /** Codebase indexing (@coatcard/rag). Absent = rag.status reports "disabled". */
   rag?: RagApi;
   /** Persistent per-user memory (default: <COATCARD_USER_DATA | ~/.coatcard-desktop>/memory.json). */
@@ -230,6 +232,7 @@ const schemas = {
   "memory.set": z.object({ content: z.string().max(MEMORY_MAX_BYTES), expectedPath: z.string().min(1).max(LIMITS.path).optional() }),
   "connections.status": empty,
   "composio.toolkits": z.object({ search: z.string().max(100).optional(), cursor: z.string().max(300).optional() }).strict(),
+  "composio.toolkit-status": z.object({ toolkit: z.enum(CONNECTOR_TOOLKITS) }).strict(),
   "composio.connect": z.object({ toolkit: z.string().regex(/^[a-z][a-z0-9_-]{0,79}$/i) }).strict(),
   "composio.disconnect": z.object({ toolkit: z.string().regex(/^[a-z][a-z0-9_-]{0,79}$/i) }).strict(),
   "composio.reviewed": empty,
@@ -238,8 +241,8 @@ const schemas = {
     text: z.string().max(INSTAGRAM_MESSAGE_LIMIT).trim().min(1),
     history: z.string().max(INSTAGRAM_HISTORY_LIMIT).trim().optional(),
   }).strict(),
-  // `id` is the legacy form (reply {ok,message}); `service` (+ `index` = which Gemini key) is the Settings form (reply {ok,message,detail}).
-  "connections.test": z.object({ id: z.enum(CONNECTION_IDS).optional(), service: z.enum(["aimagic", "mail", "gmail", "github", "notion"]).optional(), index: z.number().int().min(0).max(50).optional() }).strict().refine((v) => !!v.id || !!v.service, { message: "id or service is required" }),
+  // The legacy field name remains compatible for AiMagic only; external apps are authorized through Composio.
+  "connections.test": z.object({ id: z.enum(CONNECTION_IDS).optional(), service: z.enum(CONNECTION_IDS).optional() }).strict().refine((v) => !!v.id || !!v.service, { message: "id or service is required" }),
   // Keys are stored by the desktop app (Electron main, safeStorage) through its own IPC. These always answer {available:false}: that is the dev:web / non-Electron fallback.
   "secrets.status": empty,
   "secrets.set": z.object({}).passthrough(),
@@ -341,6 +344,7 @@ export class Rpc {
   readonly rag: RagManager;
   readonly secrets: SecretsApplier;
   private agentStale = false;
+  private connectorScopeRevision = 0;
   private pilotWorkspaceSwitching = false;
   private pilotWorkspaceReservations = 0;
   private sessions: SessionStore;
@@ -433,6 +437,7 @@ export class Rpc {
 
   /** Keys/tokens changed (secrets.apply): new tasks/sessions pick them up at once; the chat agent is rebuilt (history kept) before its next turn. */
   secretsChanged(names: string[] = []) {
+    if (!names.length || names.some(n => n === "AIMAGIC_TOKEN" || n === "AIMAGIC_EMAIL" || n === "AIMAGIC_BASE_URL")) this.connectorScopeRevision++;
     this.agentStale = true;
     this.emit("connections.changed", { names });
   }
@@ -725,7 +730,7 @@ export class Rpc {
 
   private recordVoiceTranscript(role: Message["role"], text: string, spoken = true) {
     if (!text.trim()) return;
-    this.sid ??= this.newId();
+    if (!this.sid) { this.sid = this.newId(); this.emitSession(); }
     const addition = { createdAt: Date.now() };
     const message: Message = { ...addition, role, ...(spoken ? { via: "voice" as const } : {}), parts: [{ type: "text", text }] };
     if (spoken) this.voiceEpochs.set(message, this.voiceUtterance);
@@ -776,10 +781,34 @@ export class Rpc {
     if (v) this.emit("voice.closed", { reason });
   }
 
+  private connectorScope() {
+    const { AIMAGIC_TOKEN: token, AIMAGIC_EMAIL: email, AIMAGIC_BASE_URL: origin } = this.env;
+    const revision = this.connectorScopeRevision;
+    return () => revision === this.connectorScopeRevision && token === this.env.AIMAGIC_TOKEN &&
+      email === this.env.AIMAGIC_EMAIL && origin === this.env.AIMAGIC_BASE_URL;
+  }
+
+  private async toolkitStatus(toolkit: ConnectorToolkit, ms: number, outside?: AbortSignal): Promise<ToolkitConnectionStatus> {
+    const lookup = this.deps.composioStatus;
+    if (!lookup || !this.env.AIMAGIC_TOKEN?.trim() || outside?.aborted) return "unknown";
+    const current = this.connectorScope();
+    const timerSignal = AbortSignal.timeout(ms);
+    const signal = outside ? AbortSignal.any([outside, timerSignal]) : timerSignal;
+    let finish!: () => void;
+    const cancelled = new Promise<"unknown">(resolve => { finish = () => resolve("unknown"); });
+    signal.addEventListener("abort", finish, { once: true });
+    try {
+      const value = await Promise.race([Promise.resolve().then(() => lookup(toolkit, signal)), cancelled]);
+      return !signal.aborted && current() ? value : "unknown";
+    } catch { return "unknown"; }
+    finally { signal.removeEventListener("abort", finish); }
+  }
+
   // Speech and typed turns use one agent, queue, tool registry and approval UI.
   // A model-supplied request is never interpreted as a slash command or an @file expansion.
-  private queueChat(text: string, thinking: boolean, imageParts: ImagePart[], voice?: { gen: number; signal: AbortSignal }) {
+  private queueChat(text: string, thinking: boolean, imageParts: ImagePart[], voice?: { gen: number; signal: AbortSignal }, toolkit?: ConnectorToolkit) {
     const cwd = this.workspace.cwd;
+    const connectorCurrent = this.connectorScope();
     const abort = () => {
       if (turn && this.turn === turn) this.abortChat();
     };
@@ -805,6 +834,26 @@ export class Rpc {
           voice.signal.addEventListener("abort", abort, { once: true });
         }
         try {
+          if (toolkit) {
+            const status = connectorCurrent() ? await this.toolkitStatus(toolkit, 1_250, voice?.signal) : "unknown";
+            if (this.sid !== sid || this.workspace.cwd !== cwd || !connectorCurrent() || turn.cancelled ||
+                voice?.signal.aborted || (voice && voice.gen !== this.voiceGen)) {
+              throw new DOMException("Conversation changed or cancelled", "AbortError");
+            }
+            if (status === "disconnected") {
+              const app = { gmail: "Gmail", github: "GitHub", notion: "Notion" }[toolkit];
+              const guidance = `Connect ${app} through Composio, then ask again. Nothing was run for this request.`;
+              if (!voice) {
+                const history = agent.history ??= [];
+                const createdAt = Date.now();
+                history.push({ role: "user", createdAt, parts: [{ type: "text", text }] },
+                  { role: "model", createdAt, parts: [{ type: "text", text: guidance }] });
+              }
+              outcome = "connection-required";
+              this.emit("chat.connection-required", { sessionId: sid, turnId: turn.id, toolkit, ...(voice ? { via: "voice" } : {}) });
+              return guidance;
+            }
+          }
           const out = await agent.send(text, { thinking, ...(imageParts.length ? { images: imageParts } : {}) });
           this.flushText();
           if (!this.turnEmitted && out) this.emit("text", { text: out, turnId: turn?.id });
@@ -886,7 +935,8 @@ export class Rpc {
         }
         this.emit("chat.user", { text: prep.display, mentions: prep.mentions, ...(p.submissionId ? { submissionId: p.submissionId } : {}), ...(imageParts.length ? { images: imageRefs({ role: "user", parts: imageParts }) } : {}) });
         for (const w of prep.warnings) this.emit("notice", { level: "warn", message: redactSecrets(w).slice(0, 300) });
-        void this.queueChat((prep.send ?? p.text) || "See the attached image.", p.thinking === true, imageParts);
+        const toolkit = !imageParts.length && !prep.mentions?.length ? connectorIntent(p.text) : undefined;
+        void this.queueChat((prep.send ?? p.text) || "See the attached image.", p.thinking === true, imageParts, undefined, toolkit);
         return { ok: true };
       });
       case "chat.abort":
@@ -1137,8 +1187,14 @@ export class Rpc {
         if (p.cursor) query.set("cursor", p.cursor);
         return composioRequest(`toolkits?${query}`);
       }
-      case "composio.connect":
-        return composioRequest("connect", { toolkit: p.toolkit });
+      case "composio.toolkit-status":
+        return { status: await this.toolkitStatus(p.toolkit, 2_000) };
+      case "composio.connect": {
+        const current = this.connectorScope();
+        const result = await composioRequest("connect", { toolkit: p.toolkit });
+        if (!current()) throw new Error("The AiMagic account changed. Start the connection again from the current account.");
+        return result;
+      }
       case "composio.disconnect":
         return composioRequest("disconnect", { toolkit: p.toolkit });
       case "composio.reviewed":
@@ -1146,8 +1202,8 @@ export class Rpc {
       case "composio.trust-read":
         return setComposioReadTrust(p.tool, p.enabled);
       case "connections.test": {
-        const id = (p.id ?? (p.service === "mail" ? "gmail" : p.service)) as (typeof CONNECTION_IDS)[number];
-        const r = await testConnection(id, this.deps.probes ?? {}, this.env, TEST_TIMEOUT_MS, p.index !== undefined ? { index: p.index } : {});
+        const id = "aimagic";
+        const r = await testConnection(id, this.deps.probes ?? {}, this.env, TEST_TIMEOUT_MS);
         this.activity.push("session", `Connection test: ${id}`, r.ok ? "ok" : "error");
         return p.service ? { ...r, detail: r.message } : r;
       }
@@ -1171,6 +1227,7 @@ export class Rpc {
         this.voiceStarting = start;
         const gen = ++this.voiceGen;
         this.voiceUtterance++;
+        let input: { utterance: number; text: string; handedOff?: boolean } | undefined;
         const current = this.workspacePilotCurrent(cwd);
         const vsteps = (this.voiceSteps = new VoiceSteps(this.emit));
         const pilotTools = voiceFilePilotEnabled(this.env) ? createVoiceFilePilot({
@@ -1193,13 +1250,22 @@ export class Rpc {
               onAudio: (pcm) => { if (gen === this.voiceGen) this.emit("voice.audio", { pcmBase64: b64(pcm) }); },
               onText: (text, role) => {
                 if (gen !== this.voiceGen) return;
+                if (role === "user") {
+                  const epoch = this.voiceUtterance;
+                  if (input?.utterance !== epoch) input = { utterance: epoch, text: "" };
+                  input.text = (input.text ? `${input.text} ${text}` : text).slice(0, 161);
+                }
                 this.recordVoiceTranscript(role, text);
                 this.emit("voice.transcript", { text, role });
               },
               onChatRequest: async (request, signal) => {
                 if (gen !== this.voiceGen || signal.aborted || !current()) throw new Error("Voice cancelled");
                 if (this.chatsInFlight) return "Chat is already working. Wait for it to finish.";
-                const result = await this.queueChat(request, this.voiceThinking, [], { gen, signal });
+                const owned = input?.utterance === this.voiceUtterance ? input : undefined;
+                const toolkit = owned && connectorIntent(owned.text);
+                if (toolkit && owned?.handedOff) return "This spoken request was already handed off. Ask again if you want to continue.";
+                if (toolkit && owned) owned.handedOff = true;
+                const result = await this.queueChat(request, this.voiceThinking, [], { gen, signal }, toolkit);
                 return redactSecrets(result || "No result was returned.").slice(0, 8000);
               },
               onCaption: (text, role) => { if (gen === this.voiceGen) this.emit("voice.caption", { text: text.slice(0, 500), role }); },

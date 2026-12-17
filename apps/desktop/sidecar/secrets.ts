@@ -1,8 +1,6 @@
 // Secrets applied by the Electron main process (encrypted store -> `secrets.apply` over the sidecar's stdin).
-// The sidecar never stores them and never sends them anywhere: they become process.env values (so the existing
-// GEMINI_API_KEYS / GITHUB_TOKEN / ... readers work unchanged), are registered for redaction, and are reported to the UI
-// only as {configured, masked, source}. Values stored by the app override the same names from .env; clearing restores
-// whatever .env provided.
+// Only the active AiMagic session and model options may be applied. Legacy connector credentials are never applied.
+// Values stored by the app override matching names from .env; clearing restores that active setting's .env value.
 import { z } from "zod";
 import { registerSecret } from "@coatcard/core";
 
@@ -14,15 +12,7 @@ export const APP_ENV_NAMES = {
   COATCARD_MODELS: false,
   COATCARD_LIVE_MODELS: false,
   COATCARD_DECISION_MODEL: false,
-  COATCARD_MAIL_PROVIDER: false,
-  GMAIL_USER: false,
-  GMAIL_APP_PASSWORD: true,
-  GMAIL_IMAP_HOST: false,
-  GMAIL_IMAP_PORT: false,
-  GMAIL_SMTP_HOST: false,
-  GMAIL_SMTP_PORT: false,
-  GITHUB_TOKEN: true,
-  NOTION_TOKEN: true,
+
 } as const satisfies Record<string, boolean>;
 export type AppEnvName = keyof typeof APP_ENV_NAMES;
 const isName = (n: string): n is AppEnvName => Object.hasOwn(APP_ENV_NAMES, n);
