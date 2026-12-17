@@ -23,6 +23,54 @@ async function call(name: string, args: unknown, cwd: string) {
 }
 
 describe("lazy local Office skills", () => {
+  it("reopens a synthetic PDF manuscript and checks chapter content across pages without inferring depth from count", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "coatcard-office-guide-"));
+    try {
+      const unused = join(cwd, "unused-profile");
+      const card = new SkillManager({ builtinDir: OFFICE_SKILLS_DIR, home: unused, userDir: unused, env: {} }).load(cwd, "pdf");
+      expect(card.truncated).toBe(false);
+      for (const cue of ["manuscript, not just an outline", "expected output", "one-page summary", "beginning, middle, and end", "not proof of completeness", "not rendered appearance"]) {
+        expect(card.text).toContain(cue);
+      }
+      const path = "java-book-fixture.pdf";
+      const outline = ["Basics", "Classes", "Collections", "Exceptions"].flatMap((text) => [
+        { type: "heading", level: 1, text }, { type: "paragraph", text: "A short topic blurb." },
+      ]);
+      await expect(call("create_pdf", { path, studyBook: true, blocks: outline }, cwd)).rejects.toThrow(/still an outline/);
+      await expect(stat(join(cwd, path))).rejects.toMatchObject({ code: "ENOENT" });
+      const out = await call("create_pdf", { path, title: "Java practice chapters", studyBook: true, blocks: [
+        { type: "heading", level: 1, text: "Chapter 1: Compile and run" },
+        { type: "paragraph", text: "A Java compiler translates source into bytecode. Save as Hello.java; run javac Hello.java, followed by java Hello." },
+        { type: "code", text: 'public class Hello {\n  public static void main(String[] args) {\n    System.out.println("Hello");\n  }\n}' },
+        { type: "paragraph", text: "Expected output: Hello" },
+        { type: "pagebreak" },
+        { type: "heading", level: 1, text: "Chapter 2: Computing with methods" },
+        { type: "paragraph", text: "The caller receives the returned value; printing is a separate step." },
+        { type: "code", text: "static int twice(int n) { return n * 2; }" },
+        { type: "paragraph", text: "Pitfall: this snippet belongs inside a class, not in its own compilation unit." },
+        { type: "pagebreak" },
+        { type: "heading", level: 1, text: "Chapter 3: Practice and review" },
+        { type: "paragraph", text: "Exercise: implement triple and call it with 5." },
+        { type: "paragraph", text: "Answer guidance: return n * 3; print the result. Expected output: 15." },
+      ] }, cwd);
+      expect(out).toContain("Wrote 3 page(s)");
+      const readback = await call("read_document", { path }, cwd);
+      expect(readback).not.toContain("[truncated");
+      const pages = readback.split(/## Page \d+ of 3\n/);
+      expect(pages).toHaveLength(4);
+      expect(pages[1]).toContain("javac Hello.java");
+      expect(pages[1]).toContain("Expected output: Hello");
+      expect(pages[2]).toMatch(/static\s+int\s+twice\(int\s+n\)/);
+      expect(pages[2]).toContain("Pitfall:");
+      expect(pages[3]).toContain("Exercise:");
+      expect(pages[3]).toContain("Answer guidance:");
+    } finally {
+      if (!resolve(cwd).startsWith(join(resolve(tmpdir()), "coatcard-office-guide-"))) throw new Error("Unexpected fixture path");
+      for (const f of await readdir(cwd)) await unlink(join(cwd, f));
+      await rmdir(cwd);
+    }
+  });
+
   it("loads untruncated study-depth guidance and reopens the substantive parts of synthetic Java notes", async () => {
     const cwd = await mkdtemp(join(tmpdir(), "coatcard-office-guide-"));
     try {
@@ -74,6 +122,7 @@ describe("lazy local Office skills", () => {
       await expect(stat(join(cwd, path))).rejects.toMatchObject({ code: "ENOENT" });
       const created = await call(`create_${format}`, { path, ...args }, cwd);
       expect(created).toContain(path);
+      if (format === "pdf") expect(created).toContain("Wrote 1 page(s)");
       expect((await stat(join(cwd, path))).size).toBeGreaterThan(0);
       expect(await call("read_document", { path }, cwd)).toContain("Verified example");
       if (format === "pdf") expect(card.text).toContain("no OCR was performed");

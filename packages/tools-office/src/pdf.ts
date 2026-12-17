@@ -75,6 +75,7 @@ export const createPdf: Tool = {
   description:
     "Create a PDF (A4, auto-paginated, wrapped text, page numbers). blocks (in order): heading {level 1-6,text}, paragraph {text}, bullets {items}, numbered {items}, " +
     "table {rows (string[][]), header? default true} drawn as a bordered grid with wrapped cells, code {text}, pagebreak. Optional: title (large title on first page + metadata), pageNumbers (default true). " +
+    "For a book or study guide, supply real chapter content, examples, and practice at the requested depth; a write receipt only reports pages produced. Set studyBook for a technical teaching manuscript to catch outline-only input. " +
     "Limitation: only Latin-1 text renders (accents OK, smart quotes/bullets OK); CJK, emoji and other scripts become '?' - use create_docx for those.",
   risk: "write",
   schema: z.object({
@@ -82,8 +83,25 @@ export const createPdf: Tool = {
     blocks: z.array(blockSchema),
     title: z.string().optional(),
     pageNumbers: z.boolean().optional(),
+    studyBook: z.boolean().optional().describe("For a technical study book, require developed chapters and a worked code block before writing. Does not assess semantic quality."),
   }),
-  async run({ path, blocks, title, pageNumbers }, { cwd }) {
+  async run({ path, blocks, title, pageNumbers, studyBook }, { cwd }) {
+    if (studyBook) {
+      let developedChapters = 0;
+      let chapter = false, prose = false, workedCode = false;
+      for (const block of blocks as Block[]) {
+        if (block.type === "heading" && block.level === 1) {
+          if (chapter && prose) developedChapters++;
+          chapter = true;
+          prose = false;
+        } else if (chapter && block.type === "paragraph" && block.text.trim()) prose = true;
+        else if (chapter && block.type === "code" && block.text.trim()) workedCode = true;
+      }
+      if (chapter && prose) developedChapters++;
+      if (developedChapters < 2 || !workedCode) {
+        throw new Error("The study-book draft is still an outline. Add at least two chapters with explanatory text and a worked code example before writing. No PDF was written.");
+      }
+    }
     const abs = inside(cwd, path);
     const docTheme = await resolveDocTheme(cwd);
     const accentColor = rgb(...hexToRgbTuple(docTheme.colors.primary));
