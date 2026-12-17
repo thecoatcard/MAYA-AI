@@ -387,10 +387,11 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
       let buf = "";
       let eventData: string[] = [];
       let started = false;
+      let emittedOutput = false;
       let receivedDone = false;
       const acc: any[] = [];
       let reason: string | undefined;
-      let usage: any;
+      let usage: NonNullable<Message["usage"]> = {};
 
       const dispatch = () => {
         const dataStr = eventData.join("\n").trim();
@@ -405,14 +406,15 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
             code: String(chunk.code || "STREAM_ERROR"),
           });
         }
-        if (!started) {
-          req.onFirstChunk?.();
-          started = true;
-        }
+        started = true;
         reason = chunk?.candidates?.[0]?.finishReason
           ?? (chunk?.promptFeedback?.blockReason ? `BLOCKED:${chunk.promptFeedback.blockReason}` : undefined)
           ?? reason;
-        if (chunk?.usageMetadata) usage = chunk.usageMetadata;
+        if (chunk?.usageMetadata) {
+          for (const [key, value] of Object.entries(usageOf(chunk.usageMetadata) ?? {}) as Array<[keyof typeof usage, number]>) {
+            if (Number.isFinite(value) && value >= 0) usage[key] = value;
+          }
+        }
         for (const p of chunk?.candidates?.[0]?.content?.parts ?? []) {
           req.signal?.throwIfAborted();
           const last = acc[acc.length - 1];
@@ -429,8 +431,14 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
           } else {
             acc.push({ ...p });
           }
-          if (p.text && !p.thought) onDelta({ type: "text", text: p.text });
-          else if (p.text && p.thought) onDelta({ type: "thought", text: p.text });
+          if (typeof p.text === "string" && p.text.length) {
+            if (!emittedOutput) {
+              emittedOutput = true;
+              req.onFirstChunk?.();
+              req.signal?.throwIfAborted();
+            }
+            onDelta({ type: p.thought ? "thought" : "text", text: p.text });
+          }
         }
       };
 
@@ -489,7 +497,8 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
         reader.releaseLock();
       }
 
-      return partsToMessage({ role: "model", parts: acc }, reason, usage);
+      const result = partsToMessage({ role: "model", parts: acc }, reason);
+      return Object.keys(usage).length ? { ...result, usage } : result;
     },
   };
 }

@@ -20,6 +20,21 @@ describe("fallbackPool", () => {
     t = 61_000;
     expect(await text(p)).toBe("A");
   });
+  it("does not re-dispatch a lone fatal slot in the same turn", async () => {
+    const failure = Object.assign(new Error("fixture bad input"), { status: 400 });
+    const generate = vi.fn(async () => { throw failure; });
+    const pool = fallbackPool([slot("a", "a", "a", { generate })]);
+    await expect(pool.generate(req)).rejects.toBe(failure);
+    expect(generate).toHaveBeenCalledOnce();
+  });
+
+  it("reports no observed failure cause for an empty or not-yet-eligible pool", async () => {
+    await expect(fallbackPool([]).generate(req)).rejects.toMatchObject({ summary: { cause: "unknown", slots: 0 } });
+    const pool = fallbackPool([slot("a", "a", "a", err(429))], { maxWaitMs: 0 });
+    await expect(pool.generate(req)).rejects.toMatchObject({ summary: { cause: "quota" } });
+    await expect(pool.generate(req)).rejects.toMatchObject({ summary: { cause: "unknown", retryAfterMs: expect.any(Number) } });
+  });
+
   it("bad model (404): skips that model on every key", async () => {
     let calls = 0;
     const counting = { generate: async () => { calls++; throw Object.assign(new Error("not found"), { status: 404 }); } };
@@ -142,6 +157,36 @@ describe("fallbackPool.stream", () => {
       return { role: "model" as const, parts: [{ type: "text" as const, text: chunks.join("") }] };
     },
   });
+  it("ignores callbacks during the timed-out winner's abort and after its replacement", async () => {
+    vi.useFakeTimers();
+    try {
+      let late!: () => void;
+      const noisy = { ...ok("unused"), stream: vi.fn((r: GenerateRequest, delta: (d: { type: "text"; text: string }) => void) => {
+        delta({ type: "text", text: "partial" });
+        late = () => delta({ type: "text", text: "stale" });
+        r.signal?.addEventListener("abort", late, { once: true });
+        return new Promise<Message>(() => {});
+      }) };
+      const p = fallbackPool([slot("a", "a", "a", noisy), slot("b", "b", "b", ok("replacement"))], { attemptTimeoutMs: 20 });
+      const onDelta = vi.fn();
+      const pending = p.stream!(req, onDelta);
+      await vi.advanceTimersByTimeAsync(20);
+      await expect(pending).resolves.toMatchObject({ parts: [{ type: "text", text: "replacement" }] });
+      late();
+      expect(onDelta.mock.calls).toEqual([[{ type: "text", text: "partial" }], [{ type: "reset" }], [{ type: "text", text: "replacement" }]]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("records silent completion duration but not a first-token sample", async () => {
+    const message: Message = { role: "model", parts: [{ type: "call", id: "one", name: "fixture", args: {} }] };
+    const provider = { ...ok("unused"), stream: vi.fn(async (r: GenerateRequest) => { r.onFirstChunk?.(); return message; }) };
+    const pool = fallbackPool([slot("a", "a", "silent", provider)]);
+    const first = vi.fn();
+    await expect(pool.stream!({ ...req, onFirstChunk: first }, vi.fn())).resolves.toEqual(message);
+    expect(first).not.toHaveBeenCalled();
+    expect(pool.stats().models.silent).toMatchObject({ samples: 1, totalMs: expect.any(Number), ttftMs: undefined, medianTtftMs: undefined });
+  });
+
   it("restarts on next slot after deltas and signals reset", async () => {
     const ev: any[] = [];
     const p = fallbackPool([slot("a", "k1", "m", streamer(["ab", "cd"], 1)), slot("b", "k2", "m", streamer(["X", "Y"]))]);

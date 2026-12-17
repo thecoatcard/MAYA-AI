@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { aimagicModel } from "./aimagic.js";
-import { aimagicPool, aimagicPoolFromEnv } from "./pool.js";
+import { aimagicPool, aimagicPoolFromEnv, fallbackPool } from "./pool.js";
 
 const baseUrl = "https://aimagicbackend.onrender.com";
 const token = "synthetic-coatcard-session";
@@ -24,6 +24,42 @@ describe("AiMagic app-session Text Chat", () => {
     expect(result).toMatchObject({ finishReason: "STOP", parts: [{ type: "text", text: "Hello" }] });
     expect(first).toHaveBeenCalledTimes(1);
     expect(delta.mock.calls).toEqual([[{ type: "text", text: "He" }], [{ type: "text", text: "llo" }]]);
+  });
+
+  it("does not let a usage-only AiMagic frame beat a hedge with an actual answer", async () => {
+    vi.useFakeTimers();
+    try {
+      const cancel = vi.fn();
+      const metadata = new ReadableStream({ start(c) {
+        c.enqueue(new TextEncoder().encode('data: {"usageMetadata":{"promptTokenCount":10}}\n\n'));
+      }, cancel });
+      const primary = aimagicModel({ token, baseUrl, fetchImpl: vi.fn<typeof fetch>(async () => new Response(metadata)) });
+      const secondary = aimagicModel({ token, baseUrl, fetchImpl: vi.fn<typeof fetch>(async () => sse(chunk("answer", "STOP"))) });
+      const p = fallbackPool([
+        { id: "a", keyId: "a", model: "a", provider: primary },
+        { id: "b", keyId: "b", model: "b", provider: secondary },
+      ], { hedgeMs: 10 });
+      const first = vi.fn();
+      const seen = vi.fn();
+      const pending = p.stream!({ ...req, onFirstChunk: first }, seen);
+      await vi.advanceTimersByTimeAsync(10);
+      await expect(pending).resolves.toMatchObject({ parts: [{ type: "text", text: "answer" }] });
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(first).toHaveBeenCalledOnce();
+      expect(seen.mock.calls).toEqual([[{ type: "text", text: "answer" }]]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("merges sparse cumulative token snapshots, preserving explicit zero and ignoring unrecognized or invalid fields", async () => {
+    const stream = [
+      'data: {"usageMetadata":{"promptTokenCount":7,"cachedContentTokenCount":2,"other":900}}\n\n',
+      chunk("answer", "STOP"),
+      'data: {"usageMetadata":{"candidatesTokenCount":4,"promptTokenCount":8,"thoughtsTokenCount":0,"cachedContentTokenCount":-1}}\n\n',
+      'data: [DONE]\n\n',
+    ].join("");
+    const model = aimagicModel({ token, baseUrl, fetchImpl: vi.fn<typeof fetch>(async () => sse(stream)) });
+    const out = await model.stream!(req, vi.fn());
+    expect(out.usage).toEqual({ inputTokens: 8, cachedTokens: 2, outputTokens: 4, thoughtTokens: 0 });
   });
 
   it("returns at DONE despite an open source and ignores trailing text and usage in the same chunk", async () => {
