@@ -42,8 +42,6 @@ export function Composer(p: Props) {
   const [thinking, setThinking] = useState(false);
   const scope = p.draftScope ?? "default";
   const pendingVoiceSend = useRef(false);
-  const currentDraft = useRef({ scope, value: p.value, files, images: tray.items });
-  currentDraft.current = { scope, value: p.value, files, images: tray.items };
   const [stagedFiles, setStagedFiles] = useState<Record<string, Attachment[]>>({});
   const files = stagedFiles[scope] ?? [];
   const setFiles = (update: (files: Attachment[]) => Attachment[]) =>
@@ -72,6 +70,9 @@ export function Composer(p: Props) {
   const hist = useRef<HistState>(HIST_START);
   const [dropping, setDropping] = useState(false);
   const tray = useImageTray({ scope, disabledReason: p.imagesBlocked, onNotice: p.onNotice });
+  const staging = (pendingFiles[scope] ?? 0) > 0 || tray.isBusy();
+  const currentDraft = useRef({ scope, value: p.value, files, images: tray.items, staging });
+  currentDraft.current = { scope, value: p.value, files, images: tray.items, staging };
   const keysId = useId();
   const live = useRef(p);
   live.current = p;
@@ -147,7 +148,7 @@ export function Composer(p: Props) {
     const saved = currentDraft.current;
     void result.then((accepted) => {
       const latest = currentDraft.current;
-      if (accepted && latest.scope === saved.scope && latest.value === saved.value &&
+      if (accepted && latest.scope === saved.scope && latest.value === saved.value && !latest.staging &&
           latest.files.length === saved.files.length && latest.files.every((item, i) => item === saved.files[i]) &&
           latest.images.length === saved.images.length && latest.images.every((item, i) => item === saved.images[i]) && ta.current) clear();
     }).catch(() => {}).finally(() => { pendingVoiceSend.current = false; });
@@ -174,7 +175,6 @@ export function Composer(p: Props) {
     }
   };
 
-  const staging = (pendingFiles[scope] ?? 0) > 0 || tray.isBusy();
   const hasText = p.value.trim().length > 0;
   const hasPics = tray.items.some((i) => !i.error);
   const canSend = hasText || hasPics || files.length > 0;
