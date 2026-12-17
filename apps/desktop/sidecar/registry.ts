@@ -6,7 +6,7 @@ import { officeTools } from "@coatcard/tools-office";
 import { webTools } from "@coatcard/tools-web";
 import { makeAgentTools, makeCreateAgentTool, makeAskUserTool, makeDecideTool, makeExitPlanModeTool, makeMemoryTools, makeSkillTools, makeSpawnAgentTool, type GuardedWorkerPolicy } from "@coatcard/tools-agent";
 import { ragTools } from "@coatcard/rag";
-import { ARTIFACT_TOOLS, recordArtifact } from "./artifacts.js";
+import { ARTIFACT_TOOLS, readOfficeArtifactReceipt, readOfficeArtifactState, recordArtifact, type OfficeArtifactReceipt } from "./artifacts.js";
 import type { McpManager } from "@coatcard/mcp";
 import { composioTools } from "./composio.js";
 import { guardedWorkersEnabled } from "./guarded-workers.js";
@@ -18,6 +18,8 @@ export interface RegistryOptions {
   guardedWorker?: GuardedWorkerPolicy;
   /** Test seam / override for the artifact recorder. */
   record?: (cwd: string, path: string) => Promise<void>;
+  /** Receipts for actual native Office tool output, private to this agent run. */
+  onOfficeArtifact?: (receipt: OfficeArtifactReceipt) => void;
   /** Extra/replacement base tools (tests). Defaults to the full production set. */
   tools?: Tool[];
   /** Current chat session id: scopes the codebase-search "already seen" state. */
@@ -41,7 +43,14 @@ export interface RegistryOptions {
 const ragOff = (env: NodeJS.ProcessEnv) => /^(off|0|false|no)$/i.test(env.COATCARD_RAG ?? "on");
 
 /** Wrap file-producing tools so that, after a SUCCESSFUL run, the produced path lands in the artifact index. */
-export function trackArtifacts(tools: Tool[], record: (cwd: string, path: string) => Promise<void> = recordArtifact): Tool[] {
+const NATIVE_OFFICE = new Set<Tool>(officeTools);
+const OFFICE_OUTPUT_TOOLS = new Set(["create_docx", "edit_docx", "create_pdf", "merge_pdf", "create_xlsx", "edit_xlsx", "create_pptx"]);
+
+export function trackArtifacts(
+  tools: Tool[], record: (cwd: string, path: string) => Promise<void> = recordArtifact,
+  onOfficeArtifact?: (receipt: OfficeArtifactReceipt) => void,
+  nativeOffice: ReadonlySet<Tool> = NATIVE_OFFICE,
+): Tool[] {
   return tools.map((t) => {
     const key = ARTIFACT_TOOLS[t.name];
     if (!key) return t;
@@ -49,8 +58,14 @@ export function trackArtifacts(tools: Tool[], record: (cwd: string, path: string
       ...t,
       async run(args: any, ctx) {
         const reported = new Set<string>();
-        const out = await t.run(args, { ...ctx, reportArtifact: (path) => { reported.add(path); } });
         const p = args?.[key];
+        const canVerify = onOfficeArtifact && nativeOffice.has(t) && OFFICE_OUTPUT_TOOLS.has(t.name) && typeof p === "string" && p;
+        const previous = canVerify ? await readOfficeArtifactState(ctx.cwd, p) : null;
+        const out = await t.run(args, { ...ctx, reportArtifact: (path) => { reported.add(path); } });
+        if (canVerify && previous) {
+          const receipt = await readOfficeArtifactReceipt(ctx.cwd, p);
+          if (receipt && receipt.path === previous.path && receipt.fingerprint !== previous.fingerprint) onOfficeArtifact(receipt);
+        }
         if (!reported.size && typeof p === "string" && p) reported.add(p);
         for (const path of reported) await record(ctx.cwd, path); // recorder validates containment and never throws
         return out;
@@ -65,7 +80,7 @@ export function buildRegistry(o: RegistryOptions): ToolRegistry {
     ...(ragOff(o.env ?? process.env) ? [] : ragTools({ scope: o.scope })),
     ...(o.memory ? makeMemoryTools(o.memory) : []),
   ];
-  const registry = new ToolRegistry([...guardConfigDirs(trackArtifacts(base, o.record), { env: o.env }), ...(o.skills ? makeSkillTools(o.skills) : []), ...(o.agents ? makeAgentTools(o.agents) : [])]);
+  const registry = new ToolRegistry([...guardConfigDirs(trackArtifacts(base, o.record, o.onOfficeArtifact), { env: o.env }), ...(o.skills ? makeSkillTools(o.skills) : []), ...(o.agents ? makeAgentTools(o.agents) : [])]);
   if (o.agents) registry.add(makeCreateAgentTool({ agents: o.agents, modes: o.modes, tools: () => registry.list().map((t) => ({ name: t.name, risk: t.risk, description: t.description })) }));
   if (o.modes && !registry.get("exit_plan_mode")) registry.add(makeExitPlanModeTool({ modes: o.modes }));
   o.mcp?.bind(registry);

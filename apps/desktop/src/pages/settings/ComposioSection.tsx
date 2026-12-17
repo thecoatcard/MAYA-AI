@@ -2,6 +2,7 @@ import { useContext, useEffect, useId, useMemo, useRef, useState, useSyncExterna
 import { useTransport } from "../../hooks/useTransport.js";
 import { createMarketplace, groupToolkits, toolkitConnectionState, type Marketplace, type Toolkit } from "../../lib/marketplaceCache.js";
 import { MarketplaceContext } from "../../workbench/appContext.js";
+import { RpcError } from "../../transport.js";
 import { beginComposioAuthorization } from "./composioMigration.js";
 import { Group } from "./ui.js";
 
@@ -16,8 +17,8 @@ function ToolkitLogo({ slug, name, remote }: { slug: string; name: string; remot
   </span>;
 }
 
-function ToolkitGroup({ title, items, label, empty, busy, remote, onConnect, onDisconnect }: {
-  title: string; items: Toolkit[]; label: string; empty?: string; busy: boolean; remote: boolean;
+function ToolkitGroup({ title, items, label, empty, busy, remote, blocked, onConnect, onDisconnect }: {
+  title: string; items: Toolkit[]; label: string; empty?: string; busy: boolean; remote: boolean; blocked: Set<string>;
   onConnect: (slug: string) => void; onDisconnect: (slug: string) => void;
 }) {
   const heading = useId();
@@ -28,7 +29,7 @@ function ToolkitGroup({ title, items, label, empty, busy, remote, onConnect, onD
         <header className="set-conn-head">
           <ToolkitLogo slug={item.slug} name={item.name} remote={remote} />
           <div className="grow"><h5 className="set-conn-title">{item.name}</h5><span className="muted small">{label}</span></div>
-          {toolkitConnectionState(item) === "disconnected" && <button type="button" className="btn small" disabled={busy} aria-label={"Connect " + item.name} onClick={() => onConnect(item.slug)}>Connect</button>}
+          {toolkitConnectionState(item) === "disconnected" && <button type="button" className="btn small" disabled={busy || blocked.has(item.slug)} aria-label={"Connect " + item.name} onClick={() => onConnect(item.slug)}>Connect</button>}
           {toolkitConnectionState(item) === "connected" && <button type="button" className="btn small" disabled={busy} aria-label={"Disconnect " + item.name} onClick={() => onDisconnect(item.slug)}>Disconnect</button>}
         </header>
       </article>)}
@@ -40,13 +41,12 @@ export function ComposioSection() {
   const transport = useTransport();
   const sharedCache = useContext(MarketplaceContext);
   const cache = useMemo(() => sharedCache ?? createMarketplace(transport), [sharedCache, transport]);
-  const { result, draft, query, authorization, authorizationNotice, reviewed } = useSyncExternalStore(cache.subscribe, cache.getSnapshot, cache.getSnapshot);
+  const { result, draft, query, authorization, authorizationNotice, attempts, reviewed } = useSyncExternalStore(cache.subscribe, cache.getSnapshot, cache.getSnapshot);
   const [action, setAction] = useState<{ owner: Marketplace; version: number; pending: boolean; error: string } | null>(null);
-  const [handoff, setHandoff] = useState<{ owner: Marketplace; version: number; slug: string; name: string; url: string } | null>(null);
   const mounted = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const version = cache.scopeVersion();
-  const activeHandoff = handoff?.owner === cache && handoff.version === version && authorization?.slug === handoff.slug ? handoff : null;
+  const activeHandoff = attempts.find(attempt => attempt.slug === authorization?.slug);
   const currentAction = action?.owner === cache && action.version === version ? action : null;
   const actionBusy = currentAction?.pending ?? false;
   const { connected, disconnected, pending, unknown, "no-auth": noAccount } = groupToolkits(result.items);
@@ -85,14 +85,20 @@ export function ComposioSection() {
   const connect = (slug: string) => run(async (isCurrent) => {
     const target = cache.getSnapshot().result.items.find(item => item.slug === slug);
     if (!target || toolkitConnectionState(target) !== "disconnected" || cache.getSnapshot().authorization?.slug === slug) return;
-    const name = target.name;
-    await beginComposioAuthorization(transport, slug, async (url) => {
-      if (!isCurrent()) return;
-      cache.startAuthorization(slug);
-      setHandoff({ owner: cache, version: cache.scopeVersion(), slug, name, url });
-      if (window.coatcard?.openExternal) await window.coatcard.openExternal(url);
-      else window.open(url, "_blank", "noopener,noreferrer");
-    });
+    const receipt = cache.claimAuthorization(slug, target.name);
+    if (!receipt) return;
+    try {
+      await beginComposioAuthorization(transport, slug, async (url) => {
+        if (!receipt.link(url) || !isCurrent()) return;
+        // Preserve the verified link for manual opening if the browser could not be launched.
+        try {
+          if (window.coatcard?.openExternal) await window.coatcard.openExternal(url);
+          else window.open(url, "_blank", "noopener,noreferrer");
+        } catch { /* The current-scope manual link is already visible. */ }
+      });
+    } catch (error) {
+      receipt.failed(error instanceof RpcError && error.code === "not_sent");
+    }
   }, "Could not start connection.");
   const disconnect = (slug: string) => {
     const target = cache.getSnapshot().result.items.find(item => item.slug === slug);
@@ -110,7 +116,7 @@ export function ComposioSection() {
   }, "Could not update action trust.");
 
   const resultBusy = actionBusy || result.pending || !!result.error;
-  const groupProps = { busy: resultBusy, remote: !transport.mock, onConnect: (slug: string) => void connect(slug), onDisconnect: disconnect };
+  const groupProps = { busy: resultBusy, remote: !transport.mock, blocked: new Set(attempts.map(attempt => attempt.slug)), onConnect: (slug: string) => void connect(slug), onDisconnect: disconnect };
   const hasResults = result.pages > 0;
   return <Group title="Browse apps">
     <p className="set-hint">Connect an app to use it in chat. Gmail, GitHub and Notion connect here through Composio. Connected app actions require review unless you have explicitly trusted that read-only action for this session.</p>
@@ -119,11 +125,16 @@ export function ComposioSection() {
       <button className="btn small" type="submit">Search apps</button>
     </form>
     {authorization && <div className="set-hint">
-      <p role="status">Finish authorizing {activeHandoff?.name ?? authorization.slug} in your browser. {authorization.automatic ? "We’ll check for confirmation for up to five minutes." : "Then use Check connection to confirm."}</p>
-      {activeHandoff && <a href={activeHandoff.url} target="_blank" rel="noopener noreferrer">Open authorization for {activeHandoff.name}</a>}
+      <p role="status">{activeHandoff?.url ? `Finish authorizing ${activeHandoff.name} in your browser.` : `Authorization for ${activeHandoff?.name ?? authorization.slug} has not been confirmed.`} {authorization.automatic && !authorization.manualOnly ? "We’ll check for confirmation for up to five minutes." : "Then use Check connection to confirm."}</p>
+      {activeHandoff?.url && <a href={activeHandoff.url} target="_blank" rel="noopener noreferrer" onClick={event => { if (version !== cache.scopeVersion()) event.preventDefault(); }}>Open authorization for {activeHandoff.name}</a>}
       <button type="button" className="btn small" onClick={() => void cache.pollAuthorization(true)}>Check connection</button>
-      <button type="button" className="btn small ghost" onClick={() => { cache.cancelAuthorization(); setHandoff(null); }}>Stop checking</button>
+      <button type="button" className="btn small ghost" onClick={cache.cancelAuthorization}>Stop checking</button>
     </div>}
+    {attempts.filter(attempt => attempt.slug !== authorization?.slug).map(attempt => <div key={attempt.slug} className="set-hint">
+      <p role="status">{attempt.stage === "requesting" ? `Requesting authorization for ${attempt.name}.` : `Authorization for ${attempt.name} has not been confirmed.`}</p>
+      {attempt.url && <a href={attempt.url} target="_blank" rel="noopener noreferrer" onClick={event => { if (version !== cache.scopeVersion()) event.preventDefault(); }}>Open authorization for {attempt.name}</a>}
+      {attempt.stage !== "requesting" && <button type="button" className="btn small" aria-label={"Check connection for " + attempt.name} onClick={() => void cache.checkAuthorization(attempt.slug)}>Check connection for {attempt.name}</button>}
+    </div>)}
     {authorizationNotice && <p role="status" className="set-hint">{authorizationNotice}</p>}
     {currentAction?.error && <p role="alert" className="set-hint">{currentAction.error}</p>}
     {result.error && <p role={hasResults ? "status" : "alert"} className="set-hint">{hasResults ? "Showing the last results. " : ""}{result.error}</p>}

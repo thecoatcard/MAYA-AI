@@ -42,17 +42,18 @@ export function ComposioConnectCard({ request, tp, isCurrent, onContinue, onDism
       <strong>{state.stage === "connected" ? `${name} connected` : `Connect ${name} through Composio`}</strong>
       <p role="status">{state.stage === "idle" ? `${name} is not connected for this account. This request stopped before an app action ran.`
         : state.stage === "starting" ? "Requesting a secure authorization link…"
-        : state.stage === "waiting" ? `Waiting for AiMagic to confirm authorization for ${name}. Finishing in the browser does not resume this request.`
+        : state.stage === "waiting" ? `Waiting for AiMagic to confirm authorization for ${name}. ${state.url ? "Finishing in the browser does not resume this request." : "The previous authorization was not confirmed; no new link has been requested."}`
         : state.stage === "connected" ? "Connection confirmed. Continue in chat when you’re ready. Nothing has been rerun."
-        : state.stage === "timed-out" ? "Connection was not confirmed in two minutes. If you finished in your browser, check again without reopening it."
-        : state.stage === "cancelled" ? "Stopped checking. This does not cancel any authorization you completed in the browser."
-        : "Could not open a secure connection flow. Try again when you’re ready."}</p>
-      {state.stage === "waiting" && state.url && <a href={state.url} target="_blank" rel="noopener noreferrer" onClick={e => { if (!isCurrent(request)) e.preventDefault(); }}>Open {name} authorization in browser</a>}
+        : state.stage === "timed-out" ? "Connection was not confirmed in two minutes. Use Check again without starting a new authorization."
+        : state.stage === "cancelled" ? "Stopped checking. Authorization may still have started or completed."
+        : state.stage === "not-sent" ? "The authorization request was not sent. You can retry when ready."
+        : "Could not confirm whether authorization started. Check the connection before starting another authorization elsewhere."}</p>
+      {"url" in state && state.url && <a href={state.url} target="_blank" rel="noopener noreferrer" onClick={e => { if (!isCurrent(request)) e.preventDefault(); }}>Open {name} authorization in browser</a>}
       <div className="set-actions">
         {state.stage === "idle" && <button type="button" className="btn small" aria-label={`Connect ${name}`} onClick={() => void flow.start()}>Connect {name}</button>}
         {active && <button type="button" className="btn small" onClick={flow.cancel}>Stop checking</button>}
-        {(state.stage === "timed-out" || state.stage === "cancelled") && <button type="button" className="btn small" onClick={() => void flow.checkAgain()}>Check again</button>}
-        {["timed-out", "cancelled", "error"].includes(state.stage) && <button type="button" className="btn small" onClick={() => void flow.start()}>Retry authorization</button>}
+        {(state.stage === "timed-out" || state.stage === "cancelled" || state.stage === "uncertain") && <button type="button" className="btn small" onClick={() => void flow.checkAgain()}>Check again</button>}
+        {state.stage === "not-sent" && <button type="button" className="btn small" onClick={() => void flow.start()}>Retry authorization</button>}
         {state.stage === "connected" && <button type="button" className="btn small" onClick={() => { if (isCurrent(request)) onContinue(); }}>Continue in chat</button>}
         <button type="button" className="btn quiet small" onClick={() => { flow.invalidate(); onDismiss(); }}>Dismiss</button>
       </div>

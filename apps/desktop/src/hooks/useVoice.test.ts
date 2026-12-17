@@ -165,6 +165,18 @@ it.each(["no_audio", "queued"] as const)("LIVE-10 leaves the active connection h
   expect(notify.push).not.toHaveBeenCalled();
 });
 
+it("LIVE-17 displays a neutral provider advisory without disconnecting or requiring a reconnect", async () => {
+  const f = fixture();
+  harness.prepare.mockResolvedValue({ ok: true });
+  await f.render().toggleVoice();
+  f.event("voice.providerGoingAway", { message: "fixture raw provider detail" });
+  expect(notify.push).toHaveBeenCalledExactlyOnceWith({
+    tone: "info", key: "voice-provider-going-away", text: "The voice provider is preparing to end this session. Finish this turn if you can.",
+  });
+  expect(f.render().live).toBe(true);
+  expect(f.tp.call).not.toHaveBeenCalled();
+});
+
 it("LIVE-10 stops once when older/unsupported or uncertain receipt cannot finish the turn", async () => {
   const f = await activePtt();
   f.tp.request.mockResolvedValueOnce({ ok: true }); // old optimistic sidecar reply is not evidence

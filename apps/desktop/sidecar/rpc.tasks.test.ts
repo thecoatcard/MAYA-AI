@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TaskManager } from "./tasks.js";
+import { readOfficeArtifactReceipt } from "./artifacts.js";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -123,6 +124,55 @@ it("retracts only discarded stream text from the task log and its saved copy", a
       return stored.status === "done" && stored.output === final && stored.outputRevision === 4;
     } catch { return false; } });
   } finally { await s.rpc.shutdown(); }
+});
+
+describe("requested Office task outputs", () => {
+  it("marks a model-only completion unverified even when a preexisting file has the requested name", async () => {
+    const send = vi.fn(async () => "I created brief.pdf.");
+    const s = await setup(() => ({ send }));
+    try {
+      await writeFile(join(s.cwd, "brief.pdf"), "synthetic unrelated old file");
+      const { id } = await s.ok("tasks.create", { prompt: "Create brief.pdf" });
+      await s.ok("tasks.start", { id });
+      await until(() => s.rpc.tasks.runningCount() === 0);
+      expect(await s.ok("tasks.get", { id })).toMatchObject({ status: "failed",
+        officeOutput: { verified: [], missing: ["brief.pdf"] }, result: expect.stringContaining("without verifying") });
+      expect(send).toHaveBeenCalledOnce();
+    } finally { await s.rpc.shutdown(); }
+  });
+
+  it("rechecks the verified file version before accepting completion", async () => {
+    const s = await setup(h => ({ send: async () => {
+      const path = join(h.cwd, "brief.pdf");
+      await writeFile(path, "synthetic verified version");
+      h.onOfficeArtifact((await readOfficeArtifactReceipt(h.cwd, "brief.pdf"))!);
+      await writeFile(path, "synthetic externally changed version of a different length");
+      return "Mocked task reply";
+    } }));
+    try {
+      const { id } = await s.ok("tasks.create", { prompt: "Create brief.pdf" });
+      await s.ok("tasks.start", { id });
+      await until(() => s.rpc.tasks.runningCount() === 0);
+      expect(await s.ok("tasks.get", { id })).toMatchObject({ status: "failed", officeOutput: { verified: [], missing: ["brief.pdf"] } });
+    } finally { await s.rpc.shutdown(); }
+  });
+
+  it("uses only current-run matching receipts and never counts an earlier run's file", async () => {
+    let attempt = 0;
+    const s = await setup(h => ({ send: async () => {
+      const name = ++attempt === 1 ? "brief.pdf" : "other.pdf";
+      await writeFile(join(h.cwd, name), "synthetic mocked writer output");
+      h.onOfficeArtifact((await readOfficeArtifactReceipt(h.cwd, name))!);
+      return "Mocked task reply";
+    } }));
+    try {
+      const { id } = await s.ok("tasks.create", { prompt: "Create brief.pdf" });
+      const run = async () => { await s.ok("tasks.start", { id }); await until(() => s.rpc.tasks.runningCount() === 0); return s.ok("tasks.get", { id }); };
+      expect(await run()).toMatchObject({ status: "done", officeOutput: { verified: ["brief.pdf"], missing: [] } });
+      expect(await run()).toMatchObject({ status: "failed", officeOutput: { verified: [], missing: ["brief.pdf"] } });
+      expect(attempt).toBe(2);
+    } finally { await s.rpc.shutdown(); }
+  });
 });
 
 describe("background provider task failures", () => {

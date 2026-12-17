@@ -372,3 +372,24 @@ it("inline Connect uses only authorized RPCs and the Continue button never sends
     ]);
   } finally { vi.useRealTimers(); }
 });
+
+it("CA05 shows a read-only recovery action after an ambiguous authorization receipt", async () => {
+  vi.useFakeTimers();
+  try {
+    const required = { toolkit: "gmail" as const, sessionId: "inline-session", turnId: "inline-turn" };
+    const isCurrent = () => true;
+    state.request.mockRejectedValueOnce(new Error("Synthetic response lost")).mockResolvedValueOnce({ status: "connected" });
+    const render = () => mount(() => ComposioConnectCard({ request: required, tp: transport, isCurrent, onContinue() {}, onDismiss() {} }));
+    const button = (n: ReactNode, label: string) => find(n, e => e.type === "button" && (e.props["aria-label"] === label || has(e.props.children, label)));
+    button(render(), "Connect Gmail").props.onClick();
+    await flush();
+    const recovery = render();
+    expect(has(recovery, "Could not confirm whether authorization started")).toBe(true);
+    expect(all(recovery).some(e => e.type === "button" && has(e.props.children, "Retry authorization"))).toBe(false);
+    button(recovery, "Check again").props.onClick();
+    expect(has(render(), "no new link has been requested")).toBe(true);
+    await vi.advanceTimersByTimeAsync(3001);
+    expect(has(render(), "Gmail connected")).toBe(true);
+    expect(state.request.mock.calls.map(([method]) => method)).toEqual(["composio.connect", "composio.toolkit-status"]);
+  } finally { vi.useRealTimers(); }
+});

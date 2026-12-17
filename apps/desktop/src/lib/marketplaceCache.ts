@@ -17,10 +17,12 @@ export interface ReviewedAction { tool: string; version: string; trusted: boolea
 interface Result {
   items: Toolkit[]; cursor: string | null; pages: number; attempted: number | null; pending: boolean; error: string;
 }
-interface Authorization { slug: string; expires: number; automatic: boolean }
+interface AuthorizationAttempt { slug: string; name: string; stage: "requesting" | "uncertain" | "link"; url?: string }
+interface Authorization { slug: string; expires: number; automatic: boolean; manualOnly?: boolean }
 const EMPTY: Result = { items: [], cursor: null, pages: 0, attempted: null, pending: false, error: "" };
 export const MARKETPLACE_SYNC_MS = 120_000;
 const MAX_QUERIES = 8;
+const MAX_AUTHORIZATION_ATTEMPTS = 16;
 const CHAT_TOOLKITS = new Set(["gmail", "github", "notion"]);
 const WATCH_TIMEOUT_MS = 5 * 60_000;
 const WATCH_INTERVAL_MS = 15_000;
@@ -43,15 +45,16 @@ export function createMarketplace(tp: Pick<Transport, "request">, now = Date.now
   const cache = new Map<string, Result>();
   const requests = new Map<string, Promise<void>>();
   const listeners = new Set<() => void>();
+  const attempts = new Map<string, AuthorizationAttempt>();
   let draft = "", query = "", epoch = 0, catalogueRevision = 0, reviewSequence = 0;
   let authorization: Authorization | null = null, reviewed: ReviewedAction[] = [];
   let reviewedAt: number | null = null;
   let authorizationCheck: Promise<void> | null = null;
   let nextAuthorizationCheck = 0;
   let authorizationNotice = "";
-  let snapshot: { draft: string; query: string; result: Result; authorization: Authorization | null; authorizationNotice: string; reviewed: ReviewedAction[] } = { draft, query, result: EMPTY, authorization, authorizationNotice, reviewed };
+  let snapshot: { draft: string; query: string; result: Result; authorization: Authorization | null; authorizationNotice: string; attempts: AuthorizationAttempt[]; reviewed: ReviewedAction[] } = { draft, query, result: EMPTY, authorization, authorizationNotice, attempts: [...attempts.values()].map(attempt => ({ ...attempt })), reviewed };
   const publish = () => {
-    snapshot = { draft, query, result: cache.get(query) ?? EMPTY, authorization, authorizationNotice, reviewed };
+    snapshot = { draft, query, result: cache.get(query) ?? EMPTY, authorization, authorizationNotice, attempts: [...attempts.values()].map(attempt => ({ ...attempt })), reviewed };
     listeners.forEach((listener) => listener());
   };
   const remember = (key: string, value: Result) => {
@@ -63,9 +66,12 @@ export function createMarketplace(tp: Pick<Transport, "request">, now = Date.now
     }
     if (key === query || snapshot.authorization !== authorization) publish();
   };
-  const clear = (keepSearch = false) => {
+  const clear = (keepSearch = false, preserveAuthorizationGuards = false) => {
     epoch++;
     reviewSequence++;
+    if (preserveAuthorizationGuards) {
+      for (const [slug, attempt] of attempts) attempts.set(slug, { slug, name: attempt.name, stage: "uncertain" });
+    } else attempts.clear();
     cache.clear();
     requests.clear();
     authorization = null;
@@ -105,7 +111,7 @@ export function createMarketplace(tp: Pick<Transport, "request">, now = Date.now
     }).catch((e: unknown) => {
       if (!current()) return;
       const error = message(e, "Could not load connected apps.");
-      if (signedOut(error)) clear(true);
+      if (signedOut(error)) clear(true, true);
       remember(key, { ...(signedOut(error) ? EMPTY : before), attempted: now(), pending: false, error });
     }).finally(() => {
       if (requests.get(key) === request) requests.delete(key);
@@ -135,7 +141,7 @@ export function createMarketplace(tp: Pick<Transport, "request">, now = Date.now
       finishAuthorization("Could not confirm authorization before the check expired.");
       return Promise.resolve();
     }
-    if (!manual && (!waiting.automatic || now() < nextAuthorizationCheck)) return Promise.resolve();
+    if (!manual && (!waiting.automatic || waiting.manualOnly || now() < nextAuthorizationCheck)) return Promise.resolve();
     if (authorizationCheck) return authorizationCheck;
     const scope = epoch;
     const current = () => scope === epoch && authorization === waiting;
@@ -161,6 +167,7 @@ export function createMarketplace(tp: Pick<Transport, "request">, now = Date.now
           cache.set(key, { ...entry, pending: false, attempted: null, items: entry.items.map((item) =>
             item.slug === waiting.slug ? { ...item, connected: true, connectionState: "connected" } : item) });
         }
+        attempts.delete(waiting.slug);
         finishAuthorization("Connection confirmed.");
       } else if (manual) {
         authorizationNotice = "Connection is not confirmed yet. Finish in your browser, then check again.";
@@ -176,11 +183,51 @@ export function createMarketplace(tp: Pick<Transport, "request">, now = Date.now
     authorizationCheck = request;
     return request;
   }
+  function startAuthorization(slug: string, manualOnly = false) {
+    authorization = { slug, expires: now() + WATCH_TIMEOUT_MS, automatic: /^[a-z][a-z0-9_-]{0,79}$/.test(slug), ...(manualOnly && { manualOnly }) };
+    authorizationCheck = null;
+    authorizationNotice = "";
+    nextAuthorizationCheck = 0;
+    publish();
+  }
+  function claimAuthorization(slug: string, name: string) {
+    if (attempts.has(slug)) return null;
+    if (attempts.size >= MAX_AUTHORIZATION_ATTEMPTS) {
+      authorizationNotice = "Too many authorization requests are unconfirmed. Check an existing connection before starting another.";
+      publish();
+      return null;
+    }
+    const attempt: AuthorizationAttempt = { slug, name, stage: "requesting" };
+    attempts.set(slug, attempt);
+    publish();
+    const current = () => attempts.get(slug) === attempt;
+    return {
+      link(url: string): boolean {
+        if (!current()) return false;
+        attempt.stage = "link";
+        attempt.url = url;
+        startAuthorization(slug);
+        return true;
+      },
+      failed(notSent: boolean) {
+        if (!current()) return;
+        if (notSent) {
+          attempts.delete(slug);
+          authorizationNotice = "The authorization request was not sent. You can retry Connect when ready.";
+        } else {
+          attempt.stage = "uncertain";
+          authorizationNotice = "Could not confirm whether authorization started. Check the connection without requesting another link.";
+        }
+        publish();
+      },
+    };
+  }
   return {
     subscribe: (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; },
     getSnapshot: () => snapshot,
     scopeVersion: () => epoch,
     clear,
+    transportInterrupted() { clear(true, true); },
     setDraft(value: string) { draft = value; publish(); },
     search(value: string) { query = value.trim(); publish(); return update(query, "stale"); },
     refresh(force = false, maxAge?: number) {
@@ -189,12 +236,13 @@ export function createMarketplace(tp: Pick<Transport, "request">, now = Date.now
     },
     more() { return update(query, "more"); },
     refreshReviewed,
-    startAuthorization(slug: string) {
-      authorization = { slug, expires: now() + WATCH_TIMEOUT_MS, automatic: /^[a-z][a-z0-9_-]{0,79}$/.test(slug) };
-      authorizationCheck = null;
-      authorizationNotice = "";
-      nextAuthorizationCheck = 0;
-      publish();
+    claimAuthorization,
+    startAuthorization,
+    checkAuthorization(slug: string) {
+      const attempt = attempts.get(slug);
+      if (!attempt || attempt.stage === "requesting") return Promise.resolve();
+      if (authorization?.slug !== slug || now() >= authorization.expires) startAuthorization(slug, true);
+      return pollAuthorization(true);
     },
     pollAuthorization,
     cancelAuthorization() { if (authorization) finishAuthorization("Stopped checking for authorization."); },

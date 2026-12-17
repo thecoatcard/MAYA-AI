@@ -139,11 +139,12 @@ export function BackendItem() {
 import { getAuthApi, type AuthSession } from "../lib/auth.js";
 
 type AccountIndicator =
-  | { kind: "checking" | "unavailable" | "configured" | "signed-out" | "expired" | "syncing" }
-  | { kind: "verified"; quota: AuthSession["quota"] };
+  | { kind: "checking" | "unavailable" | "configured" | "signed-out" | "expired" | "superseded" | "invalid" | "syncing" }
+  | { kind: "verified"; quota: AuthSession["quota"]; checkingQuota?: boolean };
 
 function accountIndicator(session: AuthSession): AccountIndicator {
   if (session.expired) return { kind: "expired" };
+  if (session.sessionReason === "superseded" || session.sessionReason === "invalid") return { kind: session.sessionReason };
   if (session.offline || session.verification === "denied") return { kind: "unavailable" };
   if (session.verification === "unverified") return { kind: "configured" };
   if (!session.authenticated) return { kind: "signed-out" };
@@ -153,7 +154,7 @@ function accountIndicator(session: AuthSession): AccountIndicator {
     : { kind: "configured" };
 }
 
-/** Read an account-scoped quota snapshot, never a separate potentially stale quota receipt. */
+/** Publish verified identity first and bind the optional quota receipt to this exact Main session. */
 export function ModelItem() {
   const tp = useTransport();
   const wb = useWorkbench();
@@ -164,22 +165,31 @@ export function ModelItem() {
     let billing: { refreshAgain: boolean } | undefined;
     const auth = getAuthApi();
     const show = (indicator: AccountIndicator) => setSample({ transport: tp, indicator });
-    const load = async (bill?: { refreshAgain: boolean }) => {
+    const load = async (bill?: { refreshAgain: boolean }, session?: AuthSession) => {
       if (!bill) billing = undefined;
       const current = ++generation;
-      show({ kind: "checking" });
+      if (!session) show({ kind: "checking" });
+      const stillCurrent = () => alive && current === generation && !bill?.refreshAgain;
       try {
         let indicator: AccountIndicator;
         if (auth) {
-          indicator = accountIndicator(await auth.status());
+          const account = session ?? await auth.status();
+          indicator = accountIndicator(account);
+          if (indicator.kind === "verified" && account.quotaScope && !indicator.quota && stillCurrent()) {
+            show({ kind: "verified", quota: null, checkingQuota: true });
+            try {
+              const result = await auth.quota(account.quotaScope);
+              indicator = { kind: "verified", quota: result.ok ? result.quota ?? null : null };
+            } catch { indicator = { kind: "verified", quota: null }; }
+          }
         } else {
           const rows = await tp.request("connections.status");
           const a = Array.isArray(rows) ? rows.find((row) => row?.id === "aimagic") : null;
           indicator = { kind: a?.configured === true ? "configured" : a?.configured === false ? "signed-out" : "unavailable" };
         }
-        if (alive && current === generation && !bill?.refreshAgain) show(indicator);
+        if (stillCurrent()) show(indicator);
       } catch {
-        if (alive && current === generation && !bill?.refreshAgain) show({ kind: "unavailable" });
+        if (stillCurrent()) show({ kind: "unavailable" });
       }
     };
     const generationSettled = () => {
@@ -209,9 +219,7 @@ export function ModelItem() {
     });
     const offAuth = auth?.onSessionChanged((session) => {
       if (!alive) return;
-      generation++;
-      billing = undefined;
-      show(accountIndicator(session));
+      void load(undefined, session);
     });
     load();
     return () => { alive = false; off(); offAuth?.(); };
@@ -226,11 +234,14 @@ export function ModelItem() {
     unavailable: "AiMagic: unavailable",
     "signed-out": "AiMagic: sign in",
     expired: "AiMagic: session expired",
+    superseded: "AiMagic: session replaced by a newer sign-in",
+    invalid: "AiMagic: saved sign-in invalid",
     syncing: "AiMagic: syncing account",
   };
   const text = status.kind !== "verified" ? labels[status.kind]
     : known ? `AiMagic · ${quota.remaining}/${quota.limit} left`
-      : quota?.limit === null ? "AiMagic: verified, no daily limit" : "AiMagic: verified, quota unavailable";
+      : quota?.limit === null ? "AiMagic: verified, no daily limit"
+      : status.checkingQuota ? "AiMagic: verified, checking quota" : "AiMagic: verified, quota unavailable";
   const low = known && quota.limit! > 0 && quota.remaining! <= Math.max(2, Math.floor(quota.limit! * 0.1));
   return <SbButton label={`AI: ${text}. Open Settings, Plugin Marketplace`} tone={status.kind !== "verified" || low ? "warn" : undefined} onClick={() => openSettingsSection(wb, "connections")}><PlugIcon size={14} /><span className="sb-text">{text}</span></SbButton>;
 }

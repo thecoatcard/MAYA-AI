@@ -13,6 +13,8 @@ export interface AuthSession {
   plan: string | null;
   baseUrl: string;
   quota: AiMagicQuota | null;
+  quotaScope?: string;
+  sessionReason?: "expired" | "superseded" | "invalid" | "account-unavailable";
   verification?: "signed-out" | "unverified" | "denied" | "verified";
   sidecarSync?: "ready" | "pending";
   expired?: boolean;
@@ -43,7 +45,7 @@ export interface AuthApi {
   requestOtp(req: { email: string; baseUrl?: string }): Promise<{ ok: boolean; email?: string; message?: string; error?: string; code?: string; retryAt?: number }>;
   verifyOtp(req: { email: string; otp: string; referralCode?: string; baseUrl?: string }): Promise<{ ok: boolean; session?: AuthSession; message?: string; error?: string; code?: string }>;
   logout(): Promise<{ ok: boolean; session?: AuthSession; warning?: string; error?: string }>;
-  quota(): Promise<{ ok: boolean; quota?: AiMagicQuota; error?: string; code?: string }>;
+  quota(scope: string): Promise<{ ok: boolean; quota?: AiMagicQuota; error?: string; code?: string }>;
   liveStatus?(): Promise<LiveSetupStatus>;
   liveEnroll?(): Promise<{ ok: boolean; error?: string; cancelled?: boolean }>;
   livePrepare?(): Promise<{ ok: boolean; reason?: LiveSetupReason | "not-enrolled"; error?: string }>;

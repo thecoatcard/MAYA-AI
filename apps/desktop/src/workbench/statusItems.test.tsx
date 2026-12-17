@@ -49,6 +49,22 @@ beforeEach(() => {
 });
 
 describe("AiMagic toolbar account sample", () => {
+  it("shows verified identity while quota is checking and ignores a held receipt after account change", async () => {
+    const held = deferred<{ok:boolean; quota?:AuthSession["quota"]}>();
+    mock.status.mockResolvedValueOnce(snap("a@example.test", null, {quota:null, quotaScope:"scope-A"}));
+    mock.quota.mockReturnValueOnce(held.promise).mockResolvedValueOnce({ok:false});
+    const off = connect();
+    await flush();
+    expect(label()).toContain("verified, checking quota");
+    mock.session?.(snap("b@example.test", null, {quota:null, quotaScope:"scope-B"}));
+    await flush();
+    expect(label()).toContain("verified, quota unavailable");
+    held.resolve({ok:true,quota:snap("a@example.test",81).quota});
+    await flush();
+    expect(label()).not.toContain("81/100");
+    expect(mock.quota.mock.calls).toEqual([["scope-A"],["scope-B"]]);
+    off();
+  });
   it("drops late receipts across account swaps and on sign-out", async () => {
     const stale = deferred<AuthSession>();
     mock.status.mockResolvedValueOnce(snap("a@example.test", 47)).mockReturnValueOnce(stale.promise);

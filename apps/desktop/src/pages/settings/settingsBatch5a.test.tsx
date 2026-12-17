@@ -73,6 +73,30 @@ it("clears previous Marketplace action scope on a failed new search and exposes 
   expect(view).not.toContain("Load more");
 });
 
+it("CA05 Marketplace offers a status check and prevents another POST if the authorization receipt is lost", async () => {
+  vi.stubGlobal("window", { open: vi.fn(), setInterval: vi.fn(), clearInterval: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn() });
+  vi.stubGlobal("document", { visibilityState: "visible", addEventListener: vi.fn(), removeEventListener: vi.fn() });
+  h.request.mockImplementation(async (method) => {
+    if (method === "composio.toolkits") return { items: [{slug:"gmail",name:"Gmail",connected:false,isNoAuth:false,connectionState:"disconnected"}], cursor:null };
+    if (method === "composio.connect") throw new Error("synthetic lost receipt");
+    if (method === "composio.toolkit-status") return { status: "connected" };
+    return [];
+  });
+  tree(ComposioSection); h.effects.forEach(fn => fn()); await settle();
+  const group = () => find(tree(ComposioSection), n => typeof n.props?.onConnect === "function" && n.props.items?.some((app: {slug: string}) => app.slug === "gmail"));
+  group().props.onConnect("gmail");
+  await settle();
+  expect(text(ComposioSection)).toContain("Could not confirm whether authorization started");
+  expect(group().props.blocked.has("gmail")).toBe(true);
+  group().props.onConnect("gmail");
+  await settle();
+  find(tree(ComposioSection), n => n.type === "button" && n.props["aria-label"] === "Check connection for Gmail").props.onClick();
+  await settle();
+  expect(text(ComposioSection)).toContain("Connection confirmed.");
+  expect(h.request.mock.calls.filter(([method]) => method === "composio.connect")).toHaveLength(1);
+  expect(h.request.mock.calls.filter(([method]) => method === "composio.toolkit-status")).toHaveLength(1);
+});
+
 it("renders pending, unknown and no-auth without offering authorization or disconnect", async () => {
   vi.stubGlobal("window", { setInterval: vi.fn(), clearInterval: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn() });
   vi.stubGlobal("document", { visibilityState: "visible", addEventListener: vi.fn(), removeEventListener: vi.fn() });

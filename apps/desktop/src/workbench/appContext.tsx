@@ -43,7 +43,8 @@ export function AppProviders({ children }: { children: ReactNode }) {
     const off = tp.onEvent((event, data: { names?: unknown } | undefined) => {
       const accountChanged = event === "connections.changed" && Array.isArray(data?.names) &&
         data.names.some((name) => /^(?:AIMAGIC_TOKEN|AIMAGIC_EMAIL|AIMAGIC_BASE_URL)$/.test(String(name)));
-      if (accountChanged || event === "sidecar.disconnected") marketplace.clear();
+      if (accountChanged) marketplace.clear();
+      else if (event === "sidecar.disconnected") marketplace.transportInterrupted();
     });
     return () => { off(); marketplace.clear(); };
   }, [tp, marketplace]);

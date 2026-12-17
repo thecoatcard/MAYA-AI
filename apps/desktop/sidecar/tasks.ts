@@ -5,6 +5,8 @@ import { redactSecrets } from "@coatcard/tools-fs";
 import { webStepSummary } from "@coatcard/tools-web";
 import { describeError, isPermissionMode, supportRequestId, normalizeTodos, type ApprovedBy, type ImagePart, type PermissionMode, type UserError } from "@coatcard/core";
 import { atomicWriteFile, KeyedQueue } from "./fsutil.js";
+import { readOfficeArtifactReceipt, type OfficeArtifactReceipt } from "./artifacts.js";
+import { matchesOfficeOutput, requestedOfficeOutputs } from "./taskArtifacts.js";
 
 export type TaskStatus = "queued" | "running" | "waiting-input" | "done" | "failed" | "cancelled";
 export interface TaskTodo { content: string; status: "pending" | "in_progress" | "completed" }
@@ -28,6 +30,7 @@ export interface Task {
   result?: string;
   /** Required context was unavailable before inference. */
   preflight?: "images" | "mentions";
+  officeOutput?: { verified: string[]; missing: string[] };
   /** Structured user-safe failure (set when status is failed). */
   error?: UserError;
   /** true exactly while status is "waiting-input" (kept for older UIs) */
@@ -53,6 +56,7 @@ export interface TaskAgentHandlers {
   onToolEnd(name: string, args: unknown, info: { ok: boolean; ms: number; error?: string; denied?: boolean; approvedBy?: ApprovedBy }, callId?: string): void;
   onText(text: string): void;
   onUsage(): void;
+  onOfficeArtifact(receipt: OfficeArtifactReceipt): void;
   onDelta(d: { type: "text"; text: string } | { type: "thought"; text: string } | { type: "reset" }): void;
   onTodos(todos: TaskTodo[]): void;
 }
@@ -192,7 +196,7 @@ export class TaskManager {
     if (this.live.has(id) || ACTIVE.has(task.status)) throw new Error("task is already running");
     this.guardCap();
     if (task.status !== "queued") { // re-run: fresh log
-      task.steps = []; task.output = ""; task.outputRevision = (task.outputRevision ?? 0) + 1; task.todos = []; delete task.result; delete task.preflight; delete task.error; delete task.finishedAt;
+      task.steps = []; task.output = ""; task.outputRevision = (task.outputRevision ?? 0) + 1; task.todos = []; delete task.result; delete task.preflight; delete task.officeOutput; delete task.error; delete task.finishedAt;
     }
     task.status = "running";
     task.startedAt = new Date().toISOString();
@@ -283,6 +287,8 @@ export class TaskManager {
     this.o.activity?.("task", `Task started: ${task.title}`, "running");
     const cwd = this.cwd;
     let confirmedOutput = task.output;
+    const expectedOffice = requestedOfficeOutputs(task.prompt);
+    const officeReceipts = new Map<string, OfficeArtifactReceipt>();
     const stepOf = (callId: string) => task.steps.find((s) => s.id === callId);
     (async () => {
       try {
@@ -320,6 +326,11 @@ export class TaskManager {
             confirmedOutput = task.output;
           },
           onUsage: () => { if (this.admitted.has(state)) hasModelReply = true; },
+          onOfficeArtifact: (receipt) => {
+            if (current() && this.admitted.has(state) && expectedOffice.some(expectation => matchesOfficeOutput(expectation, receipt.path))) {
+              officeReceipts.set(receipt.path, receipt);
+            }
+          },
           onDelta: (d) => {
             if (!current()) return;
             if (d.type === "text") this.appendOutput(task, state, d.text);
@@ -363,6 +374,21 @@ export class TaskManager {
           if (hasModelReply) notifyGeneration?.();
         }
         if (!current()) return;
+        if (expectedOffice.length) {
+          const candidates = await Promise.all([...officeReceipts.values()].map(async receipt => {
+            const latest = await readOfficeArtifactReceipt(cwd, receipt.path);
+            return latest?.fingerprint === receipt.fingerprint ? receipt.path : undefined;
+          }));
+          if (!current()) return;
+          const verified = candidates.filter((path): path is string => path !== undefined);
+          const missing = expectedOffice.filter(expectation => !verified.some(path => matchesOfficeOutput(expectation, path)))
+            .map(expectation => expectation.path ?? expectation.extension.toUpperCase());
+          task.officeOutput = { verified: verified.map(path => redactSecrets(path)), missing: missing.map(path => redactSecrets(path)) };
+          if (missing.length) {
+            task.result = "The task ended without verifying all requested files. Review the recorded work and files before deciding what to do next. Nothing was restarted.";
+            return this.finish(task, state, "failed");
+          }
+        }
         task.result = redactSecrets(out || "(no output)").slice(0, TASK_LIMITS.result);
         this.finish(task, state, "done");
       } catch (e) {

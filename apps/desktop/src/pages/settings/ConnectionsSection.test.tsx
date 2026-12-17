@@ -145,7 +145,7 @@ it("keeps OTP scope pinned, handles thrown operations and provides one-time-code
 });
 
 it("marks last-known quota stale and scopes connection test outcomes to the current session", async () => {
-  fixture.status.mockResolvedValue({...signedIn,quota:{plan:"free",used_today:0,limit:10,remaining:10,reset_in_seconds:0}});
+  fixture.status.mockResolvedValue({...signedIn,quotaScope:"scope-A",quota:{plan:"free",used_today:0,limit:10,remaining:10,reset_in_seconds:0}});
   fixture.quota.mockRejectedValue(new Error("offline"));
   fixture.request.mockResolvedValueOnce({ok:false,code:"TIMEOUT",message:"not displayed"});
   await mount();
@@ -157,6 +157,27 @@ it("marks last-known quota stale and scopes connection test outcomes to the curr
   fixture.event?.({...signedIn,email:"other@example.test"});
   expect(render()).not.toContain("Showing last known quota");
   expect(render()).not.toContain("Connection timed out");
+});
+
+it("shows quota checking without blocking a verified account and drops a previous account's late quota", async () => {
+  let finish!: (value:unknown)=>void;
+  fixture.status.mockResolvedValue({...signedIn,quotaScope:"scope-A"});
+  fixture.quota.mockReturnValueOnce(new Promise(done=>{finish=done;})).mockResolvedValueOnce({ok:false});
+  await mount();
+  node(n=>n.type==="button" && n.props.className==="btn quiet small").onClick();
+  expect(render()).toContain("Checking quota.");
+  expect(render()).toContain("fixture@example.test");
+  fixture.event?.({...signedIn,email:"other@example.test",quotaScope:"scope-B"});
+  render();
+  node(n=>n.type==="button" && n.props.className==="btn quiet small").onClick();
+  await settle();
+  expect(render()).toContain("Quota unavailable.");
+  finish({ok:true,quota:{plan:"previous-fixture-plan",used_today:3,limit:10,remaining:7,reset_in_seconds:0}});
+  await settle();
+  const result = render();
+  expect(result).toContain("other@example.test");
+  expect(result).not.toContain("previous-fixture-plan");
+  expect(fixture.quota.mock.calls).toEqual([["scope-A"],["scope-B"]]);
 });
 it("discards old voice state after account change and shows safe storage guidance", async () => {
   let complete!: (value: unknown)=>void;
@@ -219,6 +240,7 @@ it("always shows the standalone setup status even without Marketplace or connect
   const signedOut = render(LiveVoiceSection);
   expect(signedOut).toContain("Sign in to AiMagic before enabling Live Voice");
   expect(signedOut).not.toContain(">Enable Live Voice<");
+  expect(signedOut).toMatch(/<button[^>]*disabled[^>]*>Check Live Voice setup/);
   expect(fixture.liveEnroll).not.toHaveBeenCalled();
 });
 
@@ -235,6 +257,7 @@ it("keeps setup visible without allowing enrollment after an offline session che
   const markup=await mount(LiveVoiceSection);
   expect(markup).toContain("Your AiMagic session could not be verified");
   expect(markup).toContain("Retry session status");
+  expect(markup).toMatch(/<button[^>]*disabled[^>]*>Check Live Voice setup/);
   expect(markup).not.toContain(">Enable Live Voice<");
   expect(fixture.liveEnroll).not.toHaveBeenCalled();
 });

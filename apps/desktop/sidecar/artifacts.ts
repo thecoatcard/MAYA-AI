@@ -37,6 +37,28 @@ async function relIfInside(cwd: string, p: string): Promise<{ rel: string; st: S
   } catch { return null; }
 }
 
+export interface OfficeArtifactReceipt { path: string; fingerprint: string }
+
+/** Metadata only. A missing target is distinct from an unreadable or unverified path. */
+export async function readOfficeArtifactState(cwd: string, path: string): Promise<{ path: string; fingerprint: string | null; size: number } | null> {
+  try {
+    const real = await resolveInside(cwd, path);
+    const rel = relative(realpathSync.native(cwd), real);
+    if (!rel || rel.startsWith("..") || rel.split(sep).some(s => SKIP_DIRS.has(s)) ||
+        ![".docx", ".pdf", ".xlsx", ".pptx"].includes(extname(rel).toLowerCase())) return null;
+    const st = await stat(real).catch((e: NodeJS.ErrnoException) => { if (e.code === "ENOENT") return null; throw e; });
+    if (!st) return { path: posix(rel), fingerprint: null, size: 0 };
+    if (!st.isFile()) return null;
+    const { dev, ino, size, mtimeMs, ctimeMs } = st;
+    return { path: posix(rel), fingerprint: [dev, ino, size, mtimeMs, ctimeMs].join(":"), size };
+  } catch { return null; }
+}
+
+export async function readOfficeArtifactReceipt(cwd: string, path: string): Promise<OfficeArtifactReceipt | null> {
+  const state = await readOfficeArtifactState(cwd, path);
+  return state?.fingerprint && state.size > 0 ? { path: state.path, fingerprint: state.fingerprint } : null;
+}
+
 interface IndexFile { items: { path: string; at: string }[] }
 async function readIndex(cwd: string): Promise<IndexFile> {
   try {

@@ -5,6 +5,12 @@ import { SpinnerIcon } from "./Icons.js";
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const RESEND_SECONDS = 60;
 const REMOTE_LOGOUT_WARNING_MS = 15_000;
+const SESSION_HELP = {
+  expired: "Your AiMagic session expired. Sign in again.",
+  superseded: "A newer AiMagic sign-in replaced this session. Sign in again to use this device.",
+  invalid: "The saved AiMagic sign-in is no longer valid. Sign in again.",
+  "account-unavailable": "AiMagic denied access for the saved account. Check your account access before trying again.",
+};
 // Renderer-only scope; never use the account token as a cache key.
 export const MarketplaceIdentity = createContext<string | null>(null);
 
@@ -45,8 +51,10 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
         setStep("email");
         setOtp("");
         setError(null);
-      } else if (s.expired) {
-        setError("Your session ended. Sign in again to continue.");
+      } else if (s.sessionReason || s.expired || s.verification === "denied") {
+        setStep("email");
+        setOtp("");
+        setError(null);
       }
     });
     return () => { alive = false; authGeneration.current++; clearTimeout(warningTimer); offRemote?.(); off(); };
@@ -96,6 +104,8 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
     const scope = JSON.stringify([session.baseUrl, session.email?.trim().toLowerCase() ?? null]);
     return <MarketplaceIdentity.Provider key={scope} value={scope}>{children}</MarketplaceIdentity.Provider>;
   }
+  const sessionHelp = session.sessionReason ? SESSION_HELP[session.sessionReason]
+    : session.expired ? SESSION_HELP.expired : session.verification === "denied" ? SESSION_HELP["account-unavailable"] : null;
 
   const sendOtp = async (e?: FormEvent) => {
     e?.preventDefault();
@@ -258,13 +268,13 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
         )}
 
         {logoutNotice}
-        {(error || session.verification === "denied") && (
+        {(error || sessionHelp) && (
           <p role="alert" style={{
             margin: "14px 0 0", padding: "8px 10px", borderRadius: 8,
             background: "color-mix(in srgb, var(--bad) 12%, transparent)", border: "1px solid color-mix(in srgb, var(--bad) 30%, transparent)",
             color: "var(--bad)", fontSize: 12.5,
           }}>
-            {error || "AiMagic denied access for the saved account."}
+            {error || sessionHelp}
           </p>
         )}
       </main>

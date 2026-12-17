@@ -269,6 +269,42 @@ describe("AiMagic app-session Text Chat", () => {
     await expect(model.stream!(req, vi.fn())).resolves.toMatchObject({usage:{outputTokens:0}});
   });
 
+  it("TX18 retains only a safe request ID when non-stream model attempts are exhausted", async () => {
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ code:"NO_KEYS", error:"fixture busy", request_id:"req-one-shot" }, {status:503}))
+      .mockResolvedValueOnce(Response.json({ code:"NO_KEYS", error:"fixture busy", request_id:"private invalid text" }, {status:503}));
+    const pool = aimagicPool({ token, baseUrl, fetchImpl, models:["fixture-a","fixture-b"] }, { maxWaitMs:0 });
+    await expect(pool.generate(req)).rejects.toMatchObject({code:"MODELS_UNAVAILABLE", requestId:"req-one-shot"});
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("TX17 treats a typed backend input rejection as one safe non-replayable result", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({
+      code:"REQUEST_REJECTED_UPSTREAM", error:"internal fixture explanation", request_id:"req-provider-400",
+    }, {status:400}));
+    const model = aimagicPool({ token, baseUrl, fetchImpl, models:["fixture-a","fixture-b"] }, {});
+    await expect(model.generate(req)).rejects.toMatchObject({
+      status:400, code:"REQUEST_REJECTED_UPSTREAM", message:"The model provider rejected the request.", requestId:"req-provider-400",
+    });
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
+  it("TX16 never hedges two independently charged legacy gateway requests", async () => {
+    vi.useFakeTimers();
+    try {
+      let resolve!: (response: Response) => void;
+      const fetchImpl = vi.fn<typeof fetch>().mockImplementationOnce(() => new Promise(done => { resolve = done; }))
+        .mockResolvedValue(sse(chunk("unexpected hedge", "STOP")));
+      const pool = aimagicPool({ token, baseUrl, fetchImpl, models: ["fixture-a", "fixture-b"] }, { hedgeMs: 10 });
+      const pending = pool.stream!(req, vi.fn());
+      await vi.advanceTimersByTimeAsync(100);
+      expect(fetchImpl).toHaveBeenCalledOnce();
+      resolve(sse(chunk("first request", "STOP")));
+      await expect(pending).resolves.toMatchObject({parts:[{type:"text", text:"first request"}]});
+      expect(pool.stats().hedgesStarted).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
   it("TX05 rejects usage-only DONE without starting a second model request", async () => {
     const first = vi.fn<typeof fetch>(async () => sse('data: {"usageMetadata":{"promptTokenCount":7}}\n\ndata: [DONE]\n\n'));
     const second = vi.fn<typeof fetch>(async () => sse(chunk("should not be requested", "STOP")));

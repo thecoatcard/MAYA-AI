@@ -311,6 +311,7 @@ export function TaskDetail({ t, store, inbox, mode, onClose, inspector = false }
   const plans = planHistory.filter((p) => p.status === "pending");
   const qs = active ? inbox.questions.filter((q) => q.req.taskId === t.id && q.status === "pending") : [];
   const waiting = perms.length + plans.length + qs.length;
+  const needsOfficeReview = Boolean(t.officeOutput?.missing.length);
   const blurb = modeBlurb(t.mode ?? mode);
   return (
     <aside className="card task-detail" aria-label={`Task details: ${t.title}`}>
@@ -319,7 +320,7 @@ export function TaskDetail({ t, store, inbox, mode, onClose, inspector = false }
           <h2 className="td-title">{t.title}</h2>
           <div className="muted small"><Elapsed t={t} />{t.finishedAt ? ` · finished ${timeAgo(t.finishedAt)}` : ""}</div>
         </div>
-        <StatusChip s={taskDisplayStatus(t, waiting)} />
+        {needsOfficeReview ? <Tag tone="warn" icon={<AlertIcon size={14} />}>Needs review</Tag> : <StatusChip s={taskDisplayStatus(t, waiting)} />}
         <TaskModeControl t={t} store={store} />
         <button type="button" className="icon-btn sm" aria-label="Close details" title="Close" onClick={onClose}><CloseIcon size={16} /></button>
       </header>
@@ -357,7 +358,7 @@ export function TaskDetail({ t, store, inbox, mode, onClose, inspector = false }
 
       {(d?.output || active) && (
         <section>
-          <h4>{active ? "Live output" : "Output"}</h4>
+          <h4>{active ? "Live output" : needsOfficeReview ? "Unverified model output" : "Output"}</h4>
           <span className="sr-only" role="status" aria-live="polite">{d?.output ? (active ? "Task output is available and may still be updating." : "Recorded task output is available.") : ""}</span>
           <div ref={out} className="td-output" tabIndex={0} role="log" aria-live="off" aria-label="Task output"
             onScroll={(e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24; }}>
@@ -366,6 +367,13 @@ export function TaskDetail({ t, store, inbox, mode, onClose, inspector = false }
         </section>
       )}
 
+      {t.officeOutput && <section aria-label="File verification">
+        {t.officeOutput.verified.length > 0 && <><h4>Files verified in this run</h4>
+          <ul>{t.officeOutput.verified.slice(0, 20).map((path, i) => <li key={i}>{path}</li>)}</ul></>}
+        {needsOfficeReview && <><h4>Requested files not verified</h4>
+          <ul>{t.officeOutput.missing.slice(0, 20).map((path, i) => <li key={i}>{path}</li>)}</ul></>}
+        {Math.max(t.officeOutput.verified.length, t.officeOutput.missing.length) > 20 && <p>Showing the first 20 files in each list.</p>}
+      </section>}
       {t.error ? <section aria-label="Task failure"><ErrorCard error={t.error} /></section>
         : t.result ? <section><h4>{t.preflight ? "Fix task context before running" : t.status === "failed" ? "Failure details" : t.status === "cancelled" ? "Recorded result" : "Result"}</h4><div className="td-result">{t.preflight ? <p role="status">{t.result}</p> : <Markdown text={t.result} />}</div></section>
         : isFinished(t.status) ? <p className="muted small">{t.status === "done" ? "The task finished without a written result." : t.status === "failed" ? "The task failed. Check the recorded steps above." : "The task was cancelled."}</p> : null}

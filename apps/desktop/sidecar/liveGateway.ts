@@ -141,7 +141,7 @@ export async function startCoatcardLive(o: LiveGatewayOptions): Promise<VoiceSes
       send(Buffer.byteLength(data) <= maxMessage ? data :
         JSON.stringify({ ...frame, response: { error: "Result too large. See desktop chat." } }));
     }
-    let helloSent = false, ready = false, closed = false, hasAudio = false, warnedDraining = false, limitAnnounced = false;
+    let helloSent = false, ready = false, closed = false, hasAudio = false, warnedDraining = false, warnedProviderGoAway = false, limitAnnounced = false;
     let closing: ReturnType<typeof setTimeout> | undefined;
     let audioEndFailure: Extract<VoiceAudioEndReceipt, { ok: false }> | undefined;
     let turnText = "", turnTextTruncated = false, hasOutputTranscript = false;
@@ -265,6 +265,13 @@ export async function startCoatcardLive(o: LiveGatewayOptions): Promise<VoiceSes
         resolve(connection);
         const deadline = typeof frame.expires_at === "string" ? Date.parse(frame.expires_at) : NaN;
         if (Number.isFinite(deadline)) o.events.onSessionDeadline?.(new Date(deadline).toISOString());
+        return;
+      }
+      if (frame?.type === "warning" && frame.code === "PROVIDER_GOING_AWAY") {
+        if (ready && !closing && !warnedProviderGoAway) {
+          warnedProviderGoAway = true;
+          o.events.onProviderGoingAway?.();
+        }
         return;
       }
       if (frame?.type === "warning" && frame.code === "DRAINING") {

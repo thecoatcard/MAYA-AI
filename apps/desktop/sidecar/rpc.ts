@@ -64,6 +64,7 @@ export interface VoiceEventsLike {
   onToolStatus?(name: string, status: "run" | "denied" | "error" | "done"): void;
   onReconnect?(i: { from: string; to: string; reason: string }): void;
   onDraining?(): void;
+  onProviderGoingAway?(): void;
   onAuthExpiring?(info: { expiresAt: string; graceMs: number }): void;
   onSessionDeadline?(expiresAt: string): void;
   onClose(reason: string, code?: import("../shared/liveAvailability.js").LiveCloseCause): void;
@@ -129,6 +130,7 @@ export interface TaskAgentHandlers {
   onToolEnd: TaskManagerHandlers["onToolEnd"];
   onText: TaskManagerHandlers["onText"];
   onUsage: TaskManagerHandlers["onUsage"];
+  onOfficeArtifact: TaskManagerHandlers["onOfficeArtifact"];
   onDelta: TaskManagerHandlers["onDelta"];
   onTodos(todos: TaskTodo[]): void;
   /** Live bash output chunks for a tool call (forwarded as `tool.output`). */
@@ -482,7 +484,7 @@ export class Rpc {
       this.tasks.noteMode(h.taskId, mode);
       if (prev === "plan" && reason === "user") this.plans.cancel("task", h.taskId); // leaving plan mode drops the pending plan card
     });
-    const handlers = { modes: ctl, ask: this.askFor("task", h.taskId), askUser: this.questions.asker("task", { taskId: h.taskId }), showPreview: (p: unknown) => this.emit("tool.preview", { taskId: h.taskId, ...previewField(p) }), reviewPlan, cwd: h.cwd, taskId: h.taskId, onTool: h.onTool, onToolStart: h.onToolStart, onToolEnd: h.onToolEnd, onText: h.onText, onUsage: h.onUsage, onDelta: h.onDelta, onTodos: h.onTodos, onOutput: (c: { stream: "stdout" | "stderr"; text: string }, id?: string) => { if (id) this.emit("tool.output", { taskId: h.taskId, id, stream: c.stream, text: c.text }); }, onAgentStep: (s: ChildStepLike) => this.emit("agent.step", agentStepEvent(s, { taskId: h.taskId })) };
+    const handlers = { modes: ctl, ask: this.askFor("task", h.taskId), askUser: this.questions.asker("task", { taskId: h.taskId }), showPreview: (p: unknown) => this.emit("tool.preview", { taskId: h.taskId, ...previewField(p) }), reviewPlan, cwd: h.cwd, taskId: h.taskId, onTool: h.onTool, onToolStart: h.onToolStart, onToolEnd: h.onToolEnd, onText: h.onText, onUsage: h.onUsage, onOfficeArtifact: h.onOfficeArtifact, onDelta: h.onDelta, onTodos: h.onTodos, onOutput: (c: { stream: "stdout" | "stderr"; text: string }, id?: string) => { if (id) this.emit("tool.output", { taskId: h.taskId, id, stream: c.stream, text: c.text }); }, onAgentStep: (s: ChildStepLike) => this.emit("agent.step", agentStepEvent(s, { taskId: h.taskId })) };
     if (this.deps.makeTaskAgent) return this.deps.makeTaskAgent(handlers);
     return this.deps.makeAgent({ ...handlers, onThought: () => {}, thinking: () => false });
   }
@@ -1294,6 +1296,7 @@ export class Rpc {
                 this.activity.push("voice", "Voice reconnected", "reconnect");
               },
               onDraining: () => { if (gen === this.voiceGen && this.voice) this.emit("voice.draining", {}); },
+              onProviderGoingAway: () => { if (gen === this.voiceGen && this.voice) this.emit("voice.providerGoingAway", {}); },
               onAuthExpiring: (info) => { if (gen === this.voiceGen && this.voice) this.emit("voice.authExpiring", info); },
               onSessionDeadline: (expiresAt) => { if (gen === this.voiceGen) this.emit("voice.sessionDeadline", { expiresAt }); },
               onClose: (reason, code) => {

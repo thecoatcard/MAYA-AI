@@ -13,6 +13,7 @@ export interface Task {
   createdAt?: number; startedAt?: number; finishedAt?: number;
   todos: Todo[]; result?: string; preflight?: "images" | "mentions"; error?: UiError; waitingForUser?: boolean; stepCount?: number; outputLength?: number;
   outputRevision?: number;
+  officeOutput?: { verified: string[]; missing: string[] };
   /** This task's own permission mode (older backends do not send it). */
   mode?: Mode;
   /** Pictures sent with the prompt (references; fetch with attachments.get). */
@@ -48,6 +49,10 @@ export function normalizeTask(d: any): Task | null {
     result: typeof d.result === "string" ? d.result : undefined,
     preflight: status === "failed" && (d.preflight === "images" || d.preflight === "mentions") ? d.preflight : undefined,
     error,
+    officeOutput: d.officeOutput && Array.isArray(d.officeOutput.verified) && Array.isArray(d.officeOutput.missing) ? {
+      verified: d.officeOutput.verified.filter((v: unknown) => typeof v === "string" && v.length <= 1024),
+      missing: d.officeOutput.missing.filter((v: unknown) => typeof v === "string" && v.length <= 1024),
+    } : undefined,
     waitingForUser: d.waitingForUser === true || status === "waiting-input",
     stepCount: typeof d.stepCount === "number" ? d.stepCount : Array.isArray(d.steps) ? d.steps.length : undefined,
     outputLength: typeof d.outputLength === "number" ? d.outputLength : typeof d.output === "string" ? d.output.length : undefined,

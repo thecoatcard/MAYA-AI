@@ -132,6 +132,8 @@ function AiMagicCard({ d, modelDraft, voiceOnly = false }: { d: Data; modelDraft
   const [retryAt, setRetryAt] = useState(0);
   const [statusState, setStatusState] = useState<"loading" | "ready" | "failed">("loading");
   const [quotaStale, setQuotaStale] = useState(false);
+  const [quotaChecking, setQuotaChecking] = useState(false);
+  const quotaRequest = useRef(0);
   const authRevision = useRef(0);
   const scope = useRef("");
   const [testEpoch, setTestEpoch] = useState(0);
@@ -191,13 +193,14 @@ function AiMagicCard({ d, modelDraft, voiceOnly = false }: { d: Data; modelDraft
   };
 
   const acceptSession = useCallback((s: AuthSession) => {
-    const nextScope = s.authenticated ? JSON.stringify([s.baseUrl, s.email]) : "";
+    const nextScope = s.authenticated ? JSON.stringify([s.baseUrl, s.email, s.quotaScope ?? null]) : "";
     const same = scope.current === nextScope;
     scope.current = nextScope;
     setSession(s);
     setStatusState("ready");
     if (s.quota || !nextScope || !same) setQuota(s.quota);
     setQuotaStale(s.authenticated && !s.quota);
+    setQuotaChecking(false);
     if (s.email) setEmail((value) => value || s.email || "");
   }, []);
 
@@ -280,19 +283,27 @@ function AiMagicCard({ d, modelDraft, voiceOnly = false }: { d: Data; modelDraft
     } finally { setAuthBusy(false); }
   };
 
-  const refreshQuota = async () => {
-    if (!auth || authBusy) return;
-    setAuthBusy(true); setAuthMsg(null);
+  const quotaKey = !voiceOnly && statusState === "ready" && session?.authenticated && session.sidecarSync !== "pending" ? session.quotaScope : undefined;
+  const refreshQuota = useCallback(async () => {
+    if (!auth || !quotaKey) return;
+    const request = ++quotaRequest.current;
     const gen = authRevision.current;
+    const current = () => request === quotaRequest.current && gen === authRevision.current;
+    setQuotaChecking(true);
     try {
-      const r = await auth.quota();
-      if (gen !== authRevision.current) return;
+      const r = await auth.quota(quotaKey);
+      if (!current()) return;
       if (r.ok && r.quota) { setQuota(r.quota); setQuotaStale(false); }
-      else { setQuotaStale(true); if (r.error) setAuthMsg({ tone: "error", text: r.error }); }
+      else setQuotaStale(true);
     } catch {
-      if (gen === authRevision.current) setQuotaStale(true);
-    } finally { setAuthBusy(false); }
-  };
+      if (current()) setQuotaStale(true);
+    } finally { if (current()) setQuotaChecking(false); }
+  }, [auth, quotaKey]);
+
+  useEffect(() => {
+    void refreshQuota();
+    return () => { quotaRequest.current++; };
+  }, [refreshQuota, session]);
 
   const saveModels = async (e: FormEvent) => {
     e.preventDefault();
@@ -351,7 +362,7 @@ function AiMagicCard({ d, modelDraft, voiceOnly = false }: { d: Data; modelDraft
             : !voiceSetup.available ? "Live Voice is unavailable. Text Chat is still available."
             : voiceSetup.enrolled ? "Live Voice is enrolled on this device." : "AiMagic Live is available. Enable it once for this account on this device; server settings alone do not enroll it."}</span>}
           {typeof auth?.liveStatus === "function" && (!voiceSetup || !voiceSetup.available) && (
-            <button type="button" className="btn small" disabled={authBusy || voicePending === voiceScope} onClick={() => void refreshVoiceSetup()}>Check Live Voice setup</button>
+            <button type="button" className="btn small" disabled={!voiceScope || authBusy || voicePending === voiceScope} onClick={() => void refreshVoiceSetup()}>Check Live Voice setup</button>
           )}
           {voiceScope && voiceMessage?.key === voiceScope && <Banner tone={voiceMessage.ok ? "info" : "error"}>{voiceMessage.text}</Banner>}
           </section>
@@ -363,12 +374,13 @@ function AiMagicCard({ d, modelDraft, voiceOnly = false }: { d: Data; modelDraft
               {quota?.plan && <> · <code className="md-code">{quota.plan}</code> plan</>}
             </span>
             {auth && (
-              <button type="button" className="btn quiet small" disabled={authBusy} onClick={() => void refreshQuota()}>
+              <button type="button" className="btn quiet small" disabled={authBusy || quotaChecking || !quotaKey} onClick={() => void refreshQuota()}>
                 <RefreshIcon size={13} /> Refresh quota
               </button>
             )}
           </div>
-          {quotaStale && <p role="status">{quota ? "Showing last known quota. Refresh quota to retry." : "Quota unavailable. Refresh quota to retry."}</p>}
+          {quotaChecking ? <p role="status">{quota ? "Checking quota. Showing last known quota." : "Checking quota."}</p>
+            : quotaStale && <p role="status">{quota ? "Showing last known quota. Refresh quota to retry." : "Quota unavailable."}</p>}
           {quota && (
             <div style={{ display: "grid", gap: 5 }}>
               <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, opacity: 0.85 }}>

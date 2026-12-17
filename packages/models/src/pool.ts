@@ -323,7 +323,7 @@ function createFallbackPool(slots: Slot[], o: PoolOptions, gatewayAccount: boole
       sink?.onFail();
       redactError(e);
       if (req.signal?.aborted) throw e;
-      if (sink) lastRequestId = supportRequestId((e as { requestId?: unknown } | null)?.requestId) ?? lastRequestId;
+      lastRequestId = supportRequestId((e as { requestId?: unknown } | null)?.requestId) ?? lastRequestId;
       // A malformed turn is terminal. A new inference could repeat actions already completed in this turn.
       if (isMalformedFunctionCall(e) || isAiMagicInputRejection(e) || (e instanceof AiMagicError && e.code === "EMPTY_STREAM_OUTPUT")) throw e;
       const gate = gatewayAccount ? aiMagicAccountGate(e) : undefined;
@@ -410,7 +410,9 @@ function createFallbackPool(slots: Slot[], o: PoolOptions, gatewayAccount: boole
       try {
         start(primary, false);
         let hedgeFired: Promise<"hedge"> | undefined;
-        const delay = hedgeDelay(primary.model);
+        // Legacy AiMagic admission charges independent requests and has no idempotent hedge receipt.
+        // Keep non-gateway hedges unchanged, but never launch a second gateway request in parallel.
+        const delay = gatewayAccount ? 0 : hedgeDelay(primary.model);
         if (delay > 0) hedgeFired = new Promise((res) => { hedgeTimer = hasTimer(setTimeout(() => res("hedge"), delay)); });
         let hedgeDone = !hedgeFired;
         for (;;) {

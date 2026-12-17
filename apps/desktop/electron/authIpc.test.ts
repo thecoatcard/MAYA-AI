@@ -49,8 +49,8 @@ describe("Electron auth gateway policy", () => {
     expect(fetch).not.toHaveBeenCalled();
     expect(await call("auth_request_otp", { email: "fixture@example.test" })).toMatchObject({ ok: true });
     expect(await call("auth_verify_otp", { email: "fixture@example.test", otp: "123456" })).toMatchObject({ ok: true, session: { authenticated: true, email: "fixture@example.test" } });
-    expect(fetch.mock.calls.map(([url]) => url)).toEqual(["/auth/capabilities", "/auth/login", "/auth/verify", "/v1/users/me", "/v1/quota"].map(route => origin + route));
-    expect(fetch.mock.calls.map(([, options]) => new Headers(options.headers).get("authorization"))).toEqual([null, null, null, "Bearer vault-verified-session", "Bearer vault-verified-session"]);
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual(["/auth/capabilities", "/auth/login", "/auth/verify", "/v1/users/me"].map(route => origin + route));
+    expect(fetch.mock.calls.map(([, options]) => new Headers(options.headers).get("authorization"))).toEqual([null, null, null, "Bearer vault-verified-session"]);
     expect(store.set).toHaveBeenCalledWith("aimagic", { token: "vault-verified-session", email: "fixture@example.test", baseUrl: origin });
   });
   it("does not send email or OTP to an unapproved origin", async () => {
@@ -88,12 +88,9 @@ describe("legacy AiMagic session contracts", () => {
     let rejectProfile!: (error: Error) => void;
     const oldProfile = new Promise<Response>((resolve, reject) => { resolveProfile = resolve; rejectProfile = reject; });
     const fetch = vi.fn().mockResolvedValueOnce(oldProfile)
-      .mockResolvedValueOnce(Response.json({ plan: "premium", used_today: 100, limit: 300, remaining: 200, reset_in_seconds: 20 }))
       .mockResolvedValueOnce(Response.json({ token: "new-fixture-token" }))
-      .mockResolvedValueOnce(Response.json({ email: "new@example.test" }))
-      .mockResolvedValueOnce(Response.json({ plan: "free", used_today: 0, limit: 10, remaining: 10, reset_in_seconds: 20 }))
-      .mockResolvedValueOnce(Response.json({ email: "new@example.test" }))
-      .mockResolvedValueOnce(Response.json({ plan: "free", used_today: 0, limit: 10, remaining: 10, reset_in_seconds: 20 }));
+      .mockResolvedValueOnce(Response.json({ email: "new@example.test", plan: "free" }))
+      .mockResolvedValueOnce(Response.json({ email: "new@example.test", plan: "free" }));
     vi.stubGlobal("fetch", fetch);
     const { call, notifySession } = setup({ AIMAGIC_TOKEN: "old-fixture-token", AIMAGIC_EMAIL: "old@example.test" });
     const old = call("auth_status");
@@ -107,11 +104,13 @@ describe("legacy AiMagic session contracts", () => {
 
   it("discards successful quota data from the previous token after sign-out", async () => {
     let resolveQuota!: (value: Response) => void;
-    const fetch = vi.fn().mockImplementationOnce(() => new Promise<Response>(resolve => { resolveQuota = resolve; }))
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({email:"old@example.test"}))
+      .mockImplementationOnce(() => new Promise<Response>(resolve => { resolveQuota = resolve; }))
       .mockResolvedValueOnce(Response.json({ message: "Logged out" }));
     vi.stubGlobal("fetch", fetch);
     const { call } = setup({ AIMAGIC_TOKEN: "old-fixture-token" });
-    const old = call("auth_quota");
+    const session = await call("auth_status") as {quotaScope:string};
+    const old = call("auth_quota", session.quotaScope);
     expect(await call("auth_logout")).toMatchObject({ ok: true });
     resolveQuota(Response.json({ plan: "premium", remaining: 900 }));
     expect(await old).toMatchObject({ ok: false, code: "STALE_SESSION" });
@@ -132,6 +131,24 @@ describe("legacy AiMagic session contracts", () => {
     expect(store.set).not.toHaveBeenCalled();
   });
 
+  it("opens with verified profile before held quota and never treats quota 401 as an auth decision", async () => {
+    let finishQuota!: (value:Response) => void;
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({email:"a@example.test"}))
+      .mockImplementationOnce(() => new Promise<Response>(resolve => {finishQuota=resolve;}))
+      .mockResolvedValueOnce(Response.json({email:"a@example.test"}));
+    vi.stubGlobal("fetch",fetch);
+    const {call,store,notifySession} = setup({AIMAGIC_TOKEN:"fixture-token",AIMAGIC_EMAIL:"a@example.test"});
+    const session = await call("auth_status") as {quotaScope:string};
+    expect(session).toMatchObject({authenticated:true,quota:null,quotaScope:expect.any(String)});
+    expect(fetch.mock.calls.map(([url])=>url)).toEqual([origin + "/v1/users/me"]);
+    const pending = call("auth_quota",session.quotaScope);
+    await expect(call("auth_status")).resolves.toMatchObject({authenticated:true,email:"a@example.test"});
+    finishQuota(Response.json({code:"UNAUTHORIZED",error:"token_expired"},{status:401}));
+    await expect(pending).resolves.toMatchObject({ok:false,code:"QUOTA_UNAVAILABLE"});
+    expect(store.set).not.toHaveBeenCalled();
+    expect(notifySession).not.toHaveBeenCalled();
+  });
+
   it("reports OTP session verification unavailable without erasing the issued saved bearer", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(Response.json({ token: "new-fixture-token" }))
       .mockResolvedValueOnce(Response.json({}, { status: 503 })).mockResolvedValueOnce(Response.json({}, { status: 503 })));
@@ -142,16 +159,26 @@ describe("legacy AiMagic session contracts", () => {
     expect(store.set).toHaveBeenCalledOnce();
     expect(notifySession).not.toHaveBeenCalled();
   });
-  it("uses the profile and quota routes and expires a rejected active session", async () => {
-    const fetch = vi.fn().mockResolvedValueOnce(Response.json({ email: "fixture@example.test" }))
-      .mockResolvedValueOnce(Response.json({ code: "UNAUTHORIZED" }, { status: 401 }));
+  it.each([
+    ["token_expired","expired",true,true],
+    ["session_superseded","superseded",false,true],
+    ["invalid_token","invalid",false,true],
+    ["account_unavailable","account-unavailable",false,false],
+    ["unknown",undefined,false,false],
+  ])("separates the exact denied profile reason %s from expiry", async (error, reason, expired, clears) => {
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({ error, code: "UNAUTHORIZED" }, { status: 401 }));
     vi.stubGlobal("fetch", fetch);
     const { call, store, apply, notifySession } = setup({ AIMAGIC_TOKEN: "fixture-token" });
-    expect(await call("auth_status")).toMatchObject({ authenticated: false, expired: true });
-    expect(fetch.mock.calls.map(([url]) => url)).toEqual([origin + "/v1/users/me", origin + "/v1/quota"]);
-    expect(store.set).toHaveBeenCalledWith("aimagic", { token: null });
-    expect(apply).toHaveBeenCalledOnce();
-    expect(notifySession).toHaveBeenCalledWith(expect.objectContaining({ expired: true, authenticated: false }));
+    const result = await call("auth_status") as {expired?:boolean;sessionReason?:string};
+    expect(result).toMatchObject({ authenticated: false });
+    expect(result.sessionReason).toBe(reason);
+    expect(result.expired === true).toBe(expired);
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([origin + "/v1/users/me"]);
+    if (clears) {
+      expect(store.set).toHaveBeenCalledWith("aimagic", { token: null });
+      expect(apply).toHaveBeenCalledOnce();
+      expect(notifySession).toHaveBeenCalledWith(expect.objectContaining({ sessionReason:reason, authenticated:false }));
+    } else expect(store.set).not.toHaveBeenCalled();
   });
 
   it.each([403, 503, 0])("DS24 does not promote a retained token after check failure %i", async (status) => {
@@ -196,7 +223,7 @@ describe("legacy AiMagic session contracts", () => {
 
   it("does not report OTP success when the new session is rejected even if quota is offline", async () => {
     const fetch = vi.fn().mockResolvedValueOnce(Response.json({ token: "new-fixture-token" }))
-      .mockResolvedValueOnce(Response.json({ code: "UNAUTHORIZED" }, { status: 401 }))
+      .mockResolvedValueOnce(Response.json({ code: "UNAUTHORIZED", error:"token_expired" }, { status: 401 }))
       .mockRejectedValueOnce(new Error("fixture quota offline"));
     vi.stubGlobal("fetch", fetch);
     const { call, notifySession } = setup();
@@ -209,17 +236,22 @@ describe("legacy AiMagic session contracts", () => {
 
   it("preserves fresh sign-in when old quota returns 401", async () => {
     let finishOld!: (response: Response) => void;
-    const fetch = vi.fn().mockImplementationOnce(() => new Promise<Response>(resolve => { finishOld = resolve; }))
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({email:"old@example.test"}))
+      .mockImplementationOnce(() => new Promise<Response>(resolve => { finishOld = resolve; }))
       .mockResolvedValueOnce(Response.json({ token: "new-fixture-token" }))
       .mockResolvedValueOnce(Response.json({ email: "new@example.test" }))
       .mockResolvedValueOnce(Response.json({ plan: "free" }));
     vi.stubGlobal("fetch", fetch);
     const { call, store, notifySession } = setup({ AIMAGIC_TOKEN: "old-fixture-token" });
-    const old = call("auth_quota");
+    const session = await call("auth_status") as {quotaScope:string};
+    const old = call("auth_quota",session.quotaScope);
     await issueLegacy(call, "new@example.test");
     expect(await call("auth_verify_otp", { email: "new@example.test", otp: "123456" })).toMatchObject({ ok: true });
     finishOld(Response.json({ code: "UNAUTHORIZED" }, { status: 401 }));
     expect(await old).toMatchObject({ code: "STALE_SESSION" });
+    const before = fetch.mock.calls.length;
+    expect(await call("auth_quota", session.quotaScope)).toMatchObject({ code: "STALE_SESSION" });
+    expect(fetch).toHaveBeenCalledTimes(before);
     expect(store.set).toHaveBeenCalledTimes(1);
     expect(notifySession).toHaveBeenCalledTimes(1);
   });
@@ -262,11 +294,12 @@ describe("5B auth status and code delivery", () => {
     vi.stubGlobal("fetch", vi.fn(async (url) => url.endsWith("/me")
       ? Response.json({ email: form.email }) : new Response("<html>fixture</html>")));
     const { call, store } = setup({ AIMAGIC_TOKEN: "synthetic-token" });
-    expect(await call("auth_status")).toMatchObject({ authenticated: true, quota: null });
-    expect(await call("auth_quota")).toMatchObject({ ok: false, code: "QUOTA_UNAVAILABLE" });
+    const session = await call("auth_status") as {quotaScope:string};
+    expect(session).toMatchObject({ authenticated: true, quota: null });
+    expect(await call("auth_quota",session.quotaScope)).toMatchObject({ ok: false, code: "QUOTA_UNAVAILABLE" });
     expect(store.set).not.toHaveBeenCalled();
     vi.stubGlobal("fetch", vi.fn(async () => Response.json(zero)));
-    expect(await call("auth_quota")).toMatchObject({ ok: true, quota: zero });
+    expect(await call("auth_quota",session.quotaScope)).toMatchObject({ ok: true, quota: zero });
   });
   it("does not request or verify an OTP without available secure storage", async () => {
     const fetch = vi.fn();
@@ -320,7 +353,7 @@ describe("LA12 negotiated OTP scope", () => {
     expect(await call("auth_request_otp", {email})).toMatchObject({ok:true,email});
     expect(await call("auth_verify_otp", {email:email.toLowerCase(),otp})).toMatchObject({ok:true,session:{authenticated:true}});
     expect(fetch.mock.calls.map(([url])=>url)).toEqual(
-      ["/auth/capabilities","/auth/login","/auth/verify","/v1/users/me","/v1/quota"].map(path=>origin+path)
+      ["/auth/capabilities","/auth/login","/auth/verify","/v1/users/me"].map(path=>origin+path)
     );
     expect(fetch.mock.calls[0][1]).toMatchObject({method:"GET",redirect:"error"});
     expect(parseBody(fetch.mock.calls[0][1])).toEqual({});

@@ -94,7 +94,7 @@ async function parseErrorResponse(res: Response, streamHeaderId?: string, genera
   const requestId = generation ? supportRequestId(rawId) : rawId;
   // Use only known structural evidence; Fastify/provider error text can contain submitted fields.
   if (generation && (res.status === 400 || res.status === 413) && code !== MALFORMED_FUNCTION_CALL) {
-    if (res.status === 400 && code === "400") return generationRejection("REQUEST_REJECTED_UPSTREAM", requestId);
+    if (res.status === 400 && (code === "400" || code === "REQUEST_REJECTED_UPSTREAM")) return generationRejection("REQUEST_REJECTED_UPSTREAM", requestId);
     if (res.status === 413 || code === "FST_ERR_CTP_BODY_TOO_LARGE") return generationRejection("REQUEST_TOO_LARGE", requestId);
     if (code === "INVALID_MODEL") return new AiMagicError("The selected model is not supported.", { status: 400, code, requestId });
     if (code === "FST_ERR_VALIDATION" && typeof body?.message === "string") {

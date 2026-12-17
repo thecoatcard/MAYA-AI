@@ -98,14 +98,14 @@ const deps: Deps = {
       onTodos,
     });
   },
-  makeTaskAgent({ taskId, ask, askUser, showPreview, reviewPlan, cwd, modes, onTool, onToolStart, onToolEnd, onText, onUsage, onDelta, onTodos, onOutput, onAgentStep }) {
+  makeTaskAgent({ taskId, ask, askUser, showPreview, reviewPlan, cwd, modes, onTool, onToolStart, onToolEnd, onText, onUsage, onOfficeArtifact, onDelta, onTodos, onOutput, onAgentStep }) {
     const model = geminiPoolFromEnv();
     const guardedWorker = guardedWorkersEnabled(process.env) ? nativeGuardedWorker(workspace, cwd) : undefined;
     const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd });
     const taskSystem = systemFor(cwd, modes, `${TASK_HINT}\n${TRACKING_HINT}`);
     return new Agent({
       model,
-      tools: buildRegistry({ cwd, model, permissions, scope: () => `task-${taskId}`, modes, memory: userMemory, skills, agents, mcp, onAgentStep, guardedWorker }),
+      tools: buildRegistry({ cwd, model, permissions, scope: () => `task-${taskId}`, modes, memory: userMemory, skills, agents, mcp, onAgentStep, onOfficeArtifact, guardedWorker }),
       permissions,
       // Rebuilt per model call (like chat) so memory and the mode note stay current while the task runs.
       get system() { return taskSystem(); },

@@ -59,3 +59,26 @@ it("shows only the sanitized unconfirmed remote logout notice for a bounded time
   cleanups.forEach(cleanup=>{if(typeof cleanup==="function") cleanup();});
   expect(fake.dropRemote).toHaveBeenCalledOnce();
 });
+
+it("opens the workspace after profile verification with no quota result", async () => {
+  fake.status.mockResolvedValue({...signedIn,quotaScope:"mock-bound-key"});
+  expect(render()).toContain("Restoring AiMagic session");
+  const cleanups=fake.effects.map(f=>f());
+  await settle();
+  expect(render()).toContain("Workspace ready");
+  cleanups.forEach(cleanup=>{if(typeof cleanup==="function") cleanup();});
+});
+
+it.each([
+  ["superseded","A newer AiMagic sign-in replaced this session"],
+  ["expired","Your AiMagic session expired"],
+  ["account-unavailable","Check your account access"],
+])("renders truthful initial recovery for %s", async (reason,copy) => {
+  fake.status.mockResolvedValue({...signedOut,sessionReason:reason});
+  render();
+  const cleanups=fake.effects.map(f=>f());
+  await settle();
+  expect(render()).toContain(copy);
+  expect(render()).not.toContain("Workspace ready");
+  cleanups.forEach(cleanup=>{if(typeof cleanup==="function") cleanup();});
+});

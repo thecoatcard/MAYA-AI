@@ -186,4 +186,53 @@ describe("Marketplace cache", () => {
     expect(request).toHaveBeenLastCalledWith("composio.toolkits", { search: "slack" }, 10_000);
     expect(store.getSnapshot().authorizationNotice).toBe("Connection confirmed.");
   });
+  it("CA05 reserves before dispatch and preserves ambiguity through cancel and timeout, without another POST", async () => {
+    const { store, request, expire } = setup();
+    const first = store.claimAuthorization("slack", "Slack")!;
+    expect(store.claimAuthorization("slack", "Slack")).toBeNull();
+    expect(store.getSnapshot().attempts[0]).toMatchObject({ slug: "slack", stage: "requesting" });
+    first.failed(false);
+    expect(store.getSnapshot().attempts[0]).toMatchObject({ stage: "uncertain" });
+    request.mockResolvedValueOnce(page([]));
+    await store.checkAuthorization("slack");
+    store.cancelAuthorization();
+    expire(400_000);
+    expect(store.claimAuthorization("slack", "Slack")).toBeNull();
+    expect(store.getSnapshot().attempts[0]?.stage).toBe("uncertain");
+    expect(request).toHaveBeenCalledExactlyOnceWith("composio.toolkits", { search: "slack" }, 10_000);
+  });
+
+  it("CA05 permits a new attempt only after a pre-send refusal or scope reset and never revives old links", async () => {
+    const { store } = setup();
+    store.claimAuthorization("github", "GitHub")!.failed(true);
+    const second = store.claimAuthorization("github", "GitHub")!;
+    store.clear();
+    expect(second.link("https://fixture.test/old")).toBe(false);
+    second.failed(false);
+    expect(store.getSnapshot().attempts).toEqual([]);
+    expect(store.claimAuthorization("github", "GitHub")).not.toBeNull();
+  });
+
+  it("CA05 keeps a verified link through stop and only accepts positive exact confirmation on manual recovery", async () => {
+    const { store, request } = setup();
+    const url = "https://fixture.test/authorization";
+    store.claimAuthorization("gmail", "Gmail")!.link(url);
+    store.cancelAuthorization();
+    expect(store.getSnapshot().attempts[0]?.url).toBe(url);
+    expect(store.claimAuthorization("gmail", "Gmail")).toBeNull();
+    request.mockResolvedValueOnce({ status: "connected" });
+    await store.checkAuthorization("gmail");
+    expect(store.getSnapshot().attempts).toEqual([]);
+    expect(store.getSnapshot().authorizationNotice).toBe("Connection confirmed.");
+    expect(request).toHaveBeenCalledExactlyOnceWith("composio.toolkit-status", { toolkit: "gmail" }, 10_000);
+  });
+
+  it("CA05 keeps the no-replay guard through a local service interruption and ignores the old receipt", () => {
+    const { store } = setup();
+    const first = store.claimAuthorization("github", "GitHub")!;
+    store.transportInterrupted();
+    expect(first.link("https://fixture.test/late")).toBe(false);
+    expect(store.getSnapshot().attempts).toEqual([{ slug: "github", name: "GitHub", stage: "uncertain" }]);
+    expect(store.claimAuthorization("github", "GitHub")).toBeNull();
+  });
 });

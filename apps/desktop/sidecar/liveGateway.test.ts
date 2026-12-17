@@ -22,7 +22,7 @@ const setup = () => {
   const ws = new SocketFixture();
   const socket = vi.fn(() => ws);
   const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json(ticket, { status: 201 }));
-  const events = { onAudio: vi.fn(), onText: vi.fn(), onClose: vi.fn(), onInterrupted: vi.fn(), onAuthExpiring: vi.fn(), onSessionDeadline: vi.fn(), onCaption: vi.fn(), onTurnComplete: vi.fn(), onDraining: vi.fn() };
+  const events = { onAudio: vi.fn(), onText: vi.fn(), onClose: vi.fn(), onInterrupted: vi.fn(), onAuthExpiring: vi.fn(), onSessionDeadline: vi.fn(), onCaption: vi.fn(), onTurnComplete: vi.fn(), onDraining: vi.fn(), onProviderGoingAway: vi.fn() };
   const cancel = new AbortController();
   return { ws, socket, fetch, events, cancel, args: { identity, fetch, socket, events, signal: cancel.signal } };
 };
@@ -147,6 +147,19 @@ describe("Coatcard native Live client", () => {
     f.ws.dispatchEvent(Object.assign(new Event("close"), { code: 1000, wasClean: true }));
     expect(f.events.onClose).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(copy), cause);
     expect(JSON.stringify(f.events.onClose.mock.calls)).not.toContain("untrusted diagnostic fixture");
+  });
+
+  it("LIVE-17 presents provider warning once and keeps gateway drain and terminal failure distinct", async () => {
+    const f = await openedTextFixture();
+    f.frame({ type: "warning", code: "PROVIDER_GOING_AWAY", message: "fixture raw detail" });
+    f.frame({ type: "warning", code: "PROVIDER_GOING_AWAY" });
+    expect(f.events.onProviderGoingAway).toHaveBeenCalledExactlyOnceWith();
+    expect(f.events.onDraining).not.toHaveBeenCalled();
+    expect(f.ws.close).not.toHaveBeenCalled();
+    f.ws.frame(new Uint8Array([1, 2]).buffer);
+    expect(f.events.onAudio).toHaveBeenCalledOnce();
+    f.frame({ type: "closing", code: "UPSTREAM_FAILED" });
+    expect(f.events.onClose).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("stopped responding"), "upstream_failed");
   });
 
   it("LIVE-10 distinguishes empty from locally queued audio-end without duplicating the marker", async () => {

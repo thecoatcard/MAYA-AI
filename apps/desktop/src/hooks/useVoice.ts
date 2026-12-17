@@ -105,6 +105,7 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
     else if (ev === "voice.transcript") { setCaption(null); if (tp.mock && d.role !== "user") sim.current.speakUntil = performance.now() + 2400; onT.current(d.role === "user" ? "user" : "model", String(d.text ?? "")); }
     else if (ev === "voice.turnComplete") { setCaption(null); if (!audio.hasPlayback) setStatus("listening"); }
     else if (ev === "voice.interrupted") { setCaption(null); audio.flush(); setStatus("listening"); }
+    else if (ev === "voice.providerGoingAway") notify.push({ tone: "info", key: "voice-provider-going-away", text: "The voice provider is preparing to end this session. Finish this turn if you can." });
     else if (ev === "voice.draining") notify.push({ tone: "info", key: "voice-draining", text: "AiMagic Live is preparing to restart. Finish this turn if you can." });
     else if (ev === "voice.sessionDeadline") {
       clearTimeout(deadlineWarning.current);

@@ -56,7 +56,7 @@ contextBridge.exposeInMainWorld("coatcard", {
     requestOtp: (req) => ipcRenderer.invoke("auth_request_otp", req),
     verifyOtp: (req) => ipcRenderer.invoke("auth_verify_otp", req),
     logout: () => ipcRenderer.invoke("auth_logout"),
-    quota: () => ipcRenderer.invoke("auth_quota"),
+    quota: (scope) => ipcRenderer.invoke("auth_quota", scope),
     liveStatus: () => ipcRenderer.invoke("auth_live_status"),
     liveEnroll: () => ipcRenderer.invoke("auth_live_enroll"),
     livePrepare: () => ipcRenderer.invoke("auth_live_prepare"),

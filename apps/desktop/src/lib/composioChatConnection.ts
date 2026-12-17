@@ -1,6 +1,8 @@
+import { RpcError } from "../transport.js";
+
 export type ConnectAttempt =
-  | { stage: "idle" | "starting" | "connected" | "cancelled" | "timed-out" | "error" }
-  | { stage: "waiting"; url?: string };
+  | { stage: "idle" | "starting" | "connected" | "not-sent" }
+  | { stage: "waiting" | "cancelled" | "timed-out" | "uncertain"; url?: string };
 
 export const COMPOSIO_WATCH_MS = 120_000;
 export const COMPOSIO_POLL_MS = 3_000;
@@ -44,55 +46,82 @@ export function composioAuthorizationUrl(input: unknown): string {
   return url.href;
 }
 
-/** One explicitly started attempt at a time. This never approves or executes a connected-app action. */
+/** One account/turn/toolkit owner. Restarting checks never reauthorizes or duplicates an outstanding read. */
 export function createComposioWatch(adapter: ConnectAdapter, publish: (state: ConnectAttempt) => void, limits = { watchMs: COMPOSIO_WATCH_MS, pollMs: COMPOSIO_POLL_MS }) {
   let generation = 0;
   let deadline: ReturnType<typeof setTimeout> | undefined;
   let scheduled: ReturnType<typeof setTimeout> | undefined;
-  let active = false;
-  let started = false;
-  const invalidate = () => {
+  let active = false, attempted = false, canAuthorize = true;
+  let knownLink: string | undefined;
+  let inFlightStatus: ReturnType<ConnectAdapter["status"]> | undefined;
+  const pause = () => {
     generation++;
     active = false;
     clearTimeout(deadline);
     clearTimeout(scheduled);
   };
-  const finish = (stage: "connected" | "timed-out" | "cancelled" | "error") => {
-    invalidate();
-    publish({ stage });
+  const view = (stage: "waiting" | "cancelled" | "timed-out" | "uncertain"): ConnectAttempt =>
+    ({ stage, ...(knownLink ? { url: knownLink } : {}) });
+  const finish = (state: ConnectAttempt) => {
+    pause();
+    publish(state);
+  };
+  const readStatus = () => {
+    if (inFlightStatus) return inFlightStatus;
+    const pending = Promise.resolve().then(() => adapter.status()).finally(() => {
+      if (inFlightStatus === pending) inFlightStatus = undefined;
+    });
+    inFlightStatus = pending;
+    return pending;
   };
   const run = async (authorize: boolean) => {
-    if (active || (!authorize && !started)) return;
-    started = true;
+    if (active || (authorize ? !canAuthorize : !attempted)) return;
     active = true;
     const attempt = ++generation;
     const current = () => active && generation === attempt;
-    deadline = setTimeout(() => { if (current()) finish("timed-out"); }, limits.watchMs);
-    publish({ stage: authorize ? "starting" : "waiting" });
-    try {
-      if (authorize) {
+    deadline = setTimeout(() => { if (current()) finish(view("timed-out")); }, limits.watchMs);
+    if (authorize) {
+      attempted = true;
+      canAuthorize = false;
+      publish({ stage: "starting" });
+      try {
         const url = composioAuthorizationUrl(await adapter.authorize());
         if (!current()) return;
-        publish({ stage: "waiting", url });
-        // A blocked browser launch is recoverable with the manual HTTPS link. Do not retry opening it.
+        knownLink = url;
+        publish(view("waiting"));
+        // A blocked browser launch keeps the known link available for an explicit reopen.
         try { void Promise.resolve(adapter.open(url)).catch(() => {}); } catch { /* manual link remains usable */ }
+      } catch (error) {
+        if (!current()) return;
+        if (error instanceof RpcError && error.code === "not_sent") {
+          canAuthorize = true;
+          finish({ stage: "not-sent" });
+        } else {
+          finish(view("uncertain"));
+        }
+        return;
       }
-      const poll = async () => {
-        if (!current()) return;
-        let state: Awaited<ReturnType<ConnectAdapter["status"]>> = "unknown";
-        try { state = await adapter.status(); } catch { /* an unavailable check is not evidence of success */ }
-        if (!current()) return;
-        if (state === "connected") { finish("connected"); return; }
-        scheduled = setTimeout(() => void poll(), limits.pollMs);
-      };
-      scheduled = setTimeout(() => void poll(), limits.pollMs);
-    } catch {
-      if (current()) finish("error");
+    } else {
+      publish(view("waiting"));
     }
+    const poll = async () => {
+      if (!current()) return;
+      let state: Awaited<ReturnType<ConnectAdapter["status"]>> = "unknown";
+      try { state = await readStatus(); } catch { /* an unavailable check is not evidence of success */ }
+      if (!current()) return;
+      if (state === "connected") {
+        knownLink = undefined;
+        canAuthorize = false;
+        finish({ stage: "connected" });
+        return;
+      }
+      scheduled = setTimeout(() => void poll(), limits.pollMs);
+    };
+    scheduled = setTimeout(() => void poll(), limits.pollMs);
   };
   return {
-    invalidate,
-    cancel: () => { if (active) finish("cancelled"); },
+    invalidate: () => { knownLink = undefined; pause(); },
+    cancel: () => { if (active) finish(view("cancelled")); },
     start: () => run(true),
     checkAgain: () => run(false),
   };
