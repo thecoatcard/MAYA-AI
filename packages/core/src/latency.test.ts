@@ -79,6 +79,17 @@ describe("parallel read tools", () => {
 });
 
 describe("history size", () => {
+  it("stamps new display messages, preserves legacy unknown time and omits timestamps from model input", async () => {
+    const seen: GenerateRequest[] = [];
+    const a = mk(script([done], seen), []);
+    a.history.push({ role: "user", parts: [{ type: "text", text: "legacy" }] });
+    const earliest = Date.now();
+    await a.send("new fixture");
+    expect(a.history[0]).not.toHaveProperty("createdAt");
+    expect(a.history[1].createdAt).toBeGreaterThanOrEqual(earliest);
+    expect(a.history[2].createdAt).toBeGreaterThanOrEqual(a.history[1].createdAt!);
+    expect(seen[0].messages.every((m) => !("createdAt" in m))).toBe(true);
+  });
   it("truncates huge tool output (head+tail) once, but the same call repeated returns more", async () => {
     const big = "A".repeat(10_000) + "MIDDLE" + "B".repeat(30_000);
     const r = tool("read", "read", async () => big);
@@ -135,7 +146,7 @@ describe("thinking budget and fast path", () => {
     expect(seen[0].tools).toEqual([]);
     expect(seen[0].tools.length).toBe(0);
     await a.send("list the files"); // real task: full tools
-    expect(seen[1].tools.map((t) => t.name)).toEqual(["r", "todo_write"]);
+    expect(seen[1].tools.map((t) => t.name)).toEqual(["r", "todo_read", "todo_write"]);
     await a.send("thanks"); // history now contains tool calls: keep tools
     expect(seen.at(-1)!.tools.length).toBeGreaterThan(0);
     expect(isSmallTalk("hello", [])).toBe(true);
@@ -163,7 +174,7 @@ describe("cache-stable prefix", () => {
     await a.send("second question");
     expect(seen[1].system).toBe(seen[0].system);
     expect(JSON.stringify(seen[1].tools)).toBe(JSON.stringify(seen[0].tools));
-    expect(seen[1].tools.map((t) => t.name)).toEqual(["a", "b", "todo_write"]);
+    expect(seen[1].tools.map((t) => t.name)).toEqual(["a", "b", "todo_read", "todo_write"]);
   });
 
   it("system prompt: stable part first, dynamic content last, no timestamps, shared style block", () => {

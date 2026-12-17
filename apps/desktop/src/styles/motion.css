@@ -9,14 +9,16 @@
 .send:hover:not(:disabled) { transform: none; }
 
 /* Off / Reduced (Settings > Motion): no decorative loops, no travelling transitions */
-html[data-motion="reduced"] *, html[data-motion="reduced"] *::before, html[data-motion="reduced"] *::after,
-html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="off"] *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; scroll-behavior: auto !important; }
-html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="off"] *::after { transition: none !important; }
-html[data-motion="reduced"] .spin, html[data-motion="off"] .spin { animation: spin var(--spinner-slow) linear infinite !important; }
-html[data-motion="reduced"] .skeleton-lines i, html[data-motion="off"] .skeleton-lines i { animation: none; }
+html:is([data-motion="reduced"], [data-motion="off"]) *,
+html:is([data-motion="reduced"], [data-motion="off"]) *::before,
+html:is([data-motion="reduced"], [data-motion="off"]) *::after {
+  animation: none !important;
+  transition: none !important;
+  scroll-behavior: auto !important;
+}
 
-/* Theme switch: cross-fade colour tokens for a moment (class added/removed by themeFade) */
-html.theme-fade *, html.theme-fade *::before, html.theme-fade *::after { transition: background-color var(--theme-fade, 350ms) ease, color var(--theme-fade, 350ms) ease, border-color var(--theme-fade, 350ms) ease, fill var(--theme-fade, 350ms) ease, stroke var(--theme-fade, 350ms) ease, box-shadow var(--theme-fade, 350ms) ease !important; }
+/* Full-only theme cross-fade; choosing a quieter mode clears any in-progress fade. */
+html.theme-fade[data-motion="full"] *, html.theme-fade[data-motion="full"] *::before, html.theme-fade[data-motion="full"] *::after { transition: background-color var(--theme-fade, 350ms) ease, color var(--theme-fade, 350ms) ease, border-color var(--theme-fade, 350ms) ease, fill var(--theme-fade, 350ms) ease, stroke var(--theme-fade, 350ms) ease, box-shadow var(--theme-fade, 350ms) ease !important; }
 
 /* ---------- Depth: ambient wash, glass, hairline gradient borders ---------- */
 /* .editor background lives in workbench.css */

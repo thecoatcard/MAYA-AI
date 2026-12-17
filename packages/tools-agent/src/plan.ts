@@ -26,6 +26,7 @@ export function makeExitPlanModeTool(deps: { modes: ModeController }): Tool<Exit
       if (!ctx.reviewPlan) throw new Error("Nobody can review a plan here (headless). Present the plan in your reply in chat and ask the user to confirm before changing anything.");
       const r = await ctx.reviewPlan(plan);
       const feedback = typeof r?.feedback === "string" ? r.feedback.trim().slice(0, 2000) : "";
+      if (r?.interrupted) return `Plan review ${r.interrupted === "expired" ? "timed out" : "was cancelled"}. The plan was not approved. Do not act on it or change modes yourself; report where review stopped.`;
       switch (r?.decision) {
         case "approve-auto-edit":
           deps.modes.set("auto-edit", "plan-approved");

@@ -22,6 +22,15 @@ export function toolLabel(tool?: string): string {
   return prettify(tool);
 }
 
+/** A tool step can be emitted before approval; these names describe intent, not execution. */
+export function toolStepLabel(tool?: string): string {
+  if (!tool) return "Tool step";
+  if (tool === "bash") return "Command step";
+  if (tool === "spawn_agent") return "Sub-agent step";
+  if (tool === "gmail_send") return "Email send step";
+  return `${prettify(tool)} step`;
+}
+
 export type ToolIconKey = "slides" | "doc" | "table" | "pdf" | "file" | "edit" | "list" | "terminal" | "mail" | "tasks" | "brain" | "ask" | "web" | "tool";
 export function toolIconKey(tool?: string): ToolIconKey {
   switch (tool) {

@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { isDdgBlocked, parseDdgHtml, type RawResult } from "./html.js";
+import { isDdgBlocked, parseDdgHtml, resultUrlKey, type RawResult } from "./html.js";
 import { WebError, defaultResolver, pinnedHop, validateUrl, type HopFn, type Resolver } from "./ssrf.js";
 
 export interface SearchParams { query: string; max: number; kind: "text" | "news"; region?: string; time?: "d" | "w" | "m" | "y" }
@@ -70,8 +70,9 @@ export async function detectDdgs(exec: ExecFn, env: NodeJS.ProcessEnv = process.
 
 const REGION = /^[a-z]{2}-[a-z]{2}$/i;
 export function sanitizeQuery(q: string): string {
-  const s = q.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, SEARCH_LIMITS.maxQueryChars);
+  const s = q.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
   if (!s) throw new WebError("The search query is empty.");
+  if (s.length > SEARCH_LIMITS.maxQueryChars) throw new WebError(`Search queries are limited to ${SEARCH_LIMITS.maxQueryChars} characters after whitespace normalization. Shorten the query and try again.`);
   return s;
 }
 
@@ -228,5 +229,5 @@ export class SearchEngine {
 
 function dedupe(rs: RawResult[]): RawResult[] {
   const seen = new Set<string>();
-  return rs.filter((r) => { const k = r.url.replace(/^https?:\/\/(www\.)?/, "").replace(/[#/]+$/, ""); if (seen.has(k)) return false; seen.add(k); return true; });
+  return rs.filter((r) => { const k = resultUrlKey(r.url); if (seen.has(k)) return false; seen.add(k); return true; });
 }

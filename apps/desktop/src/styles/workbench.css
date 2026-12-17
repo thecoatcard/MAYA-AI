@@ -62,3 +62,15 @@ body.wb-dragging-y, body.wb-dragging-y * { cursor: row-resize !important; }
 .editor-chat[hidden] { display: none; }
 
 /* Panels (right / bottom): see panels.css */
+
+.wb-sidebar-content { display: flex; flex: 1 1 0; min-height: 0; min-width: 0; flex-direction: column; }
+.wb-drawer-close { flex: none; min-height: 36px; margin: var(--s-2); border: 1px solid var(--border); border-radius: var(--r-xs); background: var(--panel); color: var(--fg); text-align: start; }
+.wb-drawer-close:focus-visible { outline: 2px solid var(--focus-border); outline-offset: 2px; }
+
+.wb-header-search { flex: none; }
+.wb-sidebar-new { justify-content: center; }
+@media (max-width: 520px) {
+  .wb-header-search .ui-btn__label { display: none; }
+  .titlebar .tb-title { min-width: 0; overflow: hidden; }
+  .titlebar .tb-title span { display: none; }
+}

@@ -7,6 +7,7 @@ export interface UiError {
   retryAfterMs?: number;
   retryable: boolean;
   detail?: string;
+  requestId?: string;
 }
 
 const cap = (s: unknown, n: number) => { const t = String(s ?? "").replace(/\s+/g, " ").trim(); return t.length > n ? `${t.slice(0, n - 1)}…` : t; };
@@ -26,6 +27,8 @@ export function toUiError(d: any): UiError {
       ...(typeof e.retryAfterMs === "number" && e.retryAfterMs > 0 ? { retryAfterMs: Math.min(e.retryAfterMs, 24 * 3_600_000) } : {}),
       retryable: e.retryable !== false,
       ...(e.detail ? { detail: cap(e.detail, 220) } : {}),
+      ...(e.kind !== "cancelled" && typeof e.requestId === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(e.requestId)
+        ? { requestId: e.requestId } : {}),
     };
   }
   const raw = cap(typeof d?.message === "string" ? d.message : d, 200);

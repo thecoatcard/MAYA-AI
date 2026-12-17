@@ -49,3 +49,34 @@ describe("notion search regression", () => {
     expect(out).toContain("Tasks");
   });
 });
+
+describe("Notion partial outcomes", () => {
+  it("keeps the parent, previous pages of a failed nested branch, and readable siblings", async () => {
+    const item = (id: string, text: string, has_children = false) => ({ id, has_children, type: "paragraph", paragraph: { rich_text: [{ plain_text: text }] } });
+    const list = vi.fn(async ({ block_id, start_cursor }: { block_id: string; start_cursor?: string }) => {
+      if (block_id === "p") return { results: [item("bad", "Parent text", true), item("good", "Sibling", true)] };
+      if (block_id === "bad" && !start_cursor) return { results: [item("child", "First child page")], has_more: true, next_cursor: "later" };
+      if (block_id === "bad") throw new Error("private diagnostic");
+      return { results: [item("other", "Readable sibling child")] };
+    });
+    const tool = by(notionTools({ client: { pages: { retrieve: async () => ({ properties: {} }) }, blocks: { children: { list } } } }), "notion_get_page");
+    const out = await tool.run({ pageId: "p" }, ctx);
+    for (const expected of ["Partial content:", "block IDs: bad", "Retry reading this existing page", "Parent text", "First child page", "Readable sibling child"]) expect(out).toContain(expected);
+    expect(out).not.toContain("private diagnostic");
+  });
+
+  it("reports existing page and confirmed, unconfirmed and unattempted content without replay", async () => {
+    const create = vi.fn(async (_args: any) => ({ id: "new-page" }));
+    const append = vi.fn<(args: any) => Promise<unknown>>().mockResolvedValueOnce({}).mockRejectedValueOnce(new Error("delivery uncertain"));
+    const tool = by(notionTools({ client: { pages: { create }, blocks: { children: { append } } } }), "notion_create_page");
+    const markdown = Array.from({ length: 350 }, (_, i) => `- item ${i}`).join("\n");
+    const out = await tool.run({ parentPageId: "parent", title: "Title", markdown }, ctx);
+    expect(out).toContain("Created page new-page");
+    expect(out).toContain("200 of 350 block(s) confirmed");
+    expect(out).toContain("delivery of 100 block(s) in the failed append is unconfirmed");
+    expect(out).toContain("50 block(s) were not attempted");
+    expect(create).toHaveBeenCalledOnce();
+    expect(append).toHaveBeenCalledTimes(2);
+    expect(append.mock.calls.every(([args]) => args.block_id === "new-page")).toBe(true);
+  });
+});

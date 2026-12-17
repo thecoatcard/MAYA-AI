@@ -1,0 +1,16 @@
+/* Keep the primary controls in DOM order as the prompt shrinks and the utility row wraps. */
+.composer > .composer-primary {
+  display: grid;
+  grid-template-columns: var(--control-h-sm) minmax(0, 1fr) var(--s-8) var(--control-h-sm);
+  justify-content: normal;
+  align-items: end;
+  gap: var(--s-1);
+}
+.composer-primary > .wave { justify-self: center; }
+@container composer (max-width: 320px) {
+  .composer > .composer-primary {
+    grid-template-columns: var(--control-h-sm) minmax(0, 1fr) var(--control-h-sm) var(--control-h-sm);
+  }
+  .composer-primary > .wave.on { width: var(--control-h-sm); }
+  .composer-primary > .wave .bars { transform: scaleX(.68); }
+}

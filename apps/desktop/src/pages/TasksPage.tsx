@@ -1,20 +1,24 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { ProgressGlyph } from "../components/ProgressGlyph.js";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { RefreshButton } from "../components/PageShell.js";
 import { ComposeChips } from "../components/MentionChips.js";
 import { useSuggest } from "../hooks/useSuggest.js";
-import { useTransport } from "../hooks/useTransport.js";
+import { useEvent, useTransport } from "../hooks/useTransport.js";
 import { formatMention, insertMention, workspaceRelative, type Edit } from "../lib/mentions.js";
 import { PATH_DRAG_TYPE } from "../lib/dragPath.js";
 import { TodoList } from "../components/TodoPanel.js";
-import { AlertIcon, CheckCircleIcon, CheckIcon, CloseIcon, ImageIcon, LockIcon, PencilIcon, PlusIcon, RefreshIcon, SpinnerIcon, TasksIcon, TrashIcon, XCircleIcon } from "../components/Icons.js";
+import { InspectorChecklist, InspectorPlanTrace } from "../workbench/panels/InspectorParts.js";
+import { fmtClock } from "../lib/message.js";
+import { AlertIcon, CheckCircleIcon, CheckIcon, CloseIcon, ImageIcon, LockIcon, PencilIcon, PlusIcon, RefreshIcon, TasksIcon, TrashIcon, XCircleIcon } from "../components/Icons.js";
 import { ConfirmDialog } from "../components/ConfirmDialog.js";
+import { ErrorCard } from "../components/ErrorCard.js";
 import { PermissionCard } from "../components/PermissionCard.js";
 import { PlanCard } from "../components/PlanCard.js";
 import { AgentSteps } from "../components/AgentSteps.js";
 import { QuestionCard } from "../components/QuestionCard.js";
 import { Markdown } from "../lib/markdown.js";
 import { fmtDuration, timeAgo } from "../lib/format.js";
-import { MAX_RUNNING, STATUS_LABEL, STATUS_TONE, canCancel, canChangeMode, canStart, elapsedMs, isActive, isFinished, modeBlurb, needsInputCount, runningCount, sortTasks, todoProgress, type Task, type TaskStatus, type TaskStep } from "../lib/tasks.js";
+import { MAX_RUNNING, STATUS_LABEL, STATUS_TONE, canCancel, canChangeMode, canStart, elapsedMs, isActive, isFinished, modeBlurb, runningCount, sortTasks, taskDisplayCounts, taskDisplayStatus, todoProgress, type Task, type TaskStatus, type TaskStep } from "../lib/tasks.js";
 import { useNow } from "../hooks/useNow.js";
 import { intents, useIntents } from "../lib/sidebar/intents.js";
 import type { useTasks, TaskInbox } from "../hooks/useTasks.js";
@@ -25,6 +29,7 @@ import { useImageTray } from "../hooks/useImageTray.js";
 import { MAX_IMAGES, okImages } from "../lib/images.js";
 import { appendToDraft, registerComposerInsert } from "../lib/composerBus.js";
 import { createModeParams, effectiveMode, taskModeLabel, taskModeLine } from "../lib/taskMode.js";
+import { TaskHelperPreview } from "../components/TaskHelperPreview.js";
 import { PageToolbar } from "../components/PageToolbar.js";
 import { Badge, Banner, EmptyState, Skeleton, Tag } from "../ui/index.js";
 
@@ -40,9 +45,10 @@ export function composeTaskPrompt(files: TextAttachment[], prompt: string, hasIm
 }
 
 function StatusIcon({ s, size = 14 }: { s: TaskStatus; size?: number }) {
-  if (s === "running") return <SpinnerIcon size={size} className="spin" />;
+  if (s === "running") return <ProgressGlyph size={size} />;
   if (s === "done") return <CheckCircleIcon size={size} />;
   if (s === "failed") return <XCircleIcon size={size} />;
+  if (s === "cancelled") return <CloseIcon size={size} />;
   if (s === "waiting-input") return <AlertIcon size={size} />;
   return <span className="chip-dot" aria-hidden="true" />;
 }
@@ -56,13 +62,14 @@ function Elapsed({ t }: { t: Task }) {
   const now = useNow(isActive(t.status));
   const ms = elapsedMs(t, now);
   if (ms === undefined) return <>{t.createdAt ? `created ${timeAgo(t.createdAt)}` : "not started"}</>;
-  return <>{isActive(t.status) ? "running for " : isFinished(t.status) ? "took " : ""}{fmtDuration(ms)}</>;
+  return <>{isActive(t.status) ? "since start: " : isFinished(t.status) ? "took " : ""}{fmtDuration(ms)}</>;
 }
 
 /* ---------- composer ---------- */
 
-function Composer({ store, onCreated, running, globalMode }: { store: TasksStore; onCreated: (id: string) => void; running: number; globalMode: Mode }) {
+export function Composer({ store, onCreated, running, globalMode }: { store: TasksStore; onCreated: (id: string) => void; running: number; globalMode: Mode }) {
   const [prompt, setPrompt] = useState("");
+  const [helperDraft, setHelperDraft] = useState(0);
   const [title, setTitle] = useState("");
   const [showTitle, setShowTitle] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -79,6 +86,9 @@ function Composer({ store, onCreated, running, globalMode }: { store: TasksStore
   const tray = useImageTray({ onNotice: setErr });
   const tp = useTransport();
   const sg = useSuggest(ta, prompt, setPrompt);
+  const dropRevision = useRef(0);
+  useEvent("workspace", () => { dropRevision.current++; });
+  useEffect(() => () => { dropRevision.current++; }, []);
   // "New task" in the side bar asks for the composer to be focused (the page may mount after the request, so it is taken once)
   const { focusTaskComposer } = useIntents();
   useEffect(() => { if (intents.takeComposerFocus()) { ta.current?.focus(); ta.current?.scrollIntoView?.({ block: "nearest" }); } }, [focusTaskComposer]);
@@ -90,27 +100,43 @@ function Composer({ store, onCreated, running, globalMode }: { store: TasksStore
     const path = e.dataTransfer.getData(PATH_DRAG_TYPE);
     if (!path) return;
     e.preventDefault();
+    const revision = ++dropRevision.current;
+    const original = prompt;
+    const cursor = ta.current?.selectionStart ?? original.length;
     try {
       const ws = await tp.request<{ cwd: string }>("workspace.get");
+      if (revision !== dropRevision.current || !ta.current) return;
+      if (ta.current.value !== original) { setErr("The draft changed while resolving the file. Drop it again to add the mention."); return; }
       const rel = workspaceRelative(path, ws.cwd);
       if (!rel) { setErr("That file is outside the working folder, so it cannot be mentioned."); return; }
-      apply(insertMention(prompt, ta.current?.selectionStart ?? prompt.length, formatMention(rel)));
-    } catch { setErr("Could not resolve that file in the working folder."); }
+      const edit = insertMention(original, cursor, formatMention(rel));
+      setPrompt((current) => current === original && revision === dropRevision.current ? edit.text : current);
+      requestAnimationFrame(() => {
+        if (revision === dropRevision.current && ta.current?.value === edit.text) {
+          ta.current.focus();
+          ta.current.setSelectionRange(edit.caret, edit.caret);
+        }
+      });
+    } catch {
+      if (revision === dropRevision.current) setErr("Could not resolve that file in the working folder.");
+    }
   };
   const full = running >= MAX_RUNNING;
+  const pics = okImages(tray.items);
+  const taskPrompt = composeTaskPrompt(files, prompt, pics.length > 0);
+  const canSubmit = !!taskPrompt && !busy;
   const submit = async () => {
-    if ((!prompt.trim() && !files.length && !okImages(tray.items).length) || busy) return;
+    if (!canSubmit) return;
+    dropRevision.current++;
     const mp = createModeParams(picked, confirmed);
     if ("error" in mp) { setErr(mp.error); return; }
     setBusy(true); setErr(null); setWarnings([]);
-    const pics = okImages(tray.items);
-    const taskPrompt = composeTaskPrompt(files, prompt, pics.length > 0);
     const r = await store.create(taskPrompt, title, true, { ...mp, images: pics.length ? tray.wire() : undefined });
     setBusy(false);
     if (r.warnings?.length) setWarnings(r.warnings);
     if (r.task) { onCreated(r.task.id); }
     if (r.error) setErr(r.error);
-    if (r.task || !r.error) { setPrompt(""); setTitle(""); setShowTitle(false); setFiles([]); tray.clear(); setPicked(null); setConfirmed(false); }
+    if (r.task || !r.error) { setHelperDraft((rev) => rev + 1); setPrompt(""); setTitle(""); setShowTitle(false); setFiles([]); tray.clear(); setPicked(null); setConfirmed(false); }
   };
   const pickAny = async (list: FileList | null) => {
     const all = Array.from(list ?? []);
@@ -159,8 +185,9 @@ function Composer({ store, onCreated, running, globalMode }: { store: TasksStore
         {!showTitle && <button type="button" className="btn small ghost" onClick={() => setShowTitle(true)}><PlusIcon size={14} /> Add title</button>}
         <button type="button" className="btn small ghost" aria-label="Attach files or images" title={`Attach text files up to ${MAX_ATTACH / 1024} KB and up to ${MAX_IMAGES} images.`} onClick={() => imgInput.current?.click()}><ImageIcon size={14} /> Attach files</button>
         <span className="muted small grow">Enter starts. Shift+Enter adds a line. {running}/{MAX_RUNNING} active{full ? ". New tasks wait until one finishes." : "."}</span>
-        <button type="button" className="btn primary" disabled={(!prompt.trim() && !okImages(tray.items).length) || busy} onClick={() => void submit()}>{busy ? "Starting..." : "Start"}</button>
+        <button type="button" className="btn primary" disabled={!canSubmit} onClick={() => void submit()}>{busy ? "Starting..." : "Start"}</button>
       </div>
+      <TaskHelperPreview key={helperDraft} />
       <input ref={imgInput} type="file" multiple hidden onChange={(e) => { void pickAny(e.target.files); }} />
       {err && <p className="inline-err" role="alert"><AlertIcon size={14} /> {err}</p>}
       {warnings.length > 0 && <ul className="tc-warnings" aria-label="Mention warnings">{warnings.map((w, i) => <li key={i} className="notice" role="alert"><AlertIcon size={14} />{w}</li>)}</ul>}
@@ -169,6 +196,27 @@ function Composer({ store, onCreated, running, globalMode }: { store: TasksStore
 }
 
 /* ---------- card ---------- */
+
+export function TaskModeControl({ t, store }: { t: Task; store: TasksStore }) {
+  const changing = useRef(false);
+  const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null);
+  if (!t.mode) return null;
+  const change = async (next: Mode) => {
+    if (changing.current || next === t.mode) return;
+    changing.current = true;
+    setResult(null);
+    try {
+      const error = await store.setMode(t.id, next, next === "allow-all");
+      setResult(error ? { ok: false, text: error } : { ok: true, text: `Permission mode changed to ${taskModeLabel(next)}.` });
+    } finally { changing.current = false; }
+  };
+  return <>
+    {canChangeMode(t.status)
+      ? <ModePill mode={t.mode} scope="task" taskName={t.title} onSet={(next) => void change(next)} />
+      : <span className="mode-chip" data-mode={t.mode} title={`Permission mode: ${taskModeLabel(t.mode)}`}>{taskModeLabel(t.mode)}</span>}
+    {result && <span className={result.ok ? "muted small" : "inline-err"} role={result.ok ? "status" : "alert"}>{result.text}</span>}
+  </>;
+}
 
 function TaskCard({ t, selected, pending, store, onSelect, onDelete, onError }: {
   t: Task; selected: boolean; pending: number; store: TasksStore; onSelect: () => void; onDelete: () => void; onError: (m: string | null) => void;
@@ -188,7 +236,8 @@ function TaskCard({ t, selected, pending, store, onSelect, onDelete, onError }: 
     if (e) setName(t.title);
   };
   const run = async (fn: () => Promise<string | null>) => { setBusy(true); onError(null); const e = await fn(); setBusy(false); if (e) onError(e); };
-  const needs = pending > 0 || t.status === "waiting-input";
+  const status = taskDisplayStatus(t, pending);
+  const needs = status === "waiting-input";
   return (
     <li className={`card task-card status-${t.status}${selected ? " selected" : ""}${needs ? " needs" : ""}`} data-task={t.id}>
       <div className="task-head">
@@ -198,21 +247,17 @@ function TaskCard({ t, selected, pending, store, onSelect, onDelete, onError }: 
         ) : (
           <button type="button" className="task-open" aria-pressed={selected} onClick={onSelect} title="Show details">
             <span className="card-title ellipsis">{t.title}</span>
-            <span className="muted small ellipsis"><Elapsed t={t} />{prog.total ? ` · ${prog.done}/${prog.total} steps` : t.stepCount ? ` · ${t.stepCount} tool calls` : ""}</span>
+            <span className="muted small ellipsis"><Elapsed t={t} />{prog.total ? ` · ${prog.done} of ${prog.total} plan items done` : t.stepCount ? ` · ${t.stepCount} tool calls` : ""}</span>
           </button>
         )}
         <div className="task-badges">
-          {needs && <span className="task-needs" role="status"><Tag tone="warn" icon={<AlertIcon size={14} />}>Needs input</Tag>{pending > 0 && <Badge count={pending} tone="attention" aria-label={`${pending} pending approvals`} />}</span>}
-          {!needs && <StatusChip s={t.status} />}
+          <span className={needs ? "task-needs" : undefined}><StatusChip s={status} />{needs && pending > 0 && <Badge count={pending} tone="attention" aria-label={`${pending} pending requests`} />}</span>
         </div>
       </div>
-      {prog.total > 0 && <progress className="bar" max={prog.total} value={prog.done} aria-label={`Progress ${prog.done} of ${prog.total}`} />}
       <div className="task-actions">
         {canStart(t.status) && <button type="button" className="btn small" disabled={busy} onClick={() => void run(() => store.start(t.id))}>{t.status === "queued" ? <><CheckIcon size={14} /> Start</> : <><RefreshIcon size={14} /> Re-run</>}</button>}
         {canCancel(t.status) && <button type="button" className="btn small" disabled={busy} onClick={() => void run(() => store.cancel(t.id))}><CloseIcon size={14} /> Cancel</button>}
-        {t.mode && (canChangeMode(t.status)
-          ? <ModePill mode={t.mode} scope="task" taskName={t.title} onSet={(m) => void run(() => store.setMode(t.id, m, m === "allow-all"))} />
-          : <span className="mode-chip" data-mode={t.mode} title={`Permission mode: ${taskModeLabel(t.mode)}`}>{taskModeLabel(t.mode)}</span>)}
+        <TaskModeControl t={t} store={store} />
         <span className="grow" />
         <button type="button" className="icon-btn sm" aria-label={`Rename ${t.title}`} title="Rename" onClick={() => { setName(t.title); setEditing(true); }}><PencilIcon size={15} /></button>
         <button type="button" className="icon-btn sm danger" aria-label={`Delete ${t.title}`} title="Delete" onClick={onDelete}><TrashIcon size={15} /></button>
@@ -223,9 +268,9 @@ function TaskCard({ t, selected, pending, store, onSelect, onDelete, onError }: 
 
 /* ---------- detail ---------- */
 
-const STEP_IC = { running: <SpinnerIcon size={14} className="spin" />, done: <CheckIcon size={14} />, error: <XCircleIcon size={14} />, denied: <LockIcon size={14} /> } as const;
+const STEP_IC = { running: <ProgressGlyph />, done: <CheckIcon size={14} />, error: <XCircleIcon size={14} />, denied: <LockIcon size={14} /> } as const;
 
-function StepList({ steps, running, terminal = false }: { steps: TaskStep[]; running: boolean; terminal?: boolean }) {
+function StepList({ steps, running, terminal = false, inspector = false }: { steps: TaskStep[]; running: boolean; terminal?: boolean; inspector?: boolean }) {
   const end = useRef<HTMLLIElement>(null);
   useEffect(() => { if (running) end.current?.scrollIntoView?.({ block: "nearest" }); }, [steps.length, running]);
   if (!steps.length) return <p className="muted small">{running ? "Waiting for the first step..." : "No tool calls were recorded."}</p>;
@@ -233,9 +278,13 @@ function StepList({ steps, running, terminal = false }: { steps: TaskStep[]; run
     <ol className="task-steps" aria-label="Steps">
       {steps.map((s) => (
         <li key={s.id} className={`tstep ${s.status}`}>
-          <span className="tstep-ic" aria-label={terminal && s.status === "running" ? "stopped" : s.status}>{terminal && s.status === "running" ? <CloseIcon size={14} /> : STEP_IC[s.status]}</span>
+          <span className="tstep-ic" role="img" aria-label={terminal && s.status === "running" ? "stopped" : s.status}>{terminal && s.status === "running" ? <CloseIcon size={14} /> : STEP_IC[s.status]}</span>
           <span className="tstep-main"><b className="mono">{s.name}</b>{s.summary ? <span className="muted"> {s.summary}</span> : null}{s.error ? <span className="tstep-err"> {s.error}</span> : null}</span>
           <span className="muted small tstep-ms">{s.ms !== undefined ? fmtDuration(s.ms) : terminal && s.status === "running" ? "stopped" : s.status === "running" ? "running" : ""}</span>
+          {inspector && <span className="inspector-step-meta">
+            {terminal && s.status === "running" ? "Stopped before completion" : { running: "In progress", done: "Completed", error: "Failed", denied: "Denied" }[s.status]}
+            {s.startedAt !== undefined && Math.abs(s.startedAt) <= 8.64e15 && <> · <time dateTime={new Date(s.startedAt).toISOString()}>{fmtClock(s.startedAt)}</time></>}
+          </span>}
           {s.children?.length ? <div className="tstep-kids"><AgentSteps steps={s.children} /></div> : null}
         </li>
       ))}
@@ -244,19 +293,26 @@ function StepList({ steps, running, terminal = false }: { steps: TaskStep[]; run
   );
 }
 
-export function TaskDetail({ t, store, inbox, mode, onClose }: { t: Task; store: TasksStore; inbox: TaskInbox; mode: Mode; onClose: () => void }) {
+export function TaskDetail({ t, store, inbox, mode, onClose, inspector = false }: { t: Task; store: TasksStore; inbox: TaskInbox; mode: Mode; onClose: () => void; inspector?: boolean }) {
   const d = store.detail[t.id];
   const { loadDetail } = store;
-  useEffect(() => { void loadDetail(t.id); }, [t.id, t.status, loadDetail]);
+  const [traceLoading, setTraceLoading] = useState(true);
+  const refreshTrace = useCallback(() => {
+    if (inspector) setTraceLoading(true);
+    void loadDetail(t.id).finally(() => { if (inspector) setTraceLoading(false); });
+  }, [inspector, loadDetail, t.id]);
+  useEffect(refreshTrace, [refreshTrace, t.status]);
   const out = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   useEffect(() => { const el = out.current; if (el && stick.current) el.scrollTop = el.scrollHeight; }, [d?.output]);
-  const perms = inbox.perms.filter((p) => p.taskId === t.id);
-  const plans = inbox.plans.filter((p) => p.req.taskId === t.id && p.status === "pending");
-  const qs = inbox.questions.filter((q) => q.req.taskId === t.id && q.status === "pending");
-  const waiting = perms.length + plans.length + qs.length;
-  const blurb = modeBlurb(t.mode ?? mode);
   const active = isActive(t.status);
+  const perms = active ? inbox.perms.filter((p) => p.taskId === t.id) : [];
+  const planHistory = inbox.plans.filter((p) => p.req.taskId === t.id && (active || p.status !== "pending"));
+  const plans = planHistory.filter((p) => p.status === "pending");
+  const qs = active ? inbox.questions.filter((q) => q.req.taskId === t.id && q.status === "pending") : [];
+  const waiting = perms.length + plans.length + qs.length;
+  const needsOfficeReview = Boolean(t.officeOutput?.missing.length);
+  const blurb = modeBlurb(t.mode ?? mode);
   return (
     <aside className="card task-detail" aria-label={`Task details: ${t.title}`}>
       <header className="td-head">
@@ -264,10 +320,8 @@ export function TaskDetail({ t, store, inbox, mode, onClose }: { t: Task; store:
           <h2 className="td-title">{t.title}</h2>
           <div className="muted small"><Elapsed t={t} />{t.finishedAt ? ` · finished ${timeAgo(t.finishedAt)}` : ""}</div>
         </div>
-        <StatusChip s={waiting ? "waiting-input" : t.status} />
-        {t.mode && (canChangeMode(t.status)
-          ? <ModePill mode={t.mode} scope="task" taskName={t.title} onSet={(m) => void store.setMode(t.id, m, m === "allow-all")} />
-          : <span className="mode-chip" data-mode={t.mode} title={`Permission mode: ${taskModeLabel(t.mode)}`}>{taskModeLabel(t.mode)}</span>)}
+        {needsOfficeReview ? <Tag tone="warn" icon={<AlertIcon size={14} />}>Needs review</Tag> : <StatusChip s={taskDisplayStatus(t, waiting)} />}
+        <TaskModeControl t={t} store={store} />
         <button type="button" className="icon-btn sm" aria-label="Close details" title="Close" onClick={onClose}><CloseIcon size={16} /></button>
       </header>
 
@@ -279,23 +333,33 @@ export function TaskDetail({ t, store, inbox, mode, onClose }: { t: Task; store:
           {qs.map((e) => <QuestionCard key={e.req.id} entry={e} onAnswer={inbox.answerQuestion} />)}
         </section>
       )}
-      {inbox.error && <p className="inline-err" role="alert"><AlertIcon size={14} /> {inbox.error}</p>}
+      {active && inbox.error && <p className="inline-err" role="alert"><AlertIcon size={14} /> {inbox.error}</p>}
 
-      {blurb.auto && (active || isFinished(t.status)) && <p className="td-auto"><span className="status-chip tone-ok"><CheckIcon size={14} />auto-approved</span> <span className="muted small">{blurb.label} mode approved allowed actions without asking. {blurb.text}</span></p>}
+      {inspector && blurb.auto && (active || isFinished(t.status)) && <p className="pn-dim"><strong>{blurb.label} policy.</strong> {blurb.text}</p>}
+      {!inspector && blurb.auto && (active || isFinished(t.status)) && <p className="td-auto"><span className="status-chip tone-ok"><CheckIcon size={14} />auto-approved</span> <span className="muted small">{blurb.label} mode approved allowed actions without asking. {blurb.text}</span></p>}
       {t.images && t.images.length > 0 && <section><h4>Pictures</h4><SentImages images={t.images} /></section>}
 
       {t.prompt && <details className="td-prompt"><summary>Prompt</summary><p>{t.prompt}</p></details>}
 
-      {t.todos.length > 0 && <section><h4>Plan</h4><TodoList todos={taskTodosForDisplay(t.todos, isFinished(t.status))} /></section>}
+      {t.todos.length > 0 && <section className={inspector ? "inspector-card" : undefined} aria-label={inspector ? "Task plan progress" : undefined}>
+        <h4>{inspector ? "Task plan progress" : "Plan"}</h4>
+        {inspector ? <InspectorChecklist todos={t.todos} terminal={isFinished(t.status)} label="Background task to-do progress" />
+          : <TodoList todos={t.todos} running={active} />}
+      </section>}
+      {inspector && <InspectorPlanTrace entries={planHistory} />}
 
       <section>
-        <h4>Steps{d?.steps.length ? ` (${d.steps.length})` : ""}</h4>
-        {!d?.loaded && !d ? <Skeleton lines={2} label="Loading task steps" /> : <StepList steps={d?.steps ?? []} running={active} terminal={isFinished(t.status)} />}
+        <h4>{inspector ? "Step trace" : "Steps"}{d?.steps.length ? ` (${d.steps.length})` : ""}</h4>
+        {store.detailErrors[t.id] && <p className="inline-err" role="alert">Could not load task steps: {store.detailErrors[t.id]} <button type="button" className="btn small" onClick={refreshTrace}>{inspector ? "Retry trace" : "Retry"}</button></p>}
+        {!d && !store.detailErrors[t.id] && (!inspector || traceLoading) ? <Skeleton lines={2} label="Loading task steps" />
+          : !d && !store.detailErrors[t.id] ? <p className="pn-dim">Trace unavailable. <button type="button" className="btn small" onClick={refreshTrace}>Retry trace</button></p>
+          : d && <StepList steps={d.steps} running={active} terminal={isFinished(t.status)} inspector={inspector} />}
       </section>
 
       {(d?.output || active) && (
         <section>
-          <h4>{active ? "Live output" : "Output"}</h4>
+          <h4>{active ? "Live output" : needsOfficeReview ? "Unverified model output" : "Output"}</h4>
+          <span className="sr-only" role="status" aria-live="polite">{d?.output ? (active ? "Task output is available and may still be updating." : "Recorded task output is available.") : ""}</span>
           <div ref={out} className="td-output" tabIndex={0} role="log" aria-live="off" aria-label="Task output"
             onScroll={(e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24; }}>
             {d?.output ? <Markdown text={d.output} streaming={active} /> : <p className="muted small">Nothing yet.</p>}
@@ -303,8 +367,16 @@ export function TaskDetail({ t, store, inbox, mode, onClose }: { t: Task; store:
         </section>
       )}
 
-      {t.result ? <section><h4>Result</h4><div className="td-result"><Markdown text={t.result} /></div></section>
-        : isFinished(t.status) ? <p className="muted small">{t.status === "done" ? "The task finished without a written result." : t.status === "failed" ? "The task failed. Check the steps above, then Re-run." : "The task was cancelled."}</p> : null}
+      {t.officeOutput && <section aria-label="File verification">
+        {t.officeOutput.verified.length > 0 && <><h4>Files verified in this run</h4>
+          <ul>{t.officeOutput.verified.slice(0, 20).map((path, i) => <li key={i}>{path}</li>)}</ul></>}
+        {needsOfficeReview && <><h4>Requested files not verified</h4>
+          <ul>{t.officeOutput.missing.slice(0, 20).map((path, i) => <li key={i}>{path}</li>)}</ul></>}
+        {Math.max(t.officeOutput.verified.length, t.officeOutput.missing.length) > 20 && <p>Showing the first 20 files in each list.</p>}
+      </section>}
+      {t.error ? <section aria-label="Task failure"><ErrorCard error={t.error} /></section>
+        : t.result ? <section><h4>{t.preflight ? "Fix task context before running" : t.status === "failed" ? "Failure details" : t.status === "cancelled" ? "Recorded result" : "Result"}</h4><div className="td-result">{t.preflight ? <p role="status">{t.result}</p> : <Markdown text={t.result} />}</div></section>
+        : isFinished(t.status) ? <p className="muted small">{t.status === "done" ? "The task finished without a written result." : t.status === "failed" ? "The task failed. Check the recorded steps above." : "The task was cancelled."}</p> : null}
     </aside>
   );
 }
@@ -320,7 +392,7 @@ export function TasksPage({ store, inbox, mode }: { store: TasksStore; inbox: Ta
   const [err, setErr] = useState<string | null>(null);
   const tasks = useMemo(() => sortTasks(store.tasks), [store.tasks]);
   const running = runningCount(store.tasks);
-  const needs = Math.max(needsInputCount(store.tasks), Object.keys(inbox.counts).length);
+  const counts = taskDisplayCounts(tasks, inbox.counts);
   const selected = tasks.find((t) => t.id === sel);
   useEffect(() => {
     if (!taskIntent || !store.loaded) return;
@@ -346,7 +418,7 @@ export function TasksPage({ store, inbox, mode }: { store: TasksStore; inbox: Ta
           <Composer store={store} running={running} globalMode={mode} onCreated={(id) => setSel(id)} />
           {err && <Banner tone="error" onDismiss={() => setErr(null)}>{err}</Banner>}
           {tasks.length > 0 && (
-            <p className="muted small" role="status">{tasks.filter((t) => t.status === "running").length} running · {needs} needs input · {tasks.filter((t) => t.status === "done").length} done · {tasks.filter((t) => t.status === "failed").length} failed · {tasks.length} total</p>
+            <p className="muted small" role="status">{counts.queued} queued · {counts.running} working · {counts["waiting-input"]} need input · {counts.done} done · {counts.failed} failed · {counts.cancelled} stopped</p>
           )}
           {!store.loaded ? <Skeleton lines={3} label="Loading tasks" />
             : tasks.length === 0 ? <EmptyState icon={<TasksIcon size={24} />} title="No tasks yet" text="Describe a job above and press Start. The assistant works on it in the background and asks here when it needs you." />

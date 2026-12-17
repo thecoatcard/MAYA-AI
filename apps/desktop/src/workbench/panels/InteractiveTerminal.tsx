@@ -5,6 +5,7 @@ import type { ITheme } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import type { TerminalBridge, TerminalProfile } from "../../lib/terminalBridge.js";
 import { Button, Dialog, Input } from "../../ui/index.js";
+import { BottomEmpty } from "./BottomEmpty.js";
 import { useTheme } from "../../hooks/useTheme.js";
 import { PlusIcon, TrashIcon } from "../../components/Icons.js";
 
@@ -169,7 +170,7 @@ export default function InteractiveTerminal({ api }: { api: TerminalBridge }) {
   return (
     <div className="pn interactive-terminal">
       <div className="interactive-terminal-toolbar" role="group" aria-label="Terminal sessions">
-        <label className="sr-only" htmlFor="terminal-profile">Shell profile</label>
+        <label className="bottom-inline-label" htmlFor="terminal-profile">Shell<span className="sr-only"> profile</span></label>
         <select id="terminal-profile" value={profile?.id ?? ""} disabled={!profiles?.length} onChange={(event) => {
           setShell(event.target.value);
           try { localStorage.setItem(profileKey, event.target.value); } catch { /* preference is optional */ }
@@ -191,10 +192,12 @@ export default function InteractiveTerminal({ api }: { api: TerminalBridge }) {
       </div>
       {loadError && <p className="pn-empty" role="alert">{loadError}</p>}
       {active ? <>
-        <div className="interactive-terminal-location mono" title={active.cwd} role="status">{active.error ??
-          (active.phase === "starting" ? "Starting shell…" : active.phase === "exited" ? `Process exited with code ${active.exitCode}` : active.cwd)}</div>
+        <div className="interactive-terminal-location" role="status">
+          <span className="bottom-badge" data-tone={active.phase === "running" ? "ok" : active.phase === "failed" ? "bad" : "accent"}>{active.phase === "running" ? "Open" : active.phase === "failed" ? "Failed" : active.phase === "exited" ? "Exited" : "Starting"}</span>
+          <span className="bottom-path mono" title={active.cwd}>{active.error ?? (active.phase === "exited" ? `Exit code ${active.exitCode}` : active.cwd)}</span>
+        </div>
         <ConsoleView api={api} session={active} />
-      </> : <p className="pn-empty">Choose a shell and select New terminal. Each terminal stays open when you switch panels.</p>}
+      </> : <div className="pn-scroll"><BottomEmpty title="No terminal sessions" description="Choose a shell above and select New terminal. Your sessions stay open when you switch panels." /></div>}
       <Dialog open={!!renaming} title="Rename terminal" onClose={() => setRenaming(undefined)} onConfirm={rename}
         confirmLabel="Rename" confirmDisabled={!renaming?.name.trim()}>
         <Input aria-label="Terminal name" data-autofocus value={renaming?.name ?? ""} maxLength={60}

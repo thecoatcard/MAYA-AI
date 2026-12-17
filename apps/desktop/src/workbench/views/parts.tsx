@@ -43,12 +43,15 @@ export function ViewChrome({ id, title, actions = [], loading = false, children 
 
 export function SearchBox({ value, onChange, label, placeholder, inputRef }: { value: string; onChange: (v: string) => void; label: string; placeholder?: string; inputRef?: React.Ref<HTMLInputElement> }) {
   return (
-    <label className="sb-search">
+    <div className="sb-search">
       <SearchIcon size={14} />
       <input ref={inputRef} type="text" role="searchbox" aria-label={label} placeholder={placeholder ?? label} value={value} spellCheck={false}
         onChange={(e) => onChange(e.target.value)} onKeyDown={(e) => { if (e.key === "Escape" && value) { e.preventDefault(); e.stopPropagation(); onChange(""); } }} />
-      {value && <button type="button" className="sb-clear" aria-label="Clear search" onClick={() => onChange("")}><ClearIcon size={14} /></button>}
-    </label>
+      {value && <button type="button" className="sb-clear" aria-label="Clear search" onClick={(e) => {
+        e.currentTarget.parentElement?.querySelector("input")?.focus();
+        onChange("");
+      }}><ClearIcon size={14} /></button>}
+    </div>
   );
 }
 
@@ -97,7 +100,13 @@ export interface VListProps<R extends VRow> {
 }
 
 const readRowH = (el: HTMLElement | null) => { const v = el ? parseFloat(getComputedStyle(el).getPropertyValue("--sb-row-h")) : NaN; return Number.isFinite(v) && v > 0 ? v : 30; };
-const isField = (t: EventTarget | null) => t instanceof HTMLElement && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName);
+const isField = (t: EventTarget | null) => t instanceof Element && !!t.closest("input,textarea,select,[contenteditable],[data-stop]");
+
+export function mountedListTabKey<R extends VRow>(slice: readonly { row: R; index: number }[], preferred: string | null, topIndex: number) {
+  const options = slice.filter((row) => !row.row.header);
+  if (preferred && options.some((row) => row.row.key === preferred)) return preferred;
+  return (options.find((row) => row.index >= topIndex) ?? options.at(-1))?.row.key ?? null;
+}
 
 export function VirtualList<R extends VRow>(p: VListProps<R>) {
   const box = useRef<HTMLDivElement>(null);
@@ -136,7 +145,8 @@ export function VirtualList<R extends VRow>(p: VListProps<R>) {
   };
 
   const items = rows.filter((r) => !r.header);
-  const tabKey = focusKey && items.some((r) => r.key === focusKey) ? focusKey : p.selectedKey && items.some((r) => r.key === p.selectedKey) ? p.selectedKey : items[0]?.key ?? null;
+  const preferred = focusKey && items.some((r) => r.key === focusKey) ? focusKey : p.selectedKey && items.some((r) => r.key === p.selectedKey) ? p.selectedKey : items[0]?.key ?? null;
+  const positions = new Map(items.map((row, i) => [row.key, i + 1]));
 
   // Windowed slice, always including the group header that governs the first rendered row (so the sticky header stays).
   const w = windowed ? computeWindow({ count: rows.length, rowH, scrollTop: scroll.top, viewportH: scroll.h }) : { start: 0, end: rows.length, padTop: 0, padBottom: 0, total: rows.length * rowH };
@@ -144,6 +154,7 @@ export function VirtualList<R extends VRow>(p: VListProps<R>) {
   const slice: { row: R; index: number }[] = [];
   if (lead >= 0 && lead < w.start) slice.push({ row: rows[lead]!, index: lead });
   for (let i = w.start; i < w.end; i++) slice.push({ row: rows[i]!, index: i });
+  const tabKey = mountedListTabKey(slice, preferred, Math.floor(scroll.top / rowH));
 
   useLayoutEffect(() => {
     const k = pendingFocus.current; if (!k) return;
@@ -161,7 +172,8 @@ export function VirtualList<R extends VRow>(p: VListProps<R>) {
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (isField(e.target) || e.altKey || e.ctrlKey || e.metaKey) return;
-    const cur = rows.findIndex((r) => r.key === tabKey);
+    const targetKey = e.target instanceof Element ? e.target.closest<HTMLElement>("[data-key]")?.dataset.key : null;
+    const cur = rows.findIndex((r) => r.key === (targetKey ?? tabKey));
     const row = rows[cur];
     if (row && p.onRowKey?.(e, row)) { e.preventDefault(); return; }
     let to = -2;
@@ -179,14 +191,14 @@ export function VirtualList<R extends VRow>(p: VListProps<R>) {
 
   return (
     <div ref={box} className={`sb-scroll ${p.className ?? ""}`} onScroll={onScroll} onKeyDown={onKeyDown}>
-      <div className="vlist" role={p.role ?? "listbox"} aria-label={p.label} aria-rowcount={rows.length} style={{ paddingTop: w.padTop, paddingBottom: w.padBottom }}>
+      <div className="vlist" role={p.role ?? "listbox"} aria-label={p.label} style={{ paddingTop: w.padTop, paddingBottom: w.padBottom }}>
         {slice.map(({ row, index }) => row.header ? (
           <div key={row.key} className="vrow vhead" role="presentation" data-key={row.key} data-header="true" data-index={index}>{p.renderRow(row, index)}</div>
         ) : (
           <div key={row.key} className={`vrow${p.selectedKey === row.key ? " on" : ""}${tabKey === row.key && focusKey === row.key ? " focus" : ""}`} role={p.role === "tree" ? "treeitem" : "option"} aria-selected={p.selectedKey === row.key}
-            aria-posinset={index + 1} aria-setsize={rows.length} data-key={row.key} data-index={index} tabIndex={tabKey === row.key ? 0 : -1}
+            aria-posinset={positions.get(row.key)} aria-setsize={items.length} data-key={row.key} data-index={index} tabIndex={tabKey === row.key ? 0 : -1}
             onFocus={(e) => { if (e.target === e.currentTarget) setFocusKey(row.key); }}
-            onClick={(e) => { if ((e.target as HTMLElement).closest("[data-stop]")) return; setFocusKey(row.key); p.onActivate?.(row, e); }}
+            onClick={(e) => { if (isField(e.target)) return; setFocusKey(row.key); p.onActivate?.(row, e); }}
             onContextMenu={(e) => p.onRowContextMenu?.(e, row)}>
             {p.renderRow(row, index)}
           </div>

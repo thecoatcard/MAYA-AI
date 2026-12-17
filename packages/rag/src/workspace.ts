@@ -21,6 +21,8 @@ export interface Workspace {
 }
 
 const registry = new Map<string, Workspace>();
+const closing = new WeakMap<Workspace, Promise<void>>();
+const requests = new WeakMap<Workspace, { scope: string; embedder: Embedder | null }>();
 
 function keyOf(cwd: string): string {
   let r = resolve(cwd);
@@ -31,6 +33,7 @@ function keyOf(cwd: string): string {
 export function getWorkspace(cwd: string): Workspace {
   const key = keyOf(cwd);
   let ws = registry.get(key);
+  if (ws?.closing) throw new Error("The workspace index is closing. Try again once it has closed.");
   if (!ws) {
     const bad = guardWorkspace(cwd);
     if (bad) throw new Error(bad);
@@ -43,20 +46,41 @@ export function getWorkspace(cwd: string): Workspace {
 
 /** Abort running work and close the database(s). Pass a cwd to close just that workspace. */
 export async function closeWorkspaces(cwd?: string): Promise<void> {
-  for (const [k, ws] of [...registry]) {
-    if (cwd && k !== keyOf(cwd)) continue;
-    ws.closing = true;
-    ws.ctl?.abort();
-    try { await ws.running; } catch { /* ignore */ }
-    ws.store.close();
-    if (registry.get(k) === ws) registry.delete(k);
+  const key = cwd === undefined ? undefined : keyOf(cwd);
+  const drains: Promise<void>[] = [];
+  for (const [k, ws] of registry) {
+    if (key !== undefined && k !== key) continue;
+    let drain = closing.get(ws);
+    if (!drain) {
+      ws.closing = true;
+      drain = Promise.resolve().then(async () => {
+        ws.ctl?.abort();
+        try { await ws.running; } catch { /* ignore */ }
+        try { ws.store.close(); } finally { if (registry.get(k) === ws) registry.delete(k); }
+      });
+      closing.set(ws, drain);
+    }
+    drains.push(drain);
   }
+  await Promise.all(drains);
 }
 
 /** Start (or join) the indexing run for a workspace. */
 export function startIndex(ws: Workspace, embedder: Embedder | null, o: Omit<IndexOptions, "signal"> & { signal?: AbortSignal } = {}): Promise<IndexResult> {
-  if (ws.running) return ws.running;
-  if (ws.closing) return Promise.resolve({ filesTotal: 0, filesChanged: 0, filesRemoved: 0, chunks: 0, embedded: 0, pending: 0, cancelled: true, refused: "workspace index is closing", ms: 0 });
+  const refused = (reason: string, cancelled = false) => Promise.resolve({
+    filesTotal: 0, filesChanged: 0, filesRemoved: 0, chunks: 0, embedded: 0, pending: 0, cancelled, refused: reason, ms: 0,
+  });
+  if (ws.closing) return refused("workspace index is closing", true);
+  if (o.signal?.aborted) return refused("index request was cancelled", true);
+  const scope = JSON.stringify([
+    [...new Set(o.roots ?? [])].sort(), !!o.full, !!o.allowLarge, o.maxFiles ?? 50_000, o.concurrency ?? 3,
+  ]);
+  if (ws.running) {
+    const active = requests.get(ws);
+    if (active?.scope === scope && active.embedder === embedder) return ws.running;
+    return refused("A different index request is running. Retry this request after it finishes.");
+  }
+  requests.set(ws, { scope, embedder });
   const ctl = new AbortController();
   ws.ctl = ctl;
   ws.indexingScoped = !!o.roots?.length;
@@ -85,6 +109,7 @@ export function startIndex(ws: Workspace, embedder: Embedder | null, o: Omit<Ind
       ws.running = undefined;
       ws.ctl = undefined;
       ws.indexingScoped = undefined;
+      requests.delete(ws);
     });
   ws.running = p;
   return p;

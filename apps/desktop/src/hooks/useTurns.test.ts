@@ -18,7 +18,7 @@ describe("reduceTurns", () => {
     const t = s.t1!;
     expect(t.steps).toHaveLength(2);
     expect(t.steps[0]).toMatchObject({ detail: "hmm more", status: "done", endedAt: 1500 });
-    expect(t.steps[1]).toMatchObject({ status: "done", endedAt: 4000 });
+    expect(t.steps[1]).toMatchObject({ status: "unreported", endedAt: 4000 });
     expect(t.done).toBe(true);
     expect(t.stats).toEqual({ steps: 2, turns: 1, outputTokens: 40, tokensPerSec: 4 });
   });
@@ -33,7 +33,7 @@ describe("reduceTurns", () => {
   it("chat.done closes turns that never got turn.end", () => {
     const s = run([["turn.start", { turnId: "t1", startedAt: 1 }], ["step", { turnId: "t1", id: "a", kind: "tool", title: "x", status: "running", startedAt: 2 }], ["chat.done", {}]]);
     expect(s.t1).toMatchObject({ done: true, endedAt: 9000 });
-    expect(s.t1!.steps[0]!.status).toBe("done");
+    expect(s.t1!.steps[0]!.status).toBe("unreported");
   });
   it("keeps denied status and returns same state for no-ops", () => {
     const s = run([["step", { turnId: "t1", id: "a", kind: "tool", title: "x", status: "denied", startedAt: 2 }]]);

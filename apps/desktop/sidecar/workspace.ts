@@ -21,6 +21,7 @@ const isDir = (p: string) => { try { return statSync(p).isDirectory(); } catch {
 
 export class Workspace {
   private _cwd: string;
+  private _generation = 0;
   private recent: string[] = [];
   constructor(o: { cwd: string; file?: string; /** true when the folder was chosen explicitly (COATCARD_CWD) and must not be replaced by the last-used one */ explicit?: boolean }) {
     this._cwd = resolve(o.cwd);
@@ -31,6 +32,7 @@ export class Workspace {
   private explicit: boolean;
 
   get cwd(): string { return this._cwd; }
+  get generation(): number { return this._generation; }
 
   async load(): Promise<void> {
     if (!this.file) return;
@@ -39,7 +41,10 @@ export class Workspace {
       if (Array.isArray(j?.recent)) this.recent = j.recent.filter((x: unknown) => typeof x === "string" && isAbsolute(x)).slice(0, MAX_RECENT);
       // Reopen where the user left off, unless a folder was forced via COATCARD_CWD.
       const last = this.recent.find(isDir);
-      if (!this.explicit && last) this._cwd = last;
+      if (!this.explicit && last) {
+        this._cwd = last;
+        this._generation++;
+      }
     } catch { /* first run or unreadable: start empty */ }
   }
 
@@ -63,6 +68,7 @@ export class Workspace {
       throw new Error(e?.message === "not a directory" ? `Not a directory: ${p}` : `Folder does not exist: ${p}`);
     }
     this._cwd = real;
+    this._generation++;
     this.recent = [real, ...this.recent.filter((x) => !same(x, real))].slice(0, MAX_RECENT);
     if (this.file) await atomicWriteFile(this.file, JSON.stringify({ recent: this.recent }, null, 1)).catch(() => {});
     return this.info();

@@ -20,7 +20,8 @@ describe("spawn_agent", () => {
     const spawn = makeSpawnAgentTool({ model, registry: reg, permissions: perms, cwd: "." });
     reg.add(spawn);
     const out = await spawn.run({ task: "t", tools: ["echo", "spawn_agent"] }, { cwd: "." });
-    expect(out).toBe("child done");
+    expect(out).toContain('<agent-result name="sub-agent">');
+    expect(out).toContain("child done");
     expect(seen[0]).toContain("echo");
     expect(seen[0]).not.toContain("spawn_agent");
   });

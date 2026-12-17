@@ -1,7 +1,7 @@
 # @coatcard/desktop
 
 Voice-first desktop app. Electron shell + React/Vite UI + Node sidecar hosting the TS core.
-The sidecar owns all API keys (`GEMINI_API_KEYS` from env or `.env`); the renderer never sees them.
+Packaged Coatcard uses AI Magic sign-in for model service and in-app Connected Apps for Composio. The renderer never receives session credentials.
 
 ```
 renderer (React) <-- preload bridge (window.coatcard) / IPC --> Electron main --stdio JSON lines--> sidecar/server.ts --> core + voice
@@ -27,7 +27,7 @@ Live work panel events (additive; all carry the turn's `turnId`):
 - Voice tool calls emit `step` with `turnId:"voice"` and `id:"<name>-<n>"` (no `turn.start`/`turn.end`). Task runs are unchanged.
 - `chat.send {thinking:true}` also asks the model for a higher thinking budget (thought summaries are always requested; a model that rejects thinking config is retried without it automatically). Activity log: one extra `tool ... done` entry when a tool succeeds.
 
-Permissions: `permission.request {id,tool,risk,args,preview?,taskId?}` / `permission.cancel {id}`; answer with `permission.reply {id,decision:"allow"|"allow-always"|"deny"|"revise",feedback?:{text:string(1..2000),scope?:"content"|"design"|"both"}}` (`revise` requires `feedback.text`, does not run the tool, and makes the model rework and ask again; not available for voice requests; shows in the work log as a `denied` step with detail "Revision requested: ..."). When the tool supports edits the request also carries `editable` (e.g. `["format","theme","accent"]`; the original values are in `args`). `permission.preview {id,patch:{format?:"plain"|"professional"|"custom",theme?:"indigo"|"emerald"|"slate"|"sunset",accent?:"#rrggbb"}}` returns `{preview}` re-rendered deterministically with the patch merged (cumulative; no model call, no events); an empty patch `{}` resets to the original; the stored patch is applied when you reply `allow`/`allow-always`; unknown/answered ids, unknown keys or a non-editable tool are errors. `preview` (optional, email tools): `{kind:"email",from?,to,cc?,subject,html?,text,attachments?,note?}`, html capped at 300 KB; render `html` in a sandboxed iframe (`srcdoc`, no scripts) and fall back to `text`. `gmail_preview` additionally emits `tool.preview {preview,turnId?|taskId?}`.
+Permissions: `permission.request {id,tool,risk,args,preview?,taskId?}` / `permission.cancel {id}`; answer with `permission.reply {id,decision:"allow"|"allow-always"|"deny"|"revise",feedback?:{text:string(1..2000),scope?:"content"|"design"|"both"}}` (`revise` requires `feedback.text`, does not run the tool, and makes the model rework and ask again; not available for voice requests; shows in the work log as a `denied` step with detail "Revision requested: ..."). When the tool supports edits the request also carries `editable` (e.g. `["format","theme","accent"]`; the original values are in `args`). `permission.preview {id,patch:{format?:"plain"|"professional"|"custom",theme?:"indigo"|"emerald"|"slate"|"sunset",accent?:"#rrggbb"}}` returns `{preview}` re-rendered deterministically with the patch merged (cumulative; no model call, no events); an empty patch `{}` resets to the original; the stored patch is applied when you reply `allow`/`allow-always`; unknown/answered ids, unknown keys or a non-editable tool are errors. `preview` (optional, email tools): `{kind:"email",from?,to,cc?,subject,html?,text,attachments?,note?}`, html capped at 300 KB; render `html` in a sandboxed iframe (`srcdoc`, no scripts) and fall back to `text`. `tool.preview {preview,turnId?,taskId?}` is an optional preview event; it is not a promise that a Connected Apps action supports a rich mail preview.
 
 ### Questions (`ask_user`: the AI asks the user when it is unsure)
 | Method | Params | Result |
@@ -43,7 +43,7 @@ Event `question.request {id, turnId?, taskId?, header?, question, options?:[{lab
 
 Event `rag.status` (same shape) when the workspace opens, on every `workspace.set`, throttled while indexing, and when indexing finishes: show "Indexed N chunks" from `chunks` when `idle`. `disabled` = `COATCARD_RAG=off`; `refused` = the workspace guard declined (home/Documents/root folders, more than 50k files) with the reason in `message`; neither is an `error` event. Indexing is incremental and runs in the background; switching folders stops the previous run. The agents get `search_codebase`, `index_status`, `reindex`, `rag_scope` (the last two ask for permission); keyword-only search works without embeddings. See `packages/rag/README.md`.
 
-### Permission modes, plan mode, checkpoints, project info
+### Permission modes, plan mode, and project info
 Mode is per workspace (`<cwd>/.coatcard/settings.json` `{mode}`; `manual`, `auto-edit`, `plan` persist, **`allow-all` never does**: every start begins in the saved mode or `manual`). Switching workspace loads that workspace's mode.
 | Mode | Behaviour |
 |---|---|
@@ -57,12 +57,10 @@ Mode is per workspace (`<cwd>/.coatcard/settings.json` `{mode}`; `manual`, `auto
 | `mode.get` | `{}` | `{mode, persisted}` (`persisted:false` only for `allow-all`) |
 | `mode.set` | `{mode}` | `{mode}`; emits `mode`; saved to settings.json unless `allow-all`. Allowed at any time (also during a turn). Leaving `plan` by hand cancels a pending plan card |
 | `plan.reply` | `{id, decision:"approve-auto-edit"\|"approve-manual"\|"revise"\|"reject", feedback?:string(<=2000)}` | `{ok:true}`; unknown/duplicate id = error; `revise` requires `feedback` |
-| `checkpoint.list` | `{}` | `{checkpoints:[{id,createdAt,label,files,paths[<=200],skipped:[{path,reason}],bytes}]}` newest first (one per agent turn / task; label = the user text) |
-| `checkpoint.restore` | `{id}` | `{restored:[relative paths]}`; error while a chat/task runs. Restores files exactly (files that did not exist are deleted) and also undoes every NEWER checkpoint, newest first; the restored checkpoints are consumed |
 | `project.info` | `{refresh?:boolean}` | `{cwd,os,shell,git?:{branch,ahead?,behind?,staged,modified,untracked,deleted,conflicts,clean},packageManager?,packageName?,scripts?[],languages[],frameworks[],hasTests,text}`; `text` is the ~1.5 KB block the model sees (counts only, never file names or secrets) |
 
 Events: `mode {mode, reason?:"user"|"plan-approved"|"startup"}`; `plan.request {id, turnId?|taskId?, plan(markdown<=20000)}` and `plan.cancel {id}` (abort, shutdown, workspace switch, leaving plan mode by hand; the tool then sees a rejection). `step` events carry optional `approvedBy:"mode:auto-edit"|"mode:allow-all"|"rule"|"user"` (absent for plain read tools) so the work log can say why a tool ran without a prompt. `permission.request` additionally carries `risk` = the effective per-call risk and, for shell commands that can get a prefix rule, `prefix` (e.g. `"git diff"`); answer `permission.reply {decision:"allow-prefix", prefix?}` to remember it for the workspace (`<cwd>/.coatcard/permissions.json`; never offered for destructive/external calls, never matches chained commands). `allow-always` is still never honoured for shell tools.
-Tasks run with a snapshot of the mode active when they started (later mode changes do not affect them; a task started in plan mode cannot write). Voice sessions use the live mode; voice file edits are not checkpointed. The project context is computed once per workspace open (and on `project.info {refresh:true}`) and read by the next model call.
+Tasks run with a snapshot of the mode active when they started (later mode changes do not affect them; a task started in plan mode cannot write). Voice sessions use the live mode. The project context is computed once per workspace open (and on `project.info {refresh:true}`) and read by the next model call.
 
 ### Workspace
 | Method | Params | Result |
@@ -187,50 +185,59 @@ Desktop UI: the **Extensions** sidebar page has three tabs, Skills (`skills.*`),
 | Method | Params | Result |
 |---|---|---|
 | `suggest.mentions` | `{query, limit?}` (query without the `@`; limit 1..100, default 20) | `{items:[{kind:"file"\|"dir"\|"agent"\|"mcp", label, insertText, detail?, score}], capped?:true}`. Files/dirs are fuzzy-ranked (basename match, shallow first, recently attached files boosted), `.gitignore` + default ignores respected. Dirs end with `/`. `insertText` is what to put in the input (`@src/a.ts`, `@"my dir/a b.ts"` with quotes, `@agent-reviewer`). Enabled agents are included; MCP resources are not (no listing API yet). `capped` = workspace has more than 50k files |
-| `suggest.commands` | `{query, limit?}` (query without the `/`) | `{items:[{kind:"builtin"\|"skill"\|"command"\|"agent", name, description, argumentHint?, source, insertText, score}]}`. `source`: `builtin`, `skill`, `agent`, or `project`\|`user`\|`project-claude`\|`user-claude` for custom commands. Desktop-surface built-ins only (`help clear new mode undo checkpoints`). `insertText` is `/name ` (agents: `/agent <name> `) |
+| `suggest.commands` | `{query, limit?}` (query without the `/`) | `{items:[{kind:"builtin"\|"skill"\|"command"\|"agent", name, description, argumentHint?, source, insertText, score}]}`. `source`: `builtin`, `skill`, `agent`, or `project`\|`user`\|`project-claude`\|`user-claude` for custom commands. Desktop-surface built-ins only (`mode clear new`). `insertText` is `/name ` (agents: `/agent <name> `) |
 | `commands.expand` | `{name, args?}` (custom commands only; `name` may be `frontend:component`) | `{prompt, warnings:string[], mentions:[MentionMeta], shellCommands:string[]}` (preview of what `chat.send "/name args"` will send; nothing is executed). Unknown name = error |
 
 `MentionMeta = {kind:"file"\|"dir"\|"agent"\|"mcp", path, range?:{start,end}, bytes, truncated?:true, status:"attached"\|"refused"\|"missing"\|"skipped", reason?}`. `path` is workspace-relative with `/` (dirs end with `/`; agents: the agent name; mcp: `server:uri`).
 
 `chat.send {text}` now expands server-side (typed and voice-typed text share it):
 - `@` mentions: before the turn the sidecar emits `chat.user {text, mentions:[MentionMeta]}` (`text` = exactly what the user typed; render chips from `mentions`) and one `notice {level:"warn", message, taskId?}` per refused/missing/oversized/truncated mention (never silent). The model receives the original text followed by an `<attached-context>` block. History/sessions contain that expanded text: when rendering a loaded session, cut a user message at `"\n\n<attached-context>"` or `"\n\nThe user mentioned @agent-"` (core export `stripAttachments`).
-- `/` commands: `/mode <m>`, `/clear`, `/new`, `/undo` are handled without a model turn: result `{ok:true, command:{name, ok, message, action?:"confirm-undo", checkpoint?:{id,label,files,paths}}}`, plus event `command.result` (same object) and `chat.done {command:true}` (so a busy indicator always clears). `/undo` only returns the checkpoint: the UI must confirm, then call `checkpoint.restore {id}`. `/mode allow-all` is refused (use the mode selector). `/skill-name args` and custom `/name args` are expanded into a prompt and sent (the user bubble shows what was typed; `chat.user` carries `mentions` for `@` refs inside it). Unknown `/x` is sent as plain text.
+- `/` commands: `/mode <m>`, `/clear`, `/new` are handled without a model turn: result `{ok:true, command:{name, ok, message}}`, plus event `command.result` (same object) and `chat.done {command:true}` (so a busy indicator always clears). `/mode allow-all` is refused (use the mode selector). `/skill-name args` and custom `/name args` are expanded into a prompt and sent (the user bubble shows what was typed; `chat.user` carries `mentions` for `@` refs inside it). Unknown `/x` is sent as plain text.
 - `tasks.create {prompt, title?}` stores the prompt as typed and returns extra `mentions`/`warnings` (a dry run); the expansion happens when the task starts and emits `notice {taskId}`. Slash built-ins are not interpreted in tasks.
 - New events: `chat.user`, `notice`, `command.result` (all additive).
 
 ### Connections, settings, activity
 | Method | Params | Result |
 |---|---|---|
-| `connections.status` | `{}` | `[{id:"gemini"\|"github"\|"notion"\|"gmail",name,configured,detail}]` from env presence only (`"3 keys"`, `"token set"`, `"user@example.com configured"`; never a secret) |
-| `connections.test` | `{id}` | `{ok,message}`: a read-only call (gemini tiny generate; `gh_list_repos` limit 1; `notion_search` limit 1; `gmail_search` limit 1) with a 15 s timeout; messages are fixed strings or redacted errors, never remote data |
-| `settings.get` | `{}` | `{models,liveModels,keyCount}` (from `COATCARD_MODELS`, `COATCARD_LIVE_MODELS`, `GEMINI_API_KEYS`; never key values) |
+| `connections.status` | `{}` | Model connection status; Connected Apps status is separate. |
+| `connections.test` | model connection only | Read-only model/gateway check. First-party mail, GitHub and Notion actions are managed through Connected Apps, not direct probes. |
+| `settings.get` | `{}` | `{models,liveModels,keyCount}` (model choices and AI Magic sign-in state; never credential values) |
 | `activity.list` | `{}` | ring buffer (200), oldest first: `[{ts,kind:"tool"\|"task"\|"voice"\|"error"\|"session",title,status}]`; tool args are summarised and redacted (file contents never included). Event `activity {item}` for each new item. |
 
 ### Voice
-`voice.start`, `voice.audio {pcmBase64}`, `voice.text {text}`, `voice.stop`, with events `voice.audio`, `voice.transcript`, `voice.interrupted`, `voice.reconnect`, `voice.closed`. `client.gone` denies everything pending.
+The desktop requests `maya_chat` at Live setup. Maya routes spoken tool requests through the current chat agent, with its workspace, integrations, plan or editing mode, and permission cards. Approve or deny on screen. Ordinary speech cannot grant permissions. If a connected app is unavailable, check Settings. Typed attachments, @ mentions and slash commands still use the desktop chat path while the mic is active.
 
-The text agent, task agents and the voice session share one tool-registry builder (`sidecar/registry.ts`): fs, office, gmail, github, notion, decide, ask_user, rag (search_codebase etc.), spawn_agent. The system prompt includes `loadProjectInstructions(cwd)` and `DECISION_GUIDANCE`.
+Use `voice.start`, `voice.audio {pcmBase64}`, `voice.audioEnd`, `voice.text {text}`, `voice.thinking {enabled}` and `voice.stop`. Events include `voice.audio`, `voice.transcript`, `voice.interrupted`, `voice.work`, `voice.turnComplete` and `voice.closed`. A Live turn boundary may precede the spoken tool result. Desktop work finishes with `chat.done`. Disconnecting cancels pending approvals.
+
+Text and task agents obtain tools from `sidecar/registry.ts`, including local Files and Office tools and approved Composio account actions. Live Voice has its own capability limits and does not imply access to every tool. The system prompt includes `loadProjectInstructions(cwd)` and `DECISION_GUIDANCE`.
 
 ## Browser dev (no Electron needed)
 ```
 pnpm --filter @coatcard/desktop dev:web   # vite on :1420 + SSE/POST bridge on :8787 to the sidecar
 ```
-Open http://localhost:1420. Hold Space (or the orb) to talk, or enable Hands-free.
+Open http://localhost:1420. This development bridge can be used for Text Chat; native Live enrollment and microphone access require the desktop app.
 Bridge hardening: loopback only, Host/Origin allowlist (localhost/127.0.0.1 on the UI port; extra origins via `BRIDGE_ORIGINS`), 2 MiB body cap. Port busy? `BRIDGE_PORT=8788 VITE_BRIDGE=http://127.0.0.1:8788`.
 
-## Desktop (Electron)
-1. `pnpm install`. If the Electron binary is missing (pnpm skips postinstall scripts), run `node apps/desktop/node_modules/electron/install.js`.
-2. Put `GEMINI_API_KEYS=...` in `.env` (apps/desktop or repo root).
-3. `cd apps/desktop`, then `pnpm dev` (Vite on :1420 + Electron window) or `pnpm start` (builds `dist/`, runs Electron on it via a privileged `app://coatcard` scheme).
+## Packaged desktop setup
+1. In Settings > Connections, sign in with your AI Magic email and verification code. No API keys or environment file are needed for Chat, images, speech, or workspace indexing.
+2. Use Connected Apps to link supported accounts through Composio. A connected app is not equivalent to every native or local tool.
+3. If your account is eligible, choose Enable Live Voice and confirm device enrollment before starting the microphone. Enrollment may sign out another Coatcard installation. Text Chat works separately.
 
-Main process (`electron/main.mjs`) spawns `node --import tsx sidecar/server.ts` (override dir with `COATCARD_DESKTOP_DIR`), forwards its stdout lines to the renderer, handles `rpc_send`, restarts the sidecar up to 3 times if it dies (and surfaces an `error` event), and kills it on quit.
+## Desktop development (Electron)
+1. `pnpm install`. If the Electron binary is missing (pnpm skips postinstall scripts), run `node apps/desktop/node_modules/electron/install.js`.
+2. `cd apps/desktop`, then `pnpm dev` (Vite on :1420 + Electron window) or `pnpm start` (builds `dist/`, runs Electron on it via a privileged `app://coatcard` scheme).
+3. Sign in through the app to exercise normal onboarding. Optional developer configuration is separate from the installed app.
+
+Main process (`electron/main.mjs`) spawns `node --import tsx sidecar/server.ts` (developer builds can override the directory with `COATCARD_DESKTOP_DIR`), forwards its stdout lines to the renderer, handles `rpc_send`, restarts the sidecar up to 3 times if it dies (and surfaces an `error` event), and kills it on quit.
 The window is frameless (`frame:false`, min 900x600, size/position remembered in `userData/window-state.json`); the renderer draws the title bar.
 Preload (`electron/preload.cjs`) exposes only `window.coatcard = { send(line), onLine(cb), pickFolder(), openPath(path), openExternal(url), win }`: `pickFolder(): Promise<string|null>` (directory dialog), `openPath(path): Promise<void>`, `openExternal(url): Promise<void>` (only `http:`, `https:` and `mailto:` URLs, at most 2048 chars, parsed with `URL`, no credentials, no whitespace/control characters; the main process validates and calls `shell.openExternal`, anything else rejects) and `win = { minimize(), toggleMaximize(), close(), isMaximized(): Promise<boolean>, onMaximizeChange(cb): unsubscribe }`. `openPath` only acts on paths inside the current workspace (realpath containment; the main process asks the sidecar for the workspace). Folders and inert document/image types are opened; anything else (executables, scripts, shortcuts, installers, html/svg, macro Office files, unknown types) is only revealed with `showItemInFolder`. All IPC channels check the sender (`trustedSender`) and cap their inputs. In `dev:web` none of these window/dialog APIs exist; type a path into `workspace.set` instead.
 Hardening: contextIsolation, sandbox, no nodeIntegration, CSP set via session headers (self + Vite dev origin in dev), navigation and new windows blocked, permissions: only `media` (microphone) for the app's own origin; everything else denied. IPC is accepted only from the main window.
-Smoke check: `COATCARD_SMOKE=1 pnpm exec electron .` (after `pnpm build`; set `VITE_DEV_SERVER_URL=http://localhost:1420` with Vite running to test dev mode) opens a hidden window, verifies the bridge and context isolation, calls `workspace.get`, `sessions.list` and `connections.status` over IPC, checks the preload API shape and that `openPath` refuses paths outside the workspace, does a `chat.send` round trip when a Gemini key is configured, and exits 0/1.
+Smoke check: `COATCARD_SMOKE=1 pnpm exec electron .` (after `pnpm build`; set `VITE_DEV_SERVER_URL=http://localhost:1420` with Vite running to test dev mode) opens a hidden window, verifies the bridge and context isolation, calls `workspace.get`, `sessions.list` and `connections.status` over IPC, checks the preload API shape and that `openPath` refuses paths outside the workspace, does a `chat.send` round trip when a test AI Magic session is configured, and exits 0/1.
 
 ## Windows installer
 Run `pnpm --filter @coatcard/desktop package:win` from the repository root on Windows. The script builds the renderer, deploys production dependencies to a temporary stage, creates one offline NSIS installer EXE in `apps/desktop/release/`, installs it silently in an isolated temporary directory, smoke-tests the installed app, and uninstalls it. The sidecar runs under Electron's Node mode with `tsx`; the Composio master key stays on AiMagicBackend. The installer is unsigned, so Windows may show an unknown publisher warning.
+
+Installed Windows builds check GitHub Releases at startup and every 24 hours. Updates download automatically and install when you quit. Publish the installer, its blockmap, and `latest.yml` together to a stable release in `thecoatcard/MAYA-AI`. Installations older than 0.2.0 need one manual upgrade.
 
 ## Tests
 `pnpm --filter @coatcard/desktop test` (audio helpers, sidecar RPC dispatch, every new method with injected fakes in `sidecar/rpc.features.test.ts`, open-path policy and window-state sanitising in `electron/openPolicy.test.ts`). The Electron shell is only covered by the smoke check above; mic/audio are not automated.
@@ -262,35 +269,21 @@ Each task has its OWN mode (`manual|auto-edit|plan|allow-all`). Default at creat
 
 `Task` / `task.update` summaries / `tasks.list` / `tasks.get` carry `mode`. Task steps (`task.step {taskId, step}`) carry `approvedBy?:"mode:auto-edit"|"mode:allow-all"|"rule"|"user"`: the task's own mode, a stored rule, or a click. Only `manual` tasks (and any call that still must ask: external/destructive actions in every mode) produce `permission.request {taskId}`. A plan-mode task sends `plan.request {taskId}`; approving it changes only that task's mode (`task.update` with the new `mode`).
 
-### Connections in Settings (app-stored keys)
-Keys can be entered in the app. The Electron **main process** owns an encrypted store (`<userData>/secrets.json`, Electron `safeStorage`; names plain, values encrypted; refused when encryption is unavailable, e.g. Linux without a keyring: then use `.env`). The renderer never receives a secret back: only `{configured, masked:"ab***yz" (or "••••"), updatedAt}` plus non-secret settings. A corrupted file fails closed (nothing loaded, `corrupt:true`, `clear` resets it). Stored values override `.env` for the same names; clearing restores the `.env` value. The main process pushes them to the sidecar as the first line after every spawn and after each change (`secrets.apply`, accepted only with a main-process `"m:"` id and a fixed allowlist of names); the sidecar registers them for redaction. The chat agent is rebuilt (history kept) before its next turn so new keys apply at once; tasks and voice pick them up when they start.
+### Connections in Settings
 
-Preload (Electron only): `window.coatcard.secrets = { status(), set({service, fields}), clear({service}) }` over IPC `secrets_status` / `secrets_set` / `secrets_clear` (sender must be the app's own main frame; strict zod schemas).
-- `status() -> {available:boolean, reason?, corrupt?, services:{gemini,mail,github,notion}}`; when `available:false` (no secure storage) `services` is `{}` and `reason` says to use `.env`.
-  - `gemini: {configured, count, keys:[{index,masked}], models:string[], liveModels:string[], decisionModel:string|null, updatedAt}`
-  - `mail: {configured, provider:"gmail"|"outlook"|"custom", user, masked (password), imapHost, imapPort, smtpHost, smtpPort, updatedAt}` (hosts/ports are `null` for Gmail: the built-in defaults)
-  - `github` / `notion: {configured, masked, updatedAt}`
-- `set({service, fields}) -> {ok:true, status:<that service>, applied?:false} | {ok:false, error}`. `fields` (all strict, partial updates merge):
-  - gemini: `{keys?:string[] (ADD; 20-200 chars of A-Za-z0-9._-), removeKeys?:number[] (indexes from status), models?:string[]|null, liveModels?:string[]|null, decisionModel?:string|null}` (max 10 keys, 12 models)
-  - mail: `{provider?, user?, appPassword?(8-200 chars, spaces ok), imapHost?, imapPort?, smtpHost?, smtpPort?}`; hosts are bare hostnames (no scheme, path, credentials or spaces), ports 1-65535. `gmail` = imap.gmail.com:993 / smtp.gmail.com:465 (nothing stored); `outlook` = outlook.office365.com:993 / smtp.office365.com:587 (STARTTLS); `custom` needs `imapHost` and `smtpHost` (ports default 993 / 465). Port 465 and 993 use implicit TLS, 587 requires STARTTLS, 143 uses STARTTLS. An omitted `appPassword` keeps the stored one.
-  - github / notion: `{token}` (20-255 chars of A-Za-z0-9_.-)
-- `clear({service}) -> {ok:true, status} | {ok:false, error}` removes that service's stored values.
-- Errors are short fixed texts and never contain an input value.
+Use AI Magic sign-in for the managed session and Connected Apps for first-party Gmail/mail, Notion, or GitHub account actions. Connected Apps uses Composio and the authorized account; an unavailable toolkit or action does not fall back to SMTP/IMAP or a direct provider API. Review external and destructive connected actions before approval.
 
-Sidecar RPC (also what `dev:web` sees):
-| Method | Params | Result |
-|---|---|---|
-| `connections.status` | `{}` | as before, plus per entry `source?:"app"\|"env"`, `masked?`, gemini `keys?:[{index,masked,source}]`, gmail `user?` (only when configured). |
-| `connections.test` | `{service:"gemini"\|"mail"\|"gmail"\|"github"\|"notion", index?}` (or legacy `{id}`) | `{ok, message, detail}` (legacy `{id}` form: `{ok,message}`). User-initiated, **read-only**, 15 s timeout: Gemini = list one model with the key at `index` (default 0); mail = IMAP login + logout (nothing is read or sent); GitHub = `GET /user`; Notion = `GET /users/me`. Messages are fixed or redacted. |
-| `secrets.status` / `secrets.set` / `secrets.clear` | any | always `{available:false, reason}`: this process cannot store keys. In `dev:web` (no Electron, so no `window.coatcard.secrets`) the Settings UI should fall back to the read-only `connections.status`. |
+- Electron manages supported local settings and credentials in OS-protected storage and does not return credential values to the renderer. AI Magic and Live Voice authorization remain separate from the Connected Apps authorization.
+- The app no longer accepts, reads for integrations, or forwards legacy direct mailbox or provider credentials. This deactivation does not claim to erase older saved configuration or unlink a previously authorized Composio account.
+- `connections.status` and `connections.test` are for model connection settings, not mailbox or GitHub/Notion probes. In the development web UI, the Electron storage bridge is unavailable; only the supported read-only status path applies.
+- `connections.changed` tells the UI to refresh its supported settings view after an applied settings change. Connection state and tool availability should not imply that every provider action is available.
 
-Event `connections.changed {names:[env names]}` fires after keys were applied (refresh `connections.status`).
 
 Wire limits: one JSON-RPC line may be up to 24 MiB (was 2 MiB / 4 MiB) so `chat.send` can carry 4 images; the `dev:web` bridge body cap is 24 MiB as well.
 
 ## Renderer UI for images, task modes and Settings
 
-- **Settings** is one page that shows one section at a time (General, Appearance, Connections, Files and working folder, Agents and permissions, Memory and data, Privacy and security, Shortcuts, About). The Settings side bar is the section list while it is on screen; otherwise the page draws the same list itself (a left list, or a tab strip when narrow), so there is never a duplicate. "Connections" is no longer an activity: the status bar "Gemini: N keys" item and every other link open Settings > Connections (`openSettingsSection(wb, "connections")`). The Connections section uses `window.coatcard.secrets` (Electron) or, in the mock, an in-memory store (`mock/secretsMock.ts`); without a bridge (`dev:web`) it is a read-only status view that points at `.env`. Nothing secret is ever written to localStorage; typed secrets live in component state until saved.
+- **Settings** is one page that shows one section at a time (General, Appearance, Connections, Files and working folder, Agents and permissions, Memory and data, Privacy and security, Shortcuts, About). The Settings side bar is the section list while it is on screen; otherwise the page draws the same list itself (a left list, or a tab strip when narrow), so there is never a duplicate. "Connections" is no longer an activity: the AI Magic account status item and every other link open Settings > Connections (`openSettingsSection(wb, "connections")`). The Connections section uses `window.coatcard.secrets` (Electron) or, in the mock, an in-memory store (`mock/secretsMock.ts`); without a bridge (`dev:web`) it is a read-only status view that points at desktop sign-in. Nothing secret is ever written to localStorage; typed secrets live in component state until saved.
 - **Images**: Ctrl+V of a clipboard picture (text on the clipboard always wins), drag-drop of OS files and the image button feed one tray above the message box and the new-task box (`hooks/useImageTray.ts`, limits in `lib/images.ts`: png/jpeg/webp/gif, 5 MB each, 4 per message, 12 MB total). Pictures with a long side over 2048 px are re-encoded through a canvas first, only when that is smaller (GIFs are never touched). Bubbles and loaded sessions show thumbnails fetched lazily with `attachments.get` into an LRU of object URLs (`lib/attachmentCache.ts`); "Save to working folder" calls `attachments.saveToFolder` and a toast offers to insert the returned `@mention`. Voice mode disables the attach button.
 - **Task mode**: the new-task box has a mode picker (default = the current global mode, nothing is sent unless you pick one; Allow all goes through the confirmation and sends `confirmAllowAll: true`). Task cards, the detail header and the Tasks side bar rows show the task's own mode; queued and running tasks can change it (`tasks.setMode`).
 - **Dialogs and popovers** (`ConfirmDialog`, image preview, `Popover`, context menus) render in a portal at the document root: a workbench zone uses `contain: layout; overflow: hidden`, which would otherwise re-anchor and clip a fixed overlay inside the side bar.

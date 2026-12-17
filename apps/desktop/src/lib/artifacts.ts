@@ -55,8 +55,8 @@ export function renamedPath(path: string, newName: string): string {
   return (i >= 0 ? path.slice(0, i + 1) : "") + newName;
 }
 
-export const withRenamed = (list: ArtifactInfo[], path: string, newName: string): ArtifactInfo[] =>
-  list.map((a) => (a.path === path ? { ...a, path: renamedPath(a.path, newName), name: newName, kind: kindFor(newName) } : a));
+export const withRenamed = (list: ArtifactInfo[], path: string, newName: string, confirmedPath = renamedPath(path, newName)): ArtifactInfo[] =>
+  list.map((a) => (a.path === path ? { ...a, path: confirmedPath, name: newName, kind: kindFor(newName) } : a));
 export const withoutPath = (list: ArtifactInfo[], path: string): ArtifactInfo[] => list.filter((a) => a.path !== path);
 
 const KIND_BY_TYPE: Partial<Record<ArtType, ArtifactInfo["kind"]>> = { doc: "docx", slides: "pptx", sheet: "xlsx", pdf: "pdf", image: "image" };

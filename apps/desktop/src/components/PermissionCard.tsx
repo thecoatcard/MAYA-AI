@@ -9,6 +9,7 @@ import { Button, Tag } from "../ui/index.js";
 import { EmailPreview } from "./EmailPreview.js";
 import { EmailRevisePanel } from "./EmailRevisePanel.js";
 import { PermArgs, PermNote } from "./PermExtras.js";
+import "../styles/approvalCards.css";
 import { useCollapse, useEnter } from "../hooks/useMotion.js";
 
 interface Props {
@@ -41,6 +42,11 @@ const RISK_NOTE: Record<string, string> = {
   external: "Can affect external services or data",
 };
 
+const ACTION_LABEL: Readonly<Record<string, string>> = {
+  edit_file: "Edit a file", write_file: "Write a file", bash: "Run a command",
+  gmail_send: "Send an email", create_agent: "Create an agent",
+};
+
 function SimplePerm({ perm, onReply }: Pick<Props, "perm" | "onReply">) {
   const ref = useRef<HTMLElement>(null);
   useEnter(ref, "fadeUp");
@@ -50,13 +56,16 @@ function SimplePerm({ perm, onReply }: Pick<Props, "perm" | "onReply">) {
   return (
     <section ref={ref} className={`int perm ${perm.risk}`} data-tone={tone === "neutral" ? undefined : tone} role="alertdialog" aria-label={`${perm.tool} needs approval, risk ${perm.risk}`}>
       <div className="int-head">
-        <AlertIcon size={16} /><span className="int-title"><b>{perm.tool}</b> wants to run</span>
+        <AlertIcon size={16} /><span className="int-title">{Object.hasOwn(ACTION_LABEL, perm.tool) ? ACTION_LABEL[perm.tool] : "Review a tool action"}</span>
         <Tag className="risk" tone={tone} title={note} aria-label={`Risk: ${perm.risk}${note ? `. ${note}` : ""}`}>{perm.risk}</Tag>
       </div>
-      <PermNote note={perm.note} />
-      <PermArgs args={perm.args} />
+      <div className="perm-review-details">
+        <p className="perm-scope"><code>{perm.tool}</code> · {note ?? "Tool action"}.</p>
+        <PermNote note={perm.note} />
+        <PermArgs args={perm.args} />
+      </div>
       <div className="int-actions">
-        <Button variant="primary" size="sm" onClick={() => onReply(perm, "allow")}>Allow once</Button>
+        <Button variant="primary" size="sm" onClick={() => onReply(perm, "allow")}>Approve once</Button>
         {prefix && <Button size="sm" className="perm-prefix" onClick={() => onReply(perm, "allow-prefix")} title="Remember this command prefix for this folder. Chained commands still ask.">Always allow <code>{prefixLabel(prefix)}</code></Button>}
         {canAlwaysAllow(perm.tool, perm.risk) && <Button size="sm" onClick={() => onReply(perm, "allow-always")}>Always allow</Button>}
         <Button size="sm" onClick={() => onReply(perm, "deny")}>Deny</Button>
@@ -66,6 +75,19 @@ function SimplePerm({ perm, onReply }: Pick<Props, "perm" | "onReply">) {
 }
 
 export function PermissionCard({ perm, onReply, onPreview, onRevise }: Props) {
+  if (perm.fileDiff) {
+    const { path, offset, removed, added } = perm.fileDiff;
+    return <section className="int perm write" data-tone="info" role="alertdialog" aria-label="Approve exact workspace file edit">
+      <div className="int-head"><AlertIcon size={16} /><span className="int-title">Edit <b>{path}</b></span></div>
+      <p>One replacement at offset {offset}. Quoted text preserves whitespace. Approving applies this edit once.</p>
+      <strong>Remove</strong><pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{JSON.stringify(removed)}</pre>
+      <strong>Add</strong><pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{JSON.stringify(added)}</pre>
+      <div className="int-actions">
+        <Button variant="primary" size="sm" onClick={() => onReply(perm, "allow")}>Approve this edit</Button>
+        <Button size="sm" onClick={() => onReply(perm, "deny")}>Deny</Button>
+      </div>
+    </section>;
+  }
   if (perm.revised !== undefined) return <RevisionNote perm={perm} />;
   if (isEmailPreview(perm.preview)) return <EmailCard perm={perm} email={perm.preview} onReply={onReply} onPreview={onPreview} onRevise={onRevise} />;
   return <SimplePerm perm={perm} onReply={onReply} />;

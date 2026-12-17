@@ -4,6 +4,7 @@ import { isUnsupported } from "../transport.js";
 import type { SessionInfo, Workspace } from "../lib/types.js";
 
 export type BackendState = "connecting" | "ready" | "offline";
+export type HistoryState = "loading" | "ready" | "unavailable";
 
 /** Workspace folder, conversation list and backend liveness. All calls degrade gracefully on older backends. */
 export function useWorkspace(tp: Transport) {
@@ -12,6 +13,9 @@ export function useWorkspace(tp: Transport) {
   const [backend, setBackend] = useState<BackendState>("connecting");
   const [pendingChanges, setPendingChanges] = useState(0);
   const refreshId = useRef(0);
+  const historyId = useRef(0);
+  const folder = useRef<string | null>(null);
+  const [historyState, setHistoryState] = useState<HistoryState>("loading");
 
   const answered = useCallback((e?: unknown) => {
     // Any reply (even "unknown method") proves the sidecar is alive; only a timeout means it is not.
@@ -19,24 +23,69 @@ export function useWorkspace(tp: Transport) {
   }, []);
 
   const refreshSessions = useCallback(() => {
-    tp.request<SessionInfo[]>("sessions.list").then((r) => { setSessions(Array.isArray(r) ? r : []); answered(); }, answered);
+    const id = ++historyId.current;
+    setHistoryState("loading");
+    void tp.request<SessionInfo[]>("sessions.list").then((r) => {
+      if (id !== historyId.current) return;
+      if (!Array.isArray(r)) { setHistoryState("unavailable"); answered(); return; }
+      setSessions(r);
+      setHistoryState("ready");
+      answered();
+    }, (e) => {
+      if (id !== historyId.current) return;
+      setHistoryState("unavailable");
+      answered(e);
+    });
   }, [tp, answered]);
+
+  const changedFolder = useCallback((cwd: string) => {
+    if (folder.current === cwd) return;
+    const before = folder.current;
+    folder.current = cwd;
+    if (before === null) return;
+    historyId.current++;
+    setSessions([]);
+    refreshSessions();
+  }, [refreshSessions]);
 
   const refreshWorkspace = useCallback(() => {
     const id = ++refreshId.current;
     tp.request<Workspace>("workspace.get").then((r) => {
-      if (id === refreshId.current) setWorkspace(r);
+      if (id === refreshId.current && r && typeof r.cwd === "string") {
+        changedFolder(r.cwd);
+        setWorkspace(r);
+      }
       answered();
     }, answered);
-  }, [tp, answered]);
+  }, [tp, answered, changedFolder]);
 
-  useEffect(() => { refreshWorkspace(); refreshSessions(); }, [refreshWorkspace, refreshSessions]);
-  useEffect(() => tp.onEvent((ev) => { if (ev === "session") refreshSessions(); if (ev === "text") setBackend("ready"); }), [tp, refreshSessions]);
+  useEffect(() => {
+    refreshWorkspace();
+    refreshSessions();
+    return () => { refreshId.current++; historyId.current++; };
+  }, [refreshWorkspace, refreshSessions]);
+  useEffect(() => tp.onEvent((ev, d) => {
+    if (ev === "session") refreshSessions();
+    if (ev === "text") setBackend("ready");
+    if (ev === "workspace" && d && typeof d.cwd === "string") {
+      refreshId.current++;
+      changedFolder(d.cwd);
+      setWorkspace((prev) => ({ ...(prev ?? {}), cwd: d.cwd, name: String(d.name ?? prev?.name ?? ""), ...(typeof d.trusted === "boolean" ? { trusted: d.trusted } : {}) }));
+    }
+  }), [tp, refreshSessions, changedFolder]);
+
+  const setWorkspaceTrust = useCallback(async (trusted: boolean) => {
+    const r = await tp.request<Workspace>("workspace.trust", { trusted });
+    setWorkspace((prev) => ({ ...(prev ?? {}), ...r }));
+    return r;
+  }, [tp]);
 
   const changeWorkspace = useCallback(async (path: string) => {
     setPendingChanges((n) => n + 1);
     try {
       const r = await tp.request<Workspace>("workspace.set", { path });
+      if (!r || typeof r.cwd !== "string" || !r.cwd) throw new Error("The working folder was not confirmed.");
+      changedFolder(r.cwd);
       setWorkspace(r);
       refreshWorkspace();
       refreshSessions();
@@ -44,7 +93,7 @@ export function useWorkspace(tp: Transport) {
     } finally {
       setPendingChanges((n) => n - 1);
     }
-  }, [tp, refreshWorkspace, refreshSessions]);
+  }, [tp, refreshWorkspace, refreshSessions, changedFolder]);
 
-  return { workspace, sessions, backend, changingWorkspace: pendingChanges > 0, refreshSessions, refreshWorkspace, changeWorkspace };
+  return { workspace, sessions, historyState, backend, changingWorkspace: pendingChanges > 0, refreshSessions, refreshWorkspace, changeWorkspace, setWorkspaceTrust };
 }

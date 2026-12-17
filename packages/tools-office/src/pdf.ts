@@ -3,7 +3,8 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFPage } from "pdf-lib";
 import type { Tool } from "@coatcard/core";
-import { inside, blockSchema, stripInlineMd, rectangular, type Block } from "./util.js";
+import { inside, blockSchema, stripInlineMd, rectangular, resolveSafeDocumentPath, type Block } from "./util.js";
+import { hexToRgbTuple, resolveDocTheme } from "./theme.js";
 
 /**
  * Text is rendered with the standard Helvetica/Courier fonts (WinAnsi / Latin-1 + typographic punctuation).
@@ -66,15 +67,28 @@ function hardWrap(text: string, font: PDFFont, size: number, width: number): str
   return out;
 }
 
+// Compare just the opening title, not chapter or section headings later in the document.
+function titleKey(text: string): string {
+  return stripInlineMd(text).normalize("NFKC").toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ").trim()
+    .replace(/\bquick reference\b/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function numberedText(text: string, number: number): string {
+  const prefix = new RegExp("^\\s*" + number + "[.)][ \\t]+(?=\\S)");
+  return text.replace(prefix, "");
+}
+
 const PW = 595, PH = 842, M = 54;
 const INK = rgb(0.1, 0.1, 0.12);
-const ACCENT = rgb(0.12, 0.23, 0.37);
 
 export const createPdf: Tool = {
   name: "create_pdf",
   description:
     "Create a PDF (A4, auto-paginated, wrapped text, page numbers). blocks (in order): heading {level 1-6,text}, paragraph {text}, bullets {items}, numbered {items}, " +
     "table {rows (string[][]), header? default true} drawn as a bordered grid with wrapped cells, code {text}, pagebreak. Optional: title (large title on first page + metadata), pageNumbers (default true). " +
+    "Numbered items are plain strings without number prefixes. If title is provided, start blocks with content, not the same title again. " +
+    "For a book or study guide, supply real chapter content, examples, and practice at the requested depth; a write receipt only reports pages produced. Set studyBook for a technical teaching manuscript to catch outline-only input. " +
     "Limitation: only Latin-1 text renders (accents OK, smart quotes/bullets OK); CJK, emoji and other scripts become '?' - use create_docx for those.",
   risk: "write",
   schema: z.object({
@@ -82,9 +96,38 @@ export const createPdf: Tool = {
     blocks: z.array(blockSchema),
     title: z.string().optional(),
     pageNumbers: z.boolean().optional(),
+    studyBook: z.boolean().optional().describe("For a technical study book, require developed chapters and a worked code block before writing. Does not assess semantic quality."),
   }),
-  async run({ path, blocks, title, pageNumbers }, { cwd }) {
-    const abs = inside(cwd, path);
+  async run(args, { cwd }) { return renderPdf(args, cwd); },
+};
+
+export async function renderPdf(
+  { path, blocks, title, pageNumbers, studyBook }: { path: string; blocks: Block[]; title?: string; pageNumbers?: boolean; studyBook?: boolean },
+  cwd: string, exclusive = false,
+): Promise<string> {
+    if (studyBook) {
+      let developedChapters = 0;
+      let chapter = false, prose = false, workedCode = false;
+      for (const block of blocks as Block[]) {
+        if (block.type === "heading" && block.level === 1) {
+          if (chapter && prose) developedChapters++;
+          chapter = true;
+          prose = false;
+        } else if (chapter && block.type === "paragraph" && block.text.trim()) prose = true;
+        else if (chapter && block.type === "code" && block.text.trim()) workedCode = true;
+      }
+      if (chapter && prose) developedChapters++;
+      if (developedChapters < 2 || !workedCode) {
+        const missing = [
+          developedChapters < 2 ? "need at least two level-1 chapter headings, each followed by a nonempty paragraph before the next level-1 heading (found " + developedChapters + ")" : "",
+          !workedCode ? "need a nonempty code block under a chapter" : "",
+        ].filter(Boolean).join("; ");
+        throw new Error("The study-book draft is still an outline: " + missing + ". List blocks require items. For a long book, use draft_pdf_chapter then assemble_pdf_book; repair only the affected chapter. No PDF was written.");
+      }
+    }
+    const abs = exclusive ? await resolveSafeDocumentPath(cwd, path) : inside(cwd, path);
+    const docTheme = await resolveDocTheme(cwd);
+    const accentColor = rgb(...hexToRgbTuple(docTheme.colors.primary));
     const doc = await PDFDocument.create();
     const font = await doc.embedFont(StandardFonts.Helvetica);
     const bold = await doc.embedFont(StandardFonts.HelveticaBold);
@@ -111,26 +154,42 @@ export const createPdf: Tool = {
     };
     const sizes = [22, 17, 14, 12.5, 11.5, 11];
 
-    if (title) { draw(title, bold, 26, 0, undefined, ACCENT); y -= 6; page.drawLine({ start: { x: M, y }, end: { x: PW - M, y }, thickness: 1.2, color: ACCENT }); y -= 10; }
+    if (title) { draw(title, bold, 26, 0, undefined, accentColor); y -= 6; page.drawLine({ start: { x: M, y }, end: { x: PW - M, y }, thickness: 1.2, color: accentColor }); y -= 10; }
 
-    for (const b of blocks as Block[]) {
+    const opening = blocks[0];
+    const key = title ? titleKey(title) : "";
+    const start = !studyBook && !exclusive && key && opening?.type === "heading" && opening.level <= 2 &&
+      titleKey(opening.text) === key ? 1 : 0;
+    for (let index = start; index < blocks.length; index++) {
+      const b = blocks[index]!;
       if (b.type === "heading") {
         const sz = sizes[b.level - 1] ?? 11;
         ensure(sz * 1.35 + 60); // keep with next lines
         y -= b.level <= 2 ? 10 : 6;
-        draw(b.text, bold, sz, 0, undefined, ACCENT);
+        draw(b.text, bold, sz, 0, undefined, accentColor);
         y -= 2;
       } else if (b.type === "paragraph") { draw(b.text, font, 11); y -= 6; }
       else if (b.type === "bullets") { for (const i of b.items) draw(i, font, 11, 18, "•"); y -= 6; }
-      else if (b.type === "numbered") { b.items.forEach((i, n) => draw(i, font, 11, 22, `${n + 1}.`)); y -= 6; }
+      else if (b.type === "numbered") { b.items.forEach((i, n) => draw(numberedText(i, n + 1), font, 11, 22, `${n + 1}.`)); y -= 6; }
       else if (b.type === "pagebreak") newPage();
       else if (b.type === "code") {
-        const sz = 9, lh = sz * 1.3;
-        for (const l of hardWrap(clean(b.text), mono, sz, PW - 2 * M - 12)) {
-          ensure(lh);
-          page.drawRectangle({ x: M, y: y - lh + 2, width: PW - 2 * M, height: lh, color: rgb(0.95, 0.95, 0.96) });
-          y -= lh;
-          line(l, mono, sz, M + 6);
+        const sz = 9, lh = 13, pad = 4;
+        const lines = hardWrap(clean(b.text), mono, sz, PW - 2 * M - 12);
+        let offset = 0;
+        while (offset < lines.length) {
+          ensure(lh + 2 * pad);
+          const count = Math.min(lines.length - offset, Math.floor((y - M - 2 * pad) / lh));
+          const top = y;
+          const height = count * lh + 2 * pad;
+          // Paint the panel once per page, BEFORE the glyphs. Another row's
+          // rectangle must never paint over the previous row's baseline.
+          page.drawRectangle({ x: M, y: top - height, width: PW - 2 * M, height, color: rgb(0.95, 0.95, 0.96) });
+          for (let i = 0; i < count; i++) {
+            y = top - pad - sz - i * lh;
+            line(lines[offset + i]!, mono, sz, M + 6);
+          }
+          y = top - height;
+          offset += count;
         }
         y -= 8;
       } else {
@@ -161,7 +220,7 @@ export const createPdf: Tool = {
           let x = M;
           const top = y;
           wrapped.forEach((ls, i) => {
-            page.drawRectangle({ x, y: top - h, width: widths[i]!, height: h, borderColor: rgb(0.75, 0.75, 0.78), borderWidth: 0.6, color: isHeader ? ACCENT : undefined });
+            page.drawRectangle({ x, y: top - h, width: widths[i]!, height: h, borderColor: rgb(0.75, 0.75, 0.78), borderWidth: 0.6, color: isHeader ? accentColor : undefined });
             ls.forEach((l, k) => { if (l) page.drawText(l, { x: x + pad, y: top - pad - sz - k * lh + 2, size: sz, font: f, color: isHeader ? rgb(1, 1, 1) : INK }); });
             x += widths[i]!;
           });
@@ -179,11 +238,12 @@ export const createPdf: Tool = {
       });
     }
     await mkdir(dirname(abs), { recursive: true });
-    await writeFile(abs, await doc.save());
+    const bytes = await doc.save();
+    if (exclusive) await writeFile(await resolveSafeDocumentPath(cwd, path), bytes, { flag: "wx" });
+    else await writeFile(abs, bytes);
     const warn = clean.stats.replaced ? ` Warning: ${clean.stats.replaced} character(s) outside Latin-1 (e.g. CJK/emoji) were replaced with '?'; use create_docx to keep them.` : "";
     return `Wrote ${doc.getPageCount()} page(s) to ${path}.${warn}`;
-  },
-};
+}
 
 export const mergePdf: Tool = {
   name: "merge_pdf",

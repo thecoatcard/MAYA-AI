@@ -2,10 +2,11 @@
 //
 // File: <userData>/secrets.json  {version:1, entries:{ENV_NAME:{v:<base64 safeStorage ciphertext>, t:<ISO time>}}}
 // Names are plain, values are encrypted with Electron's safeStorage (DPAPI / Keychain / libsecret). If encryption is not
-// available the store REFUSES to save (the UI is told to use .env); a corrupted file fails closed (nothing is loaded and
+// available the store refuses to save and asks you to enable secure storage. A corrupted file fails closed (nothing is loaded and
 // nothing is overwritten until the user clears it). The renderer only ever receives {configured, masked, updatedAt}
-// plus non-secret settings (mail address, hosts, ports, model names).
+// plus non-secret AiMagic account and model settings.
 import fs from "node:fs";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { z } from "zod";
 
@@ -17,29 +18,15 @@ export const ENV_NAMES = {
   COATCARD_MODELS: false,
   COATCARD_LIVE_MODELS: false,
   COATCARD_DECISION_MODEL: false,
-  COATCARD_MAIL_PROVIDER: false,
-  GMAIL_USER: false,
-  GMAIL_APP_PASSWORD: true,
-  GMAIL_IMAP_HOST: false,
-  GMAIL_IMAP_PORT: false,
-  GMAIL_SMTP_HOST: false,
-  GMAIL_SMTP_PORT: false,
-  GITHUB_TOKEN: true,
-  NOTION_TOKEN: true,
 };
-export const SERVICES = ["aimagic", "mail", "github", "notion"];
-const SERVICE_NAMES = {
-  aimagic: ["AIMAGIC_TOKEN", "AIMAGIC_EMAIL", "AIMAGIC_BASE_URL", "COATCARD_MODELS", "COATCARD_LIVE_MODELS", "COATCARD_DECISION_MODEL"],
-  mail: ["COATCARD_MAIL_PROVIDER", "GMAIL_USER", "GMAIL_APP_PASSWORD", "GMAIL_IMAP_HOST", "GMAIL_IMAP_PORT", "GMAIL_SMTP_HOST", "GMAIL_SMTP_PORT"],
-  github: ["GITHUB_TOKEN"],
-  notion: ["NOTION_TOKEN"],
-};
-export const MAX_GEMINI_KEYS = 10;
-export const MAIL_PROVIDERS = {
-  gmail: { imapHost: "imap.gmail.com", imapPort: 993, smtpHost: "smtp.gmail.com", smtpPort: 465 },
-  outlook: { imapHost: "outlook.office365.com", imapPort: 993, smtpHost: "smtp.office365.com", smtpPort: 587 },
-  custom: {},
-};
+// These legacy ciphertext entries are retained verbatim for existing installations.
+// They are never decrypted, exposed, mutated through IPC, or applied to the sidecar.
+const ARCHIVED_ENV_NAMES = new Set([
+  "COATCARD_MAIL_PROVIDER", "GMAIL_USER", "GMAIL_APP_PASSWORD", "GMAIL_IMAP_HOST",
+  "GMAIL_IMAP_PORT", "GMAIL_SMTP_HOST", "GMAIL_SMTP_PORT", "GITHUB_TOKEN", "NOTION_TOKEN",
+]);
+export const SERVICES = ["aimagic"];
+const SERVICE_NAMES = { aimagic: Object.keys(ENV_NAMES) };
 
 /** A short, user-safe problem. Messages are fixed text: they never contain input values. */
 export class SecretError extends Error {
@@ -50,14 +37,8 @@ export class SecretError extends Error {
 export const maskSecret = (v) => { const s = String(v ?? "").trim(); return s.length >= 12 ? `${s.slice(0, 2)}***${s.slice(-2)}` : "••••"; };
 
 // ---- validation (strict: unknown fields are rejected) ----
-const HOST = /^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
-const NOCTL = /^[^\u0000-\u001f\u007f]*$/;
-const apiKey = z.string().trim().regex(/^[A-Za-z0-9._-]{20,200}$/);
 const modelName = z.string().trim().regex(/^[A-Za-z0-9._:/-]{1,80}$/);
 const modelList = z.array(modelName).max(12).nullable();
-const token = z.string().trim().regex(/^[A-Za-z0-9_.-]{20,255}$/);
-const host = z.string().trim().regex(HOST);
-const port = z.number().int().min(1).max(65535);
 export const fieldSchemas = {
   aimagic: z.object({
     token: z.string().trim().min(10).max(4000).nullable().optional(),
@@ -67,17 +48,6 @@ export const fieldSchemas = {
     liveModels: modelList.optional(),
     decisionModel: modelName.nullable().optional(),
   }).strict(),
-  mail: z.object({
-    provider: z.enum(["gmail", "outlook", "custom"]).optional(),
-    user: z.string().trim().min(3).max(254).regex(/^[^\s<>"'`\\]+$/).optional(),
-    appPassword: z.string().trim().min(8).max(200).regex(NOCTL).optional(),
-    imapHost: host.optional(),
-    imapPort: port.optional(),
-    smtpHost: host.optional(),
-    smtpPort: port.optional(),
-  }).strict(),
-  github: z.object({ token }).strict(),
-  notion: z.object({ token }).strict(),
 };
 export const setSchema = z.object({ service: z.enum(SERVICES), fields: z.record(z.string(), z.unknown()) }).strict();
 export const clearSchema = z.object({ service: z.enum(SERVICES) }).strict();
@@ -98,10 +68,10 @@ export function createSecretStore({ file, safeStorage, now = () => new Date() })
 
   const availability = () => {
     try {
-      if (!safeStorage || !safeStorage.isEncryptionAvailable()) return { available: false, reason: "Secure storage is not available on this system. Put your keys in the .env file instead." };
-      if (safeStorage.getSelectedStorageBackend?.() === "basic_text") return { available: false, reason: "No system keyring was found, so keys cannot be stored securely. Put them in the .env file instead." };
+      if (!safeStorage || !safeStorage.isEncryptionAvailable()) return { available: false, reason: "Secure storage is unavailable. Enable your system credential store and restart Coatcard to sign in." };
+      if (safeStorage.getSelectedStorageBackend?.() === "basic_text") return { available: false, reason: "No system keyring was found. Enable your system credential store and restart Coatcard to sign in." };
       return { available: true };
-    } catch { return { available: false, reason: "Secure storage is not available on this system. Put your keys in the .env file instead." }; }
+    } catch { return { available: false, reason: "Secure storage is unavailable. Enable your system credential store and restart Coatcard to sign in." }; }
   };
 
   /** @returns {{ corrupt: boolean, entries: Record<string, {v:string,t:string}> }} */
@@ -111,7 +81,7 @@ export function createSecretStore({ file, safeStorage, now = () => new Date() })
     try {
       const j = fileSchema.parse(JSON.parse(text));
       const entries = {};
-      for (const [k, v] of Object.entries(j.entries)) if (Object.hasOwn(ENV_NAMES, k)) entries[k] = v;
+      for (const [k, v] of Object.entries(j.entries)) if (Object.hasOwn(ENV_NAMES, k) || ARCHIVED_ENV_NAMES.has(k)) entries[k] = v;
       return { corrupt: false, entries };
     } catch { return { corrupt: true, entries: {} }; } // fail closed: load nothing
   };
@@ -128,84 +98,93 @@ export function createSecretStore({ file, safeStorage, now = () => new Date() })
   const read = () => {
     const { corrupt, entries } = load();
     const values = {}; const times = {}; const unreadable = [];
-    if (!corrupt && availability().available) for (const [k, e] of Object.entries(entries)) { const v = decrypt(e); if (v === undefined) unreadable.push(k); else { values[k] = v; times[k] = e.t; } }
+    if (!corrupt && availability().available) for (const [k, e] of Object.entries(entries)) {
+      if (!Object.hasOwn(ENV_NAMES, k)) continue;
+      const v = decrypt(e);
+      if (v === undefined) unreadable.push(k);
+      else { values[k] = v; times[k] = e.t; }
+    }
     return { corrupt, entries, values, times, unreadable };
   };
   const list = (v) => (v ? v.split(",").map((s) => s.trim()).filter(Boolean) : []);
   const latest = (times, names) => names.map((n) => times[n]).filter(Boolean).sort().at(-1) ?? null;
 
-  const serviceStatus = (svc, values, times) => {
-    const names = SERVICE_NAMES[svc];
-    const updatedAt = latest(times, names);
-    if (svc === "aimagic") {
-      return {
-        configured: !!values.AIMAGIC_TOKEN,
-        email: values.AIMAGIC_EMAIL ?? null,
-        baseUrl: values.AIMAGIC_BASE_URL ?? "https://aimagicbackend.onrender.com",
-        masked: values.AIMAGIC_TOKEN ? maskSecret(values.AIMAGIC_TOKEN) : null,
-        models: list(values.COATCARD_MODELS),
-        liveModels: list(values.COATCARD_LIVE_MODELS),
-        decisionModel: values.COATCARD_DECISION_MODEL ?? null,
-        updatedAt,
-      };
-    }
-    if (svc === "mail") {
-      const provider = values.COATCARD_MAIL_PROVIDER ?? "gmail";
-      return { configured: !!values.GMAIL_USER && !!values.GMAIL_APP_PASSWORD, provider, user: values.GMAIL_USER ?? null, masked: values.GMAIL_APP_PASSWORD ? maskSecret(values.GMAIL_APP_PASSWORD) : null, imapHost: values.GMAIL_IMAP_HOST ?? null, imapPort: values.GMAIL_IMAP_PORT ? Number(values.GMAIL_IMAP_PORT) : null, smtpHost: values.GMAIL_SMTP_HOST ?? null, smtpPort: values.GMAIL_SMTP_PORT ? Number(values.GMAIL_SMTP_PORT) : null, updatedAt };
-    }
-    const name = SERVICE_NAMES[svc][0];
-    return { configured: !!values[name], masked: values[name] ? maskSecret(values[name]) : null, updatedAt };
-  };
+  const aimagicStatus = (values, times) => ({
+    configured: !!values.AIMAGIC_TOKEN,
+    email: values.AIMAGIC_EMAIL ?? null,
+    baseUrl: values.AIMAGIC_BASE_URL ?? "https://aimagicbackend.onrender.com",
+    masked: values.AIMAGIC_TOKEN ? maskSecret(values.AIMAGIC_TOKEN) : null,
+    models: list(values.COATCARD_MODELS),
+    liveModels: list(values.COATCARD_LIVE_MODELS),
+    decisionModel: values.COATCARD_DECISION_MODEL ?? null,
+    updatedAt: latest(times, SERVICE_NAMES.aimagic),
+  });
 
   const statusNow = () => {
     const a = availability();
     if (!a.available) return { ...a, services: {} };
     const { corrupt, values, times, unreadable } = read();
-    const services = Object.fromEntries(SERVICES.map((s) => [s, serviceStatus(s, values, times)]));
+    const services = { aimagic: aimagicStatus(values, times) };
     return { available: true, ...(corrupt ? { corrupt: true, reason: "The saved keys could not be read. Clear them to start over." } : {}), ...(unreadable.length ? { unreadable: true } : {}), services };
   };
 
+  /** Checks the same private directory and encryption needed to save a newly issued token.
+   * The real vault is never modified; a missing first-run vault is not corruption.
+   */
+  const checkOtpWrite = () => {
+    const a = availability();
+    if (!a.available) return { ok: false, code: "STORAGE_UNAVAILABLE", error: a.reason };
+    const existing = read();
+    if (existing.corrupt || existing.unreadable.length) {
+      return { ok: false, code: "STORAGE_CORRUPT", error: "The saved AiMagic sign-in store could not be read. Restore or repair secure storage before requesting a code. Existing data was not cleared." };
+    }
+    let probe;
+    let fd;
+    let created = false;
+    try {
+      try { fs.accessSync(file, fs.constants.W_OK); }
+      catch (err) { if (err?.code !== "ENOENT") throw err; }
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      const marker = "Coatcard sign-in storage check";
+      const ciphertext = safeStorage.encryptString(marker);
+      if (safeStorage.decryptString(ciphertext) !== marker) throw new Error("storage check failed");
+      probe = `${file}.otp-check-${randomUUID()}.tmp`;
+      fd = fs.openSync(probe, "wx", 0o600);
+      created = true;
+      fs.writeFileSync(fd, ciphertext);
+      fs.closeSync(fd);
+      fd = undefined;
+      fs.unlinkSync(probe);
+      created = false;
+      return { ok: true };
+    } catch {
+      return { ok: false, code: "STORAGE_UNWRITABLE", error: "Secure storage cannot save AiMagic sign-in on this device. Check the credential store and app data folder permissions, then try again." };
+    } finally {
+      if (fd !== undefined) try { fs.closeSync(fd); } catch { /* best effort */ }
+      if (created) try { fs.unlinkSync(probe); } catch { /* probe contains no account information */ }
+    }
+  };
+
   /** Merge validated fields of one service into plaintext values; returns {name: value|null}. */
-  const plan = (svc, fields, values) => {
-    const parsed = fieldSchemas[svc].safeParse(fields);
-    if (!parsed.success) throw new SecretError(`Invalid ${svc} settings (${fieldNames(parsed.error.issues)}).`);
+  const plan = (fields) => {
+    const parsed = fieldSchemas.aimagic.safeParse(fields);
+    if (!parsed.success) throw new SecretError(`Invalid aimagic settings (${fieldNames(parsed.error.issues)}).`);
     const f = parsed.data;
     const out = {};
-    if (svc === "aimagic") {
-      if (f.token !== undefined) out.AIMAGIC_TOKEN = f.token;
-      if (f.email !== undefined) out.AIMAGIC_EMAIL = f.email;
-      if (f.baseUrl !== undefined) out.AIMAGIC_BASE_URL = f.baseUrl;
-      if (f.models !== undefined) out.COATCARD_MODELS = f.models?.length ? f.models.join(",") : null;
-      if (f.liveModels !== undefined) out.COATCARD_LIVE_MODELS = f.liveModels?.length ? f.liveModels.join(",") : null;
-      if (f.decisionModel !== undefined) out.COATCARD_DECISION_MODEL = f.decisionModel;
-    } else if (svc === "mail") {
-      const provider = f.provider ?? values.COATCARD_MAIL_PROVIDER ?? "gmail";
-      const defs = MAIL_PROVIDERS[provider];
-      const switched = f.provider !== undefined && f.provider !== (values.COATCARD_MAIL_PROVIDER ?? "gmail"); // another provider: its defaults replace the stored hosts/ports
-      const keep = (name, given, def) => (given !== undefined ? String(given) : switched ? (def !== undefined ? String(def) : null) : values[name] ?? (def !== undefined ? String(def) : null));
-      out.COATCARD_MAIL_PROVIDER = provider === "gmail" ? null : provider;
-      if (f.user !== undefined) out.GMAIL_USER = f.user;
-      if (f.appPassword !== undefined) out.GMAIL_APP_PASSWORD = f.appPassword;
-      if (provider === "gmail") {
-        // Gmail = the tools' built-in defaults: store nothing unless the user typed a host/port explicitly.
-        for (const [name, given] of [["GMAIL_IMAP_HOST", f.imapHost], ["GMAIL_IMAP_PORT", f.imapPort], ["GMAIL_SMTP_HOST", f.smtpHost], ["GMAIL_SMTP_PORT", f.smtpPort]]) out[name] = given !== undefined ? String(given) : switched ? null : values[name] ?? null;
-      } else {
-        out.GMAIL_IMAP_HOST = keep("GMAIL_IMAP_HOST", f.imapHost, defs.imapHost);
-        out.GMAIL_IMAP_PORT = keep("GMAIL_IMAP_PORT", f.imapPort, defs.imapPort ?? 993);
-        out.GMAIL_SMTP_HOST = keep("GMAIL_SMTP_HOST", f.smtpHost, defs.smtpHost);
-        out.GMAIL_SMTP_PORT = keep("GMAIL_SMTP_PORT", f.smtpPort, defs.smtpPort ?? 465);
-        if (!out.GMAIL_IMAP_HOST || !out.GMAIL_SMTP_HOST) throw new SecretError("A custom mail provider needs an IMAP host and an SMTP host.");
-      }
-    } else {
-      out[SERVICE_NAMES[svc][0]] = f.token;
-    }
+    if (f.token !== undefined) out.AIMAGIC_TOKEN = f.token;
+    if (f.email !== undefined) out.AIMAGIC_EMAIL = f.email;
+    if (f.baseUrl !== undefined) out.AIMAGIC_BASE_URL = f.baseUrl;
+    if (f.models !== undefined) out.COATCARD_MODELS = f.models?.length ? f.models.join(",") : null;
+    if (f.liveModels !== undefined) out.COATCARD_LIVE_MODELS = f.liveModels?.length ? f.liveModels.join(",") : null;
+    if (f.decisionModel !== undefined) out.COATCARD_DECISION_MODEL = f.decisionModel;
     return out;
   };
 
   return {
-    /** {available, reason?, corrupt?, services:{gemini,mail,github,notion}} - never a secret value. */
+    /** {available, reason?, corrupt?, services:{aimagic}} - never a secret value. */
     status: () => statusNow(),
     availability,
+    checkOtpWrite,
     /** Plaintext {NAME: value} for the sidecar (empty when unavailable or corrupt: fail closed). */
     env: () => (availability().available ? read().values : {}),
     names: () => Object.keys(ENV_NAMES),
@@ -215,7 +194,7 @@ export function createSecretStore({ file, safeStorage, now = () => new Date() })
       if (!SERVICES.includes(service)) throw new SecretError("Unknown service.");
       const cur = read();
       if (cur.corrupt) throw new SecretError("The saved keys could not be read. Clear them to start over.", "corrupt");
-      const change = plan(service, fields, cur.values);
+      const change = plan(fields);
       const entries = { ...cur.entries };
       const t = now().toISOString();
       for (const [name, value] of Object.entries(change)) {

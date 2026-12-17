@@ -3,23 +3,30 @@
    calm bordered blocks above the composer, tool work is one-line rows. Class names that scripts and other files rely on are kept:
    .chat .empty .thread .dock .composer .composer-wrap .send .mode-bar .mode-pill .tool-pill .todos .todo-dot .plan-card .plan-reject
    .plan-open .steps .step .q-error .q-sending .q-text-in .linkish .sr-only .act-btn .speak-btn .icon-btn.wave/.mute. */
-.chat { flex: 1; min-height: 0; display: flex; flex-direction: column; container-type: size; container-name: chatbox; }
+.chat { flex: 1; min-height: 0; display: flex; flex-direction: column; container-type: size; container-name: chatbox; --chat-gutter: var(--s-5); --chat-track: var(--w-reading); }
 
 /* Empty state: heading, suggestion rows, workspace line */
-.chat .empty { flex: 1; min-height: var(--thread-min-h); overflow-y: auto; overflow-x: hidden; align-items: stretch; padding: var(--s-5); }
-.chat-empty { width: 100%; max-width: var(--w-reading); margin: auto; display: flex; flex-direction: column; gap: var(--s-4); }
-.suggest { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; border-top: 1px solid var(--border-soft); }
-.suggest li { border-bottom: 1px solid var(--border-soft); }
-.suggest-row { display: flex; align-items: center; justify-content: space-between; gap: var(--s-3); width: 100%; min-height: var(--row-h); padding: var(--s-1h) var(--s-3); border: 0; border-radius: var(--r-xs); background: none; color: var(--fg); font-size: var(--fs-sm); text-align: left; transition: background var(--t-fast) var(--ease); }
-.suggest-row:hover { background: var(--hover); }
+.chat .empty { flex: 1; min-height: var(--thread-min-h); overflow-y: auto; overflow-x: hidden; align-items: stretch; padding: var(--s-5) var(--chat-gutter); }
+.chat-empty { width: 100%; max-width: min(var(--chat-track), 38rem); margin: auto; display: flex; flex-direction: column; gap: var(--s-3); }
+.chat-empty .ui-empty__title { font-size: var(--fs-xl); letter-spacing: -.025em; }
+.chat-empty > p { margin: 0; }
+.chat-empty .empty-ws { display: flex; align-items: center; gap: var(--s-1h); flex-wrap: wrap; }
+.chat-empty .empty-ws > span { min-width: 0; overflow-wrap: anywhere; }
+.suggest { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s-2); }
+.suggest li { display: flex; min-width: 0; }
+.suggest-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: var(--s-2); width: 100%; min-height: var(--s-8); padding: var(--s-2) var(--s-3); border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--layer-fill, var(--panel)); color: var(--fg); font-size: var(--fs-sm); font-weight: var(--fw-medium); text-align: start; overflow-wrap: anywhere; transition: background var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease); }
+.suggest-row:not(:disabled):hover { background: var(--hover); border-color: var(--border-strong); }
+.suggest-row:not(:disabled):hover svg:first-child { color: var(--accent); }
+.suggest-row:disabled { color: var(--dim); background: transparent; cursor: default; }
+@container chatbox (max-width: 480px) { .suggest { grid-template-columns: minmax(0, 1fr); } }
 .suggest-row:focus-visible { outline: 2px solid var(--focus-border); outline-offset: -2px; }
 .suggest-row svg { flex: none; color: var(--dim); }
 .empty-ws { margin: 0; color: var(--dim); font-size: var(--fs-sm); }
 
 /* Thread */
 .thread-wrap { position: relative; flex: 1; min-height: var(--thread-min-h); display: flex; flex-direction: column; }
-.thread { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: var(--s-5) var(--s-5) var(--s-3); overscroll-behavior: contain; }
-.thread-inner { max-width: var(--w-reading); margin: 0 auto; display: flex; flex-direction: column; gap: var(--s-5); }
+.thread { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: var(--s-5) var(--chat-gutter) var(--s-3); overscroll-behavior: contain; }
+.thread-inner { max-width: var(--chat-track); margin: 0 auto; display: flex; flex-direction: column; gap: var(--s-5); }
 .thread-top { height: 1px; margin-bottom: calc(var(--s-5) * -1); }
 .load-earlier { align-self: center; padding: var(--s-1) var(--s-3); border-radius: var(--r-xs); border: 1px solid var(--border-strong); background: var(--panel); color: var(--dim); font-size: var(--fs-xs); transition: color var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease); }
 .load-earlier:hover { color: var(--fg); border-color: var(--accent); }
@@ -66,7 +73,7 @@
 
 /* Dock: interrupts and progress above the composer. The dock never takes more than 42% of the chat height. The interrupt blocks
    shrink and scroll inside their own region, the composer (with its toolbar) is never cut off. */
-.dock { flex: 0 1 auto; min-height: 0; max-height: 42cqh; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; width: 100%; max-width: calc(var(--w-reading) + var(--s-5) * 2); margin: 0 auto; padding: 0 var(--s-5) var(--s-2); display: flex; flex-direction: column; gap: var(--s-2); }
+.dock { flex: 0 1 auto; min-height: 0; max-height: 42cqh; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; width: 100%; max-width: calc(var(--chat-track) + var(--chat-gutter) * 2); margin: 0 auto; padding: 0 var(--chat-gutter) var(--s-2); display: flex; flex-direction: column; gap: var(--s-2); }
 .dock > * { flex: none; }
 .dock > .dock-blocks { flex: 0 1 auto; min-height: 0; }
 /* With an interrupt pending the dock may grow to 55% (the thread keeps 45%); the composer is never one of the things that shrinks. */
@@ -116,8 +123,8 @@
 .composer-wrap { display: flex; flex-direction: column; gap: var(--s-2); padding-top: var(--s-1); container-type: inline-size; container-name: composer; }
 .hint { margin: 0; color: var(--dim); font-size: var(--fs-xs); padding-inline: var(--s-2); }
 .hint.waiting { color: var(--fg); font-weight: var(--fw-semibold); }
-.composer-wrap > .composer { position: sticky; bottom: 0; z-index: var(--z-raised); display: flex; flex-direction: column; gap: var(--s-1); padding: var(--s-2) var(--s-2) var(--s-2) var(--s-3); border: 1px solid var(--input-border); border-radius: var(--r-sm); background: var(--panel); box-shadow: none; transition: border-color var(--t-fast) var(--ease); }
-.composer-wrap > .composer:focus-within { border-color: var(--focus-border); outline: 2px solid var(--focus-border); outline-offset: 2px; }
+.composer-wrap > .composer { position: sticky; bottom: 0; z-index: var(--z-raised); display: flex; flex-direction: column; gap: var(--s-1); padding: var(--s-2) var(--s-2) var(--s-2) var(--s-3); border: 1px solid var(--input-border); border-radius: var(--r-sm); background: var(--layer-fill, var(--panel)); box-shadow: none; transition: border-color var(--t-fast) var(--ease); }
+.composer-wrap > .composer:has(.composer-primary textarea:focus-visible) { outline: 2px solid var(--focus-border); outline-offset: -2px; }
 .composer .ta-wrap { flex: none; width: 100%; min-width: 0; }
 .composer textarea { display: block; width: 100%; min-width: 0; resize: none; border: 0; outline: none; background: none; padding: var(--s-1) 0; font-size: var(--fs-base); line-height: var(--lh-ui); max-height: 200px; }
 .composer textarea::placeholder { color: var(--dim); }
@@ -136,8 +143,18 @@
 .attachments { list-style: none; margin: 0; padding: 0 var(--s-2); display: flex; gap: var(--s-1h); flex-wrap: wrap; }
 @media (max-width: 899px) {
   .msg.user { max-width: 94%; }
-  .thread { padding-inline: var(--s-3); }
-  .dock { padding-inline: var(--s-3); }
+  .chat { --chat-gutter: var(--s-3); }
+  .chat > .page-toolbar { padding-inline: var(--chat-gutter); gap: var(--s-2); }
+}
+
+@container chatbox (max-width: 420px) {
+  .chat > .page-toolbar .chat-new .ui-btn__label { display: none; }
+  .chat > .page-toolbar .page-actions { gap: var(--s-1); }
+  .thread .user-block { flex-wrap: wrap; }
+  .thread .user-block > .plain { flex-basis: 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .suggest-row, .composer-wrap > .composer { transition: none; }
 }
 
 /* Voice on: waveform button with animated bars; mute state */

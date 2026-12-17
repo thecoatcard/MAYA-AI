@@ -9,6 +9,8 @@ import { AlertIcon, CloseIcon, TrashIcon, XCircleIcon } from "../../components/I
 import type { PanelBadge } from "../registry.js";
 import { useWorkbench } from "../useWorkbench.js";
 
+import { BottomEmpty } from "./BottomEmpty.js";
+
 export function useProblemsBadge(): PanelBadge | null {
   const c = problemCounts(useFeed((s) => s.problems));
   if (!c.total) return null;
@@ -40,7 +42,7 @@ export function ProblemsPanel() {
         <span className="pn-filters" role="group" aria-label="Filter problems">
           {FILTERS.map((f) => (
             <button key={f.id} type="button" className={`pn-chip${filter === f.id ? " on" : ""}`} aria-pressed={filter === f.id} onClick={() => setFilter(f.id)}>
-              {f.label}{f.id === "all" ? ` ${counts.total}` : f.id === "error" ? ` ${counts.errors}` : ` ${counts.warnings}`}
+              {f.label} <span className="bottom-filter-count">{f.id === "all" ? counts.total : f.id === "error" ? counts.errors : counts.warnings}</span>
             </button>
           ))}
         </span>
@@ -49,7 +51,7 @@ export function ProblemsPanel() {
       </div>
       <div className="pn-scroll">
         {list.length === 0
-          ? <p className="pn-empty">{counts.total ? "Nothing matches this filter." : "No problems. Tool errors, denied permissions, warnings and MCP or task failures will be listed here."}</p>
+          ? <BottomEmpty title={counts.total ? "No matching problems" : "No problems reported"} description={counts.total ? "Select All to see problems outside this filter." : "Errors, warnings and denied permissions from Maya, tasks and MCP appear here."} />
           : (
             <ul className="pb-list" aria-label="Problems">
               {list.map((p) => (

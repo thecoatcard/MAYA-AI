@@ -6,7 +6,7 @@
   "main": "src/index.ts",
   "dependencies": {
     "@coatcard/core": "workspace:*",
-    "@google/genai": "^1.0.0",
+    "@coatcard/models": "workspace:*",
     "zod": "^4.0.0"
   }
 }

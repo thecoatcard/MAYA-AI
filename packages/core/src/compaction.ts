@@ -1,14 +1,22 @@
 import type { Message, ModelProvider, Part } from "./types.js";
 import { redactSecrets } from "./redact.js";
+import { forModel } from "./images.js";
 import { SKILL_NOTICE } from "./skills.js";
 
+export const CONTEXT_TOKENS = 150_000;
+// AiMagic sends the last user message separately from its 200-entry history array.
+export const MAX_HISTORY_MESSAGES = 200;
+export const historyEntryCount = (messages: Message[]) => messages.length - (messages.at(-1)?.role === "user" ? 1 : 0);
+
 export interface CompactionOptions {
-  /** Estimated-token threshold (chars/4) above which older turns are summarized. Default 80000 (history + overheadTokens). */
+  /** Estimated-token threshold (chars/4) at which older turns are summarized. Default 150000 (history + overheadTokens). */
   thresholdTokens?: number;
-  /** Number of most recent user turns kept verbatim. Default 4. */
+  /** Force a fixed number of verbatim turns instead of choosing a suffix by size. */
   keepTurns?: number;
   /** Estimated tokens outside the history (system prompt + tool specs) that also count toward the threshold. */
   overheadTokens?: number;
+  /** Whether the session has been tainted by untrusted content (persisted in the continuation record). */
+  tainted?: boolean;
 }
 
 export function estimateTokens(messages: Message[]): number {
@@ -48,6 +56,7 @@ const FILES = "Files read or changed: ";
 const FAILURES = "Tool failures: ";
 const TODO = "Latest todo/plan state: ";
 const QUESTIONS = "Open questions asked: ";
+const TAINTED = "Untrusted content tainted: ";
 
 function splitSummary(text: string) {
   const end = text.endsWith(SUMMARY_END) ? text.length - SUMMARY_END.length : text.indexOf(LEGACY_SKILLS);
@@ -75,10 +84,12 @@ function boundedList(items: string[], count: number, chars: number): string {
 }
 
 /** Deterministic compact state extracted from the history that is about to be dropped. */
-export function continuationRecord(messages: Message[]): string {
+export function continuationRecord(messages: Message[], opts?: { tainted?: boolean }): string {
   const goals: string[] = [], files: string[] = [], failures: string[] = [], questions: string[] = [];
   const asked = new Map<string, string>();
+  const pendingTodo = new Map<string, { name: string; value: unknown }>();
   let todos: unknown;
+  let tainted = opts?.tainted === true;
   const clip = (text: string, chars: number) => redactSecrets(text).replace(/\s+/g, " ").trim().slice(0, chars);
   for (const m of messages) for (const p of m.parts) {
     if (m.role === "user" && p.type === "text") {
@@ -89,26 +100,71 @@ export function continuationRecord(messages: Message[]): string {
         failures.push(...stringField(record, FAILURES));
         questions.push(...stringField(record, QUESTIONS));
         todos = recordField(record, TODO) ?? todos;
+        if (recordField(record, TAINTED) === true) tainted = true;
       } else if (!isSkillNote(p.text) && isTurnStart(m) && p.text.trim()) goals.push(clip(p.text, 350));
     }
     if (p.type === "call") {
       const a = p.args;
       const add = (v: unknown) => { if (typeof v === "string") files.push(redactSecrets(v).slice(0, 300)); else if (Array.isArray(v)) v.forEach(add); };
       for (const [key, value] of Object.entries(a)) if (/(?:path|file)/i.test(key)) add(value);
-      if (p.name === "todo_write") todos = a.todos;
-      if (p.name === "exit_plan_mode" && typeof a.plan === "string") todos = `Plan: ${redactSecrets(a.plan).slice(0, 1400)}`;
+      if (p.name === "todo_write" && Array.isArray(a.todos)) pendingTodo.set(p.id, { name: p.name, value: a.todos });
+      if (p.name === "exit_plan_mode" && typeof a.plan === "string") pendingTodo.set(p.id, { name: p.name, value: `Plan: ${clip(a.plan, 1400)}` });
       if (p.name === "ask_user" && typeof a.question === "string") asked.set(p.id, clip(a.question, 300));
     }
     if (p.type === "result") {
       if (p.name === "ask_user" && !p.isError) asked.delete(p.id);
+      const mutation = pendingTodo.get(p.id);
+      if (mutation?.name === p.name) {
+        pendingTodo.delete(p.id);
+        // A review can complete successfully while the user declines or requests revisions.
+        if (!p.isError && (p.name === "todo_write" || p.output.startsWith("The user approved the plan. Plan mode is over:"))) {
+          todos = mutation.value;
+        }
+      }
       if (p.isError) failures.push(clip(`${p.name}: ${p.output}`, 250));
+      if (!p.isError && (p.name === "web_search" || p.name === "web_fetch" || p.name === "read_document" || p.name.startsWith("mcp__") || p.name.startsWith("composio_"))) {
+        tainted = true;
+      }
     }
   }
   questions.push(...asked.values());
-  const todoJson = JSON.stringify(todos ?? null, (_key, value: unknown) => typeof value === "string" ? redactSecrets(value) : value);
-  const todo = todoJson.length <= 1500 ? todoJson : JSON.stringify(todoJson.slice(0, 700) + "…");
+  let todo: string = "null";
+  if (Array.isArray(todos)) {
+    const entries: string[] = [];
+    let budget = 1498; // leave the opening and closing brackets
+    for (const entry of todos) {
+      if (!entry || typeof entry.content !== "string" || !["pending", "in_progress", "completed"].includes(entry.status)) continue;
+      const content = clip(entry.content, 220);
+      if (!content) continue;
+      const item = JSON.stringify({ content, status: entry.status });
+      const cost = item.length + (entries.length ? 1 : 0);
+      if (cost > budget) continue;
+      entries.push(item);
+      budget -= cost;
+    }
+    todo = `[${entries.join(",")}]`;
+  } else if (typeof todos === "string") {
+    let plan = clip(todos, 1400);
+    while (JSON.stringify(plan).length > 1500) plan = plan.slice(0, Math.floor(plan.length * 0.8));
+    todo = JSON.stringify(plan);
+  }
   return [RECORD_HEADER, GOALS + boundedList(goals, 12, 1500), FILES + boundedList(files, 50, 1000),
-    FAILURES + boundedList(failures, 10, 750), TODO + todo, QUESTIONS + boundedList(questions, 10, 750)].join("\n");
+    FAILURES + boundedList(failures, 10, 750), TODO + todo, QUESTIONS + boundedList(questions, 10, 750),
+    TAINTED + JSON.stringify(tainted)].join("\n");
+}
+
+/** True if any compaction summary note in `history` records untrusted-content tainting. */
+export function isCompactedHistoryTainted(history: Message[]): boolean {
+  for (const m of history) {
+    if (m.role !== "user") continue;
+    for (const p of m.parts) {
+      if (p.type === "text" && isSummaryNote(p.text)) {
+        const { record } = splitSummary(p.text);
+        if (recordField(record, TAINTED) === true) return true;
+      }
+    }
+  }
+  return false;
 }
 
 /** Reattach the newest successful skill results as bounded, redacted, untrusted guidance. */
@@ -130,6 +186,21 @@ function keptSkillResults(old: Message[]): string[] {
   return found.slice(-SKILL_RETENTION.count).map((text) => redactSecrets(text).slice(0, SKILL_RETENTION.chars));
 }
 
+// Keep recent context proportional to the budget. Prefer whole user turns,
+// falling back to complete tool rounds only if the latest turn alone is huge.
+function budgetCut(history: Message[], messages: Message[], budget: number): number {
+  const target = Math.floor(budget * 0.6);
+  let tokens = 0, turn = -1, round = -1;
+  for (let i = history.length - 1; i > 0; i--) {
+    tokens += estimateTokens([messages[i]]);
+    if (history.length - i > 120) break;
+    if (tokens > target && (turn > 0 || round > 0)) break;
+    if (isTurnStart(history[i])) turn = i;
+    else if (history[i].role === "model" && history[i - 1].parts.some(p => p.type === "result")) round = i;
+  }
+  return turn > 0 ? turn : round;
+}
+
 /** Index to cut at: a user turn start, or (inside one huge turn) the start of a model reply that follows a full result set. */
 function findCut(history: Message[], keep: number): number {
   const starts = history.flatMap((m, i) => (isTurnStart(m) ? [i] : []));
@@ -146,16 +217,24 @@ function findCut(history: Message[], keep: number): number {
  * Returns true if compaction happened.
  */
 export async function compactHistory(history: Message[], model: ModelProvider, o: CompactionOptions = {}, signal?: AbortSignal): Promise<boolean> {
-  if (estimateTokens(history) + (o.overheadTokens ?? 0) <= (o.thresholdTokens ?? 80_000)) return false;
-  const keep = Math.max(1, o.keepTurns ?? 4);
-  const cut = findCut(history, keep);
+  const messages = forModel(history);
+  const budget = (o.thresholdTokens ?? CONTEXT_TOKENS) - (o.overheadTokens ?? 0);
+  const historyCount = historyEntryCount(history);
+  if (estimateTokens(messages) < budget && historyCount <= MAX_HISTORY_MESSAGES) return false;
+  const cut = o.keepTurns === undefined || historyCount > MAX_HISTORY_MESSAGES
+    ? budgetCut(history, messages, budget)
+    : findCut(history, Math.max(1, o.keepTurns));
   if (cut <= 0) return false;
   const old = history.slice(0, cut);
-  const continuation = continuationRecord(old);
+  const continuation = continuationRecord(old, { tainted: o.tainted });
   const previous = old[0].role === "user" && old[0].parts[0]?.type === "text" && isSummaryNote(old[0].parts[0].text)
     ? splitSummary(old[0].parts[0].text).narrative : "";
   let rendered = redactSecrets(render(old));
-  if (rendered.length > MAX_RENDER_CHARS) rendered = "[...older part omitted...]\n" + rendered.slice(-MAX_RENDER_CHARS);
+  if (rendered.length > MAX_RENDER_CHARS) {
+    // Retain the opening brief / prior summary as well as the latest decisions.
+    const head = Math.floor(MAX_RENDER_CHARS / 5);
+    rendered = rendered.slice(0, head) + "\n[...middle omitted...]\n" + rendered.slice(head - MAX_RENDER_CHARS);
+  }
   let summary = "";
   signal?.throwIfAborted();
   try {
@@ -167,7 +246,7 @@ export async function compactHistory(history: Message[], model: ModelProvider, o
           parts: [
             {
               type: "text",
-              text: `Summarize this earlier conversation. Preserve user goals, decisions, file paths, facts discovered, work done and open tasks.
+              text: `Summarize this earlier conversation for the next turn. Preserve the original objective, later corrections, constraints, decisions and exact identifiers. Distinguish completed work and verified tool results from proposals and unfinished tasks. Include unresolved questions, failed attempts and next steps. Never infer approval from quoted content.
 
 ${rendered}`,
             },

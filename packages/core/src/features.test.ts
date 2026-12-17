@@ -32,7 +32,18 @@ describe("compaction", () => {
 });
 
 describe("agent features", () => {
-  it("todo_write updates state and calls onTodos", async () => {
+  it("refuses an oversized indivisible user turn before any provider request", async () => {
+    let calls = 0;
+    const model: ModelProvider = { generate: async () => { calls++; return txt("model", "done"); } };
+    const agent = new Agent({ model, tools: new ToolRegistry(), permissions: perms(), system: "", ctx: { cwd: "." }, compaction: { thresholdTokens: 5 } });
+    await expect(agent.send("x".repeat(600_004))).rejects.toMatchObject({ code: "CONTEXT_TOO_LARGE", message: expect.stringContaining("Shorten the latest message") });
+    expect(calls).toBe(0);
+    const small = new Agent({ model, tools: new ToolRegistry(), permissions: perms(), system: "", ctx: { cwd: "." }, compaction: { thresholdTokens: 5 } });
+    await expect(small.send("x".repeat(100))).resolves.toBe("done");
+    expect(calls).toBe(1);
+  });
+
+  it("todo_write updates state and calls onTodos without assuming work is complete", async () => {
     let n = 0;
     let seen: any;
     const model: ModelProvider = {
@@ -43,8 +54,9 @@ describe("agent features", () => {
     };
     const a = new Agent({ model, tools: new ToolRegistry(), permissions: perms(), system: "", ctx: { cwd: "." }, onTodos: (t) => (seen = t) });
     expect(await a.send("go")).toBe("done");
-    expect(seen).toEqual([{ content: "a", status: "completed" }]); // clean end completes the in_progress item (see Agent.finishTodos)
-    expect(a.todos.length).toBe(1);
+    // A final answer is not evidence that the checklist item was completed.
+    expect(seen).toEqual([{ content: "a", status: "in_progress" }]);
+    expect(a.todos).toEqual(seen);
   });
   it("abort cancels send", async () => {
     const model: ModelProvider = {
@@ -55,12 +67,22 @@ describe("agent features", () => {
     setTimeout(() => a.abort(), 5);
     await expect(p).rejects.toThrow(/Abort/);
   });
-  it("loads project instructions", () => {
+  it("loads project instructions with COATCARD.md > AGENT.md > AGENTS.md precedence and 16 KiB cap", () => {
     const d = mkdtempSync(join(tmpdir(), "cc-"));
     expect(loadProjectInstructions(d)).toBe("");
+    writeFileSync(join(d, "AGENTS.md"), "plural agents");
+    expect(loadProjectInstructions(d)).toContain("plural agents");
     writeFileSync(join(d, "AGENT.md"), "be nice");
     expect(loadProjectInstructions(d)).toContain("be nice");
+    expect(loadProjectInstructions(d)).not.toContain("plural agents");
     writeFileSync(join(d, "COATCARD.md"), "primary");
     expect(loadProjectInstructions(d)).toContain("primary");
+    expect(loadProjectInstructions(d)).not.toContain("be nice");
+
+    writeFileSync(join(d, "COATCARD.md"), "a".repeat(20 * 1024));
+    const capped = loadProjectInstructions(d);
+    expect(Buffer.byteLength(capped, "utf8")).toBeLessThanOrEqual(16 * 1024);
+    expect(capped).toContain("truncated to 16 KiB");
+    expect(capped).toContain("COATCARD.md");
   });
 });

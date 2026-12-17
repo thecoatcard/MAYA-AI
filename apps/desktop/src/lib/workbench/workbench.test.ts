@@ -9,7 +9,42 @@ import { FRESH_MEMORY, autoOpenSize, onPanelVisibility, shouldAutoOpen } from ".
 import { DEFAULT_PREFS, parsePrefs } from "./prefs.js";
 import { createFeed } from "./feed.js";
 import { createNotifier } from "./notify.js";
-import { chatTargetSelector } from "./bus.js";
+import { artifactScope, chatTargetSelector, clearPreview, previewStore, resetArtifactWorkspace, updateArtifactPath } from "./bus.js";
+import { intents } from "../sidebar/intents.js";
+
+it("follows a renamed preview, clears a deleted one and preserves a newer selection", () => {
+  intents.selectArtifact("outputs/a.md");
+  previewStore.set("outputs/a.md");
+  updateArtifactPath("outputs/a.md", "outputs/b.md");
+  expect(previewStore.get()?.path).toBe("outputs/b.md");
+  expect(intents.get()).toMatchObject({ selArtifact: "outputs/b.md", artifact: null });
+  updateArtifactPath("outputs/a.md", null);
+  expect(previewStore.get()?.path).toBe("outputs/b.md");
+  updateArtifactPath("outputs/b.md", null);
+  expect(previewStore.get()).toBeNull();
+  expect(intents.get().selArtifact).toBeNull();
+});
+
+it("clears both the file preview and the sidebar selection on close or workspace change", () => {
+  intents.selectArtifact("outputs/a.md");
+  previewStore.set("outputs/other.md");
+  clearPreview();
+  expect(previewStore.get()).toBeNull();
+  expect(intents.get()).toMatchObject({ selArtifact: null, artifact: null });
+});
+
+it("ignores a completed operation from a prior workspace, even for the same relative path", () => {
+  const scope = artifactScope();
+  intents.selectArtifact("outputs/a.md");
+  previewStore.set("outputs/a.md");
+  resetArtifactWorkspace();
+  intents.selectArtifact("outputs/a.md");
+  previewStore.set("outputs/a.md");
+  updateArtifactPath("outputs/a.md", null, scope);
+  expect(previewStore.get()?.path).toBe("outputs/a.md");
+  expect(intents.get().selArtifact).toBe("outputs/a.md");
+  clearPreview();
+});
 
 const bashStep = (id: string, detail: string, status = "running", extra: object = {}) => ({ turnId: "t1", id, kind: "tool", tool: "bash", title: "bash", detail, status, startedAt: 1000, ...extra });
 
@@ -69,8 +104,8 @@ describe("terminal reducer", () => {
     let s = reduceTerminal(EMPTY_TERM, "step", bashStep("a", "sleep"), 1);
     s = reduceTerminal(s, "task.step", { taskId: "k", step: { id: "s1", name: "bash", summary: "npm i", status: "running", startedAt: 2 } }, 2);
     expect(runningCommands(s)).toBe(2);
-    s = reduceTerminal(s, "chat.done", {}, 9);
-    expect(s.items.find((c) => c.id === "a")).toMatchObject({ status: "done", endedAt: 9 });
+    s = reduceTerminal(s, "chat.done", { turnId: "t1", outcome: "failed" }, 9);
+    expect(s.items.find((c) => c.id === "a")).toMatchObject({ status: "unreported", endedAt: 9 });
     expect(s.items.find((c) => c.id === "k/s1")!.status).toBe("running");
     s = reduceTerminal(s, "task.step", { taskId: "k", step: { id: "s1", name: "bash", summary: "npm i", status: "done", startedAt: 2, ms: 300 } }, 10);
     expect(s.items.find((c) => c.id === "k/s1")).toMatchObject({ status: "done", endedAt: 302, taskId: "k" });
@@ -199,9 +234,9 @@ describe("output log", () => {
   });
   it("chat.done closes running chat steps and the log is capped", () => {
     let s = reduceLog(EMPTY_LOG, "step", { turnId: "t", id: "a", kind: "tool", tool: "bash", status: "running", startedAt: 1 }, 1);
-    s = reduceLog(s, "chat.done", {}, 50);
-    expect(s.entries[0]!.step).toMatchObject({ status: "done", endedAt: 50 });
-    for (let i = 0; i < MAX_LOG + 5; i++) s = reduceLog(s, "step", { turnId: "t", id: `s${i}`, kind: "tool", tool: "bash", status: "done", startedAt: i }, i);
+    s = reduceLog(s, "chat.done", { turnId: "t", outcome: "cancelled" }, 50);
+    expect(s.entries[0]!.step).toMatchObject({ status: "unreported", endedAt: 50 });
+    for (let i = 0; i < MAX_LOG + 5; i++) s = reduceLog(s, "step", { turnId: "another", id: `s${i}`, kind: "tool", tool: "bash", status: "done", startedAt: i }, i);
     expect(s.entries).toHaveLength(MAX_LOG);
   });
 });
@@ -373,5 +408,42 @@ describe("jump targets", () => {
     expect(chatTargetSelector({ kind: "chat", itemId: "i12" })).toBe('[data-item-id="i12"]');
     expect(chatTargetSelector({ kind: "chat", turnId: "turn5" })).toBe('[data-turn-id="turn5"]');
     expect(chatTargetSelector({ kind: "chat" })).toBeNull();
+  });
+});
+
+describe("scoped terminal activity", () => {
+  const step = (turnId: string, id: string, status = "running") => ({ turnId, id, kind: "tool", tool: "bash", status });
+  it.each(["completed", "failed", "cancelled", "interrupted"])("closes only the reported turn with no inferred command result (%s)", (outcome) => {
+    const feed = createFeed({ sync: true });
+    feed.event("step", step("old", "one"), 1);
+    feed.event("step", step("new", "two"), 2);
+    feed.event("task.step", { taskId: "task", step: { id: "three", name: "bash", status: "running" } }, 3);
+    feed.event("chat.done", {}, 4);
+    expect(feed.get().term.items.map((x) => x.status)).toEqual(["running", "running", "running"]);
+    feed.event("chat.done", { turnId: "old", sessionId: "fixture", outcome }, 5);
+    expect(feed.get().term.items.map((x) => x.status)).toEqual(["unreported", "running", "running"]);
+    expect(feed.get().log.entries.map((x) => x.step.status)).toEqual(["unreported", "running", "running"]);
+    feed.event("step", step("old", "one"), 6);
+    feed.event("tool.output", { turnId: "old", id: "missed", text: "late" }, 7);
+    expect(feed.get().term.items).toHaveLength(3);
+    feed.clearTerminal();
+    feed.event("step", step("old", "one"), 8);
+    expect(feed.get().term.items).toHaveLength(2);
+    expect(feed.get().log.entries[0]?.step.status).toBe("unreported");
+    feed.clearLog();
+    feed.event("step", step("old", "late after clear"), 9);
+    expect(feed.get().log.entries).toHaveLength(0);
+  });
+  it("ignores late progress for an unseen ended scope; a disconnect settles only open chat rows", () => {
+    const feed = createFeed({ sync: true });
+    feed.event("turn.end", { turnId: "unseen", outcome: "cancelled", endedAt: 10 }, 11);
+    feed.event("step", step("unseen", "orphan"), 12);
+    feed.event("step", step("active", "active"), 13);
+    feed.event("step", step("active", "confirmed", "done"), 14);
+    feed.event("task.step", { taskId: "task", step: { id: "background", name: "bash", status: "running" } }, 15);
+    feed.event("sidecar.disconnected", {}, 16);
+    feed.event("tool.output", { turnId: "active", id: "active", text: "late" }, 17);
+    expect(feed.get().term.items.map((x) => [x.status, x.text])).toEqual([["unreported", ""], ["done", ""], ["running", ""]]);
+    expect(feed.get().log.entries.map((x) => x.step.status)).toEqual(["unreported", "done", "running"]);
   });
 });

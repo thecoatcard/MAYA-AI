@@ -18,7 +18,8 @@ export function PlanCard({ entry, onReply, onOpenPanel }: Props) {
   const titleId = useId(), fbId = useId();
   const box = useCollapse<HTMLDivElement>(revising);
   useEnter(ref, "fadeUp");
-  useEffect(() => { ref.current?.focus({ preventScroll: false }); }, []);
+  const [announcement, setAnnouncement] = useState("");
+  useEffect(() => { setAnnouncement("A plan is ready for your approval."); }, [req.id]);
   useEffect(() => { if (revising) area.current?.focus(); }, [revising, box.mounted]);
 
   const closeRevise = () => { setRevising(false); reviseBtn.current?.focus(); };
@@ -26,6 +27,7 @@ export function PlanCard({ entry, onReply, onOpenPanel }: Props) {
 
   return (
     <section ref={ref} tabIndex={-1} className="int plan-card" role="group" aria-labelledby={titleId} aria-busy={sending || undefined}>
+      <span className="sr-only" role="status" aria-live="polite">{announcement}</span>
       <header className="int-head">
         <ListIcon size={16} />
         <span id={titleId} className="int-title">Plan for your approval</span>

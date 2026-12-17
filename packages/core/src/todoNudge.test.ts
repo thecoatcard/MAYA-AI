@@ -10,13 +10,14 @@ const todo = (id: string, ...s: Array<[string, Todo["status"]]>) => call(id, "to
 
 function run(script: Message[], mode: PermissionMode = "manual") {
   const seen: Message[][] = [];
+  const systems: string[] = [];
   let n = 0;
-  const model: ModelProvider = { async generate(req) { seen.push(structuredClone(req.messages)); return script[n++]; } };
+  const model: ModelProvider = { async generate(req) { seen.push(structuredClone(req.messages)); systems.push(req.system); return script[n++]; } };
   const emitted: Todo[][] = [];
   const modes = new ModeController(mode);
   const a = new Agent({ model, tools: new ToolRegistry([ping, bad]), permissions: new Permissions(async () => "allow", ["read"], { modes, cwd: "." }), system: "", ctx: { cwd: "." }, compaction: false, onTodos: (t) => emitted.push(structuredClone(t)) });
-  const reminders = () => seen.at(-1)!.flatMap((m) => m.parts).filter((p) => p.type === "result" && p.output.includes("Reminder: update the todo list")).length;
-  return { a, emitted, reminders, seen };
+  const reminders = () => systems.filter((system) => system.includes("Reminder: update the todo list")).length;
+  return { a, emitted, reminders, seen, systems };
 }
 const pings = (k: number, from = 0) => Array.from({ length: k }, (_, i) => call(`p${from + i}`, "ping"));
 
@@ -56,20 +57,29 @@ describe("todo progress nudge", () => {
     await a.send("2");
     expect(a.todos).toEqual([{ content: "a", status: "pending" }]);
   });
-  it("the reminder shows the current list even after history was compacted away", async () => {
-    const { a, seen } = run([todo("t", ["write files", "in_progress"]), ...pings(3), text("x")]);
+  it("lets the model read scoped, redacted status without promoting item content into system guidance", async () => {
+    const { a, seen, systems } = run([call("r1", "todo_read"), text("x")]);
+    a.todos = [{ content: "Verify local output Bearer ThisIsOnlyAFixture123456", status: "in_progress" }];
     await a.send("go");
-    const last = JSON.stringify(seen.at(-1));
-    expect(last).toContain("[~] write files");
+    const result = seen.at(-1)?.flatMap((m) => m.parts).find((part) => part.type === "result");
+    expect(result).toMatchObject({ output: expect.stringContaining("Verify local output Bearer [REDACTED]") });
+    expect(systems.join("")).not.toContain("Verify local output");
+  });
+
+  it("rejects multiple simultaneous active items without publishing the invalid list", async () => {
+    const { a, seen } = run([todo("t", ["x", "in_progress"], ["y", "in_progress"]), text("x")]);
+    await a.send("go");
+    expect(a.todos).toEqual([]);
+    expect(seen.at(-1)?.flatMap((m) => m.parts).find((part) => part.type === "result")).toMatchObject({ isError: true });
   });
 });
 
 describe("clean turn end", () => {
-  it("marks in_progress completed, leaves pending pending, and emits", async () => {
+  it("does not infer completion from a model reply", async () => {
     const { a, emitted } = run([todo("t", ["a", "in_progress"], ["b", "pending"]), text("all done")]);
     await a.send("go");
-    expect(a.todos.map((t) => t.status)).toEqual(["completed", "pending"]);
-    expect(emitted.at(-1)!.map((t) => t.status)).toEqual(["completed", "pending"]);
+    expect(a.todos.map((t) => t.status)).toEqual(["in_progress", "pending"]);
+    expect(emitted.at(-1)!.map((t) => t.status)).toEqual(["in_progress", "pending"]);
   });
   it("leaves the list alone when a tool call failed", async () => {
     const { a } = run([todo("t", ["a", "in_progress"]), call("b1", "bad"), text("could not")]);

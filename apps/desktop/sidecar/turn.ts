@@ -1,7 +1,9 @@
+import type { Usage } from "@coatcard/core";
 import { redactSecrets } from "@coatcard/tools-fs";
 import { summarizeArgs } from "./activity.js";
 
-export type StepStatus = "running" | "done" | "error" | "denied";
+export type StepStatus = "running" | "done" | "error" | "denied" | "unreported";
+export type TurnOutcome = "completed" | "failed" | "cancelled" | "interrupted" | "connection-required";
 export interface Step {
   turnId: string;
   id: string;
@@ -44,23 +46,42 @@ export class TurnTracker {
   private turns = 0;
   private outTokens = 0;
   private modelMs = 0;
+  private hasReported = false;
+  private hasEstimate = false;
+  private hasUnknown = false;
+  private hasUntimedReply = false;
   private replyChars = 0;
+  private thoughtChars = 0;
+  private observedInputTokens: number | undefined;
+  private observedThoughtTokens: number | undefined;
   private cachedTokens: number | undefined;
   private ttftMs: number | undefined;
+  private interruptedUsage: Usage = {};
   private lastMark: number;
+  private ended = false;
+  private stopRequested = false;
+  private executionClosed = false;
 
-  constructor(readonly id: string, private emit: Emit, private now: () => number = Date.now) {
+  constructor(readonly id: string, private emit: Emit, private now: () => number = Date.now, private sessionId?: string) {
     this.startedAt = this.lastMark = now();
-    emit("turn.start", { turnId: id, startedAt: this.startedAt });
+    emit("turn.start", { turnId: id, startedAt: this.startedAt, ...(sessionId ? { sessionId } : {}) });
   }
 
+  closeExecution() { this.executionClosed = true; }
+  get canCancel() { return !this.executionClosed && !this.ended; }
+  markCancelled() { if (this.canCancel) this.stopRequested = true; }
+  get cancelled() { return this.stopRequested; }
+  get hasModelReply() { return this.turns > 0; }
+
   private put(s: Step) {
+    if (this.ended) return;
     this.steps.set(s.id, s);
     this.emit("step", { ...s });
   }
 
   /** Characters of reply text/thoughts since the last reply boundary (used to estimate tokens when usage is missing). */
   addChars(n: number) { this.replyChars += n; }
+  discardReplyEstimate() { this.replyChars = 0; this.thoughtChars = 0; }
 
   thought(text: string, final: boolean) {
     const t = this.now();
@@ -74,15 +95,15 @@ export class TurnTracker {
     }
     s.detail = redactSecrets(text.slice(0, THOUGHT_MAX));
     this.lastThoughtEmit = t;
-    if (final) { s.status = "done"; s.endedAt = t; this.thinking = undefined; this.replyChars += text.length; }
+    if (final) { s.status = "done"; s.endedAt = t; this.thinking = undefined; this.thoughtChars += text.length; }
     this.put(s);
   }
 
-  private closeThinking() {
+  private closeThinking(status: "done" | "unreported" = "done") {
     const s = this.thinking;
     if (!s) return;
     this.thinking = undefined;
-    s.status = "done"; s.endedAt = this.now();
+    s.status = status; s.endedAt = this.now();
     this.put(s);
   }
 
@@ -111,31 +132,72 @@ export class TurnTracker {
     return s;
   }
 
+  /** Counters actually observed before a stream failed; never a completed reply or timing sample. */
+  recordInterruptedUsage(usage: Usage) {
+    if (this.ended) return;
+    for (const field of ["inputTokens", "outputTokens", "thoughtTokens", "cachedTokens"] as const) {
+      const value = usage[field];
+      if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) continue;
+      const next = (this.interruptedUsage[field] ?? 0) + value;
+      if (Number.isSafeInteger(next)) this.interruptedUsage[field] = next;
+    }
+  }
+
   /** One model reply finished. */
-  usage(u: { outputTokens?: number; thoughtTokens?: number; cachedTokens?: number }, ms: number, ttftMs?: number) {
+  usage(u: Usage, ms: number, ttftMs?: number) {
     if (this.ttftMs === undefined && typeof ttftMs === "number") this.ttftMs = Math.max(0, Math.round(ttftMs));
     if (typeof u.cachedTokens === "number") this.cachedTokens = (this.cachedTokens ?? 0) + u.cachedTokens;
     this.closeThinking();
     this.turns++;
-    this.modelMs += Math.max(0, ms);
-    const known = typeof u.outputTokens === "number" ? u.outputTokens + (u.thoughtTokens ?? 0) : undefined;
-    this.outTokens += known ?? Math.ceil(this.replyChars / 4);
-    this.replyChars = 0;
+    const timed = Number.isFinite(ms) && ms > 0;
+    if (timed) this.modelMs += ms;
+    else this.hasUntimedReply = true;
+    const count = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+    const observed = (before: number | undefined, value: number | undefined) => {
+      const sum = (before ?? 0) + (count(value) ? value : 0);
+      return count(value) && Number.isSafeInteger(sum) ? sum : before;
+    };
+    this.observedInputTokens = observed(this.observedInputTokens, u.inputTokens);
+    this.observedThoughtTokens = observed(this.observedThoughtTokens, u.thoughtTokens);
+    function estimate(chars: number, tracker: TurnTracker) {
+      tracker.hasEstimate = true;
+      tracker.outTokens += Math.ceil(chars / 4);
+    }
+    if (count(u.outputTokens)) {
+      this.hasReported = true;
+      this.outTokens += u.outputTokens;
+    } else if (this.replyChars > 0) estimate(this.replyChars, this);
+    else this.hasUnknown = true;
+    if (count(u.thoughtTokens)) {
+      this.hasReported = true;
+      this.outTokens += u.thoughtTokens;
+    } else if (this.thoughtChars > 0) estimate(this.thoughtChars, this);
+    this.discardReplyEstimate();
     this.lastMark = this.now();
   }
 
-  /** Finalise dangling steps (abort/error) and emit turn.end. */
-  end() {
-    this.closeThinking();
+  /** Finish once; a missing step result is not evidence of success or failure. */
+  end(outcome: TurnOutcome = "completed") {
+    if (this.ended) return;
+    if (this.cancelled) outcome = "cancelled";
+    this.closeThinking(outcome === "completed" ? "done" : "unreported");
     for (const s of this.steps.values()) {
-      if (s.status === "running") { s.status = "error"; s.endedAt = this.now(); this.put(s); }
+      if (s.status === "running") { s.status = "unreported"; s.endedAt = this.now(); this.put(s); }
     }
+    this.ended = true;
     const endedAt = this.now();
-    // text produced by a reply that never reported usage (aborted mid-stream) still counts as an estimate
-    const outputTokens = this.outTokens + Math.ceil(this.replyChars / 4);
+    // Partial text has no matching completed model window and cannot contribute to a rate.
+    const hasInterruptedUsage = Object.keys(this.interruptedUsage).length > 0;
+    const partialChars = outcome !== "completed" && hasInterruptedUsage ? 0 : this.replyChars + this.thoughtChars;
+    const partial = partialChars > 0;
+    const estimated = this.hasEstimate || partial;
+    const outputTokenSource = this.hasUnknown ? "unknown"
+      : this.hasReported ? estimated ? "mixed" : "reported" : estimated ? "estimated" : "unknown";
+    const outputTokens = this.outTokens + Math.ceil(partialChars / 4);
     const secs = this.modelMs / 1000;
-    const tokensPerSec = secs > 0 && outputTokens > 0 ? Math.round((outputTokens / secs) * 10) / 10 : 0;
-    this.emit("turn.end", { turnId: this.id, endedAt, steps: this.steps.size, turns: this.turns, outputTokens, tokensPerSec, ...(this.ttftMs !== undefined ? { ttftMs: this.ttftMs } : {}), ...(this.cachedTokens !== undefined ? { cachedTokens: this.cachedTokens } : {}) });
+    const tokensPerSec = outcome === "completed" && outputTokenSource === "reported" && !this.hasUntimedReply && secs > 0
+      ? Math.round((outputTokens / secs) * 10) / 10 : 0;
+    this.emit("turn.end", { turnId: this.id, ...(this.sessionId ? { sessionId: this.sessionId } : {}), outcome, endedAt, steps: this.steps.size, turns: this.turns, outputTokens, outputTokenSource, tokensPerSec, ...(this.ttftMs !== undefined ? { ttftMs: this.ttftMs } : {}), ...(this.cachedTokens !== undefined ? { cachedTokens: this.cachedTokens } : {}), ...(hasInterruptedUsage ? { interruptedUsage: { ...this.interruptedUsage } } : {}), ...(this.observedInputTokens !== undefined ? { observedInputTokens: this.observedInputTokens } : {}), ...(this.observedThoughtTokens !== undefined ? { observedThoughtTokens: this.observedThoughtTokens } : {}) });
   }
 }
 

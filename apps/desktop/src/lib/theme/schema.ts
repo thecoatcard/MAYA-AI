@@ -12,6 +12,7 @@ export const THEME_SCHEMA_ID = "coatcard-theme/1";
 export const THEME_TYPES = ["dark", "light", "hc"] as const;
 export type ThemeType = (typeof THEME_TYPES)[number];
 export const MAX_THEME_BYTES = 64 * 1024;
+export const THEME_SIZE_ERROR = `Theme file exceeds the ${MAX_THEME_BYTES / 1024} KiB limit.`;
 
 /** Required core tokens (every built-in sets all of them). */
 export const REQUIRED_TOKENS = [
@@ -86,7 +87,7 @@ export function validateTheme(value: unknown): ThemeParse {
 /** Validates untrusted theme text (file import, localStorage): size cap, JSON syntax, then the schema. */
 export function parseThemeJson(text: string): ThemeParse {
   if (typeof text !== "string") return { ok: false, errors: ["theme is not text"] };
-  if (text.length > MAX_THEME_BYTES) return { ok: false, errors: [`theme file is larger than ${MAX_THEME_BYTES / 1024} KB`] };
+  if (text.length > MAX_THEME_BYTES || new TextEncoder().encode(text).length > MAX_THEME_BYTES) return { ok: false, errors: [THEME_SIZE_ERROR] };
   let v: unknown;
   try { v = JSON.parse(text); } catch { return { ok: false, errors: ["not valid JSON"] }; }
   return validateTheme(v);

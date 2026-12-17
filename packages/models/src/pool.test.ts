@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import type { GenerateRequest, Message } from "@coatcard/core";
-import { fallbackPool, ModelsUnavailableError, type Slot } from "./pool.js";
+import { MalformedResponseError, type GenerateRequest, type Message } from "@coatcard/core";
+import { aimagicPool, fallbackPool, ModelsUnavailableError, type Slot } from "./pool.js";
 
 const ok = (t: string) => ({ generate: async () => ({ role: "model" as const, parts: [{ type: "text" as const, text: t }] }) });
 const err = (status: number, message = "x") => ({ generate: async () => { throw Object.assign(new Error(message), { status }); } });
@@ -8,6 +8,56 @@ const slot = (id: string, keyId: string, model: string, provider: Slot["provider
 const req = { system: "", messages: [], tools: [] };
 const text = async (p: ReturnType<typeof fallbackPool>) => ((await p.generate(req)).parts[0] as any).text;
 const malformed: Message = { role: "model", parts: [], finishReason: "MALFORMED_FUNCTION_CALL" };
+
+describe("AiMagic account-wide responses", () => {
+  const body = (value: object, status = 200) => new Response(JSON.stringify(value), {
+    status, headers: { "content-type": "application/json" },
+  });
+  const scope = { token: "synthetic-account-token", models: ["first", "second", "third"] };
+
+  it.each([
+    ["RATE_LIMIT_EXCEEDED", 7, 7_000],
+    ["DAILY_LIMIT_EXCEEDED", 54_321, 54_321_000],
+    ["DAILY_LIMIT_EXCEEDED", 172_800, 86_400_000],
+  ])("stops at one %s attempt and honors the bounded structured reset", async (code, seconds, delay) => {
+    let t = 0;
+    const fetchImpl = vi.fn()
+      .mockResolvedValueOnce(body({ code, reset_in_seconds: seconds, error: "fixture retry in 1s" }, 429))
+      .mockImplementation(() => Promise.resolve(body({ text: "ready" })));
+    const pool = aimagicPool({ ...scope, fetchImpl }, { now: () => t, maxWaitMs: 0 });
+    await expect(pool.generate(req)).rejects.toMatchObject({ code, retryAfterMs: delay });
+    t = delay - 1;
+    await expect(pool.generate(req)).rejects.toMatchObject({ code, retryAfterMs: 1 });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    const other = aimagicPool({ ...scope, token: "other-fixture-token", fetchImpl }, { now: () => t });
+    expect(await text(other)).toBe("ready");
+    t = delay;
+    expect(await text(pool)).toBe("ready");
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(["MAINTENANCE_MODE", "GENERATION_DISABLED"])("stops this turn on typed %s; an explicit later attempt can recover", async code => {
+    const fetchImpl = vi.fn().mockResolvedValueOnce(body({ code, error: "fixture" }, 503))
+      .mockResolvedValueOnce(body({ text: "ready" }));
+    const pool = aimagicPool({ ...scope, fetchImpl });
+    await expect(pool.stream!(req, vi.fn())).rejects.toMatchObject({ status: 503, code });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(await text(pool)).toBe("ready");
+  });
+
+  it("allows fallback for untyped gateway capacity and preserves local provider fallback", async () => {
+    const fetchImpl = vi.fn().mockResolvedValueOnce(body({ code: "POOL_EXHAUSTED" }, 503))
+      .mockResolvedValueOnce(body({ text: "fallback" }));
+    const pool = aimagicPool({ ...scope, fetchImpl }, { maxWaitMs: 0 });
+    expect(await text(pool)).toBe("fallback");
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    const local = fallbackPool([
+      slot("first", "first", "a", { generate: async () => { throw Object.assign(new Error("quota"), { status: 429, code: "DAILY_LIMIT_EXCEEDED" }); } }),
+      slot("second", "second", "b", ok("local fallback")),
+    ]);
+    expect(await text(local)).toBe("local fallback");
+  });
+});
 
 describe("fallbackPool", () => {
   it("quota: next key takes over, exhausted slot cools down then recovers", async () => {
@@ -20,6 +70,21 @@ describe("fallbackPool", () => {
     t = 61_000;
     expect(await text(p)).toBe("A");
   });
+  it("does not re-dispatch a lone fatal slot in the same turn", async () => {
+    const failure = Object.assign(new Error("fixture bad input"), { status: 400 });
+    const generate = vi.fn(async () => { throw failure; });
+    const pool = fallbackPool([slot("a", "a", "a", { generate })]);
+    await expect(pool.generate(req)).rejects.toBe(failure);
+    expect(generate).toHaveBeenCalledOnce();
+  });
+
+  it("reports no observed failure cause for an empty or not-yet-eligible pool", async () => {
+    await expect(fallbackPool([]).generate(req)).rejects.toMatchObject({ summary: { cause: "unknown", slots: 0 } });
+    const pool = fallbackPool([slot("a", "a", "a", err(429))], { maxWaitMs: 0 });
+    await expect(pool.generate(req)).rejects.toMatchObject({ summary: { cause: "quota" } });
+    await expect(pool.generate(req)).rejects.toMatchObject({ summary: { cause: "unknown", retryAfterMs: expect.any(Number) } });
+  });
+
   it("bad model (404): skips that model on every key", async () => {
     let calls = 0;
     const counting = { generate: async () => { calls++; throw Object.assign(new Error("not found"), { status: 404 }); } };
@@ -70,6 +135,58 @@ describe("fallbackPool", () => {
     expect(e).toBeInstanceOf(ModelsUnavailableError);
     expect(t).toBe(0);
   });
+  it("bounds sequential attempts even when the last provider ignores cancellation", async () => {
+    vi.useFakeTimers();
+    try {
+      const one = vi.fn(() => new Promise<Message>((_resolve, reject) => {
+        setTimeout(() => reject(Object.assign(new Error("network"), { status: 500 })), 40);
+      }));
+      let lastSignal: AbortSignal | undefined;
+      const two = vi.fn((r: GenerateRequest) => { lastSignal = r.signal; return new Promise<Message>(() => {}); });
+      const three = vi.fn(ok("too late").generate);
+      const pool = fallbackPool([
+        slot("a", "a", "a", { generate: one }), slot("b", "b", "b", { generate: two }), slot("c", "c", "c", { generate: three }),
+      ], { maxTotalMs: 60, attemptTimeoutMs: 100 });
+      const pending = pool.generate(req).catch(e => e);
+      await vi.advanceTimersByTimeAsync(60);
+      expect(await pending).toBeInstanceOf(ModelsUnavailableError);
+      expect(two).toHaveBeenCalledOnce();
+      expect(lastSignal?.aborted).toBe(true);
+      expect(three).not.toHaveBeenCalled();
+      expect(pool.stats().fallbacks).toBe(1);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("bounds a continuously active stream, resets partial output and fences late provider deltas", async () => {
+    vi.useFakeTimers();
+    try {
+      let late!: () => void;
+      const provider = { ...ok("unused"), stream: vi.fn((_request: GenerateRequest, delta: (d: {type: "text"; text: string}) => void) => {
+        late = () => delta({ type: "text", text: "late" });
+        delta({ type: "text", text: "first" });
+        setTimeout(() => delta({ type: "text", text: "second" }), 20);
+        return new Promise<Message>(() => {});
+      }) };
+      const pool = fallbackPool([slot("one", "one", "one", provider)], { maxTotalMs: 35, attemptTimeoutMs: 25 });
+      const onDelta = vi.fn();
+      const pending = pool.stream!(req, onDelta).catch(e => e);
+      await vi.advanceTimersByTimeAsync(35);
+      expect(await pending).toBeInstanceOf(ModelsUnavailableError);
+      late();
+      expect(onDelta.mock.calls).toEqual([[{type: "text", text: "first"}], [{type: "text", text: "second"}], [{type: "reset"}]]);
+      expect(pool.stats().fallbacks).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("does not let an ignored cooldown sleep hide the caller's cancellation", async () => {
+    const ac = new AbortController();
+    const stop = new Error("fixture cancelled");
+    const sleep = vi.fn(() => { ac.abort(stop); return new Promise<void>(() => {}); });
+    const pool = fallbackPool([slot("one", "one", "one", err(500))], { sleep });
+    await expect(pool.generate({ ...req, signal: ac.signal })).rejects.toBe(stop);
+    expect(sleep).toHaveBeenCalledOnce();
+  });
+
   it("strips provider-native payloads when replaying on a different model", async () => {
     let seen: any;
     const spy = { generate: async (r: any) => { seen = r.messages; return { role: "model" as const, parts: [] }; } };
@@ -90,6 +207,36 @@ describe("fallbackPool.stream", () => {
       return { role: "model" as const, parts: [{ type: "text" as const, text: chunks.join("") }] };
     },
   });
+  it("ignores callbacks during the timed-out winner's abort and after its replacement", async () => {
+    vi.useFakeTimers();
+    try {
+      let late!: () => void;
+      const noisy = { ...ok("unused"), stream: vi.fn((r: GenerateRequest, delta: (d: { type: "text"; text: string }) => void) => {
+        delta({ type: "text", text: "partial" });
+        late = () => delta({ type: "text", text: "stale" });
+        r.signal?.addEventListener("abort", late, { once: true });
+        return new Promise<Message>(() => {});
+      }) };
+      const p = fallbackPool([slot("a", "a", "a", noisy), slot("b", "b", "b", ok("replacement"))], { attemptTimeoutMs: 20 });
+      const onDelta = vi.fn();
+      const pending = p.stream!(req, onDelta);
+      await vi.advanceTimersByTimeAsync(20);
+      await expect(pending).resolves.toMatchObject({ parts: [{ type: "text", text: "replacement" }] });
+      late();
+      expect(onDelta.mock.calls).toEqual([[{ type: "text", text: "partial" }], [{ type: "reset" }], [{ type: "text", text: "replacement" }]]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("records silent completion duration but not a first-token sample", async () => {
+    const message: Message = { role: "model", parts: [{ type: "call", id: "one", name: "fixture", args: {} }] };
+    const provider = { ...ok("unused"), stream: vi.fn(async (r: GenerateRequest) => { r.onFirstChunk?.(); return message; }) };
+    const pool = fallbackPool([slot("a", "a", "silent", provider)]);
+    const first = vi.fn();
+    await expect(pool.stream!({ ...req, onFirstChunk: first }, vi.fn())).resolves.toEqual(message);
+    expect(first).not.toHaveBeenCalled();
+    expect(pool.stats().models.silent).toMatchObject({ samples: 1, totalMs: expect.any(Number), ttftMs: undefined, medianTtftMs: undefined });
+  });
+
   it("restarts on next slot after deltas and signals reset", async () => {
     const ev: any[] = [];
     const p = fallbackPool([slot("a", "k1", "m", streamer(["ab", "cd"], 1)), slot("b", "k2", "m", streamer(["X", "Y"]))]);
@@ -112,44 +259,52 @@ describe("fallbackPool.stream", () => {
   });
 });
 
-describe("malformed function call recovery", () => {
-  it("prefers a different model over another key and keeps existing tool results", async () => {
-    const first = vi.fn(async () => malformed);
-    const sameModel = vi.fn(ok("same model").generate);
-    const otherModel = vi.fn(async (_r: GenerateRequest) => ok("recovered").generate());
-    const p = fallbackPool([slot("a", "k1", "m1", { generate: first }), slot("b", "k2", "m1", { generate: sameModel }), slot("c", "k1", "m2", { generate: otherModel })]);
-    const toolResult: Message = { role: "user", parts: [{ type: "result", id: "call1", name: "browser_click", output: "clicked once" }] };
-    const tools = [{ name: "browser_snapshot", description: "Read the page", parameters: { type: "object" } }];
-    const reply = await p.generate({ ...req, messages: [toolResult], tools });
-    expect(reply.parts).toEqual([{ type: "text", text: "recovered" }]);
+describe("terminal malformed function call", () => {
+  it("does not redispatch a malformed turn even when alternate providers are ready", async () => {
+    const first = vi.fn(async () => ({ ...malformed, usage: { inputTokens: 9 } }));
+    const alternate = vi.fn(ok("unexpected redispatch").generate);
+    const p = fallbackPool([slot("a", "k1", "m1", { generate: first }), slot("b", "k2", "m2", { generate: alternate })]);
+    const toolResult: Message = { role: "user", parts: [{ type: "result", id: "done", name: "fixture_tool", output: "completed once" }] };
+    await expect(p.generate({ ...req, messages: [toolResult] })).rejects.toMatchObject({
+      code: "MALFORMED_FUNCTION_CALL", usage: { inputTokens: 9 },
+    });
     expect(first).toHaveBeenCalledOnce();
-    expect(sameModel).not.toHaveBeenCalled();
-    expect(otherModel).toHaveBeenCalledWith(expect.objectContaining({
-      messages: [toolResult], tools, system: expect.stringMatching(/Continue from the existing conversation and tool results/),
-    }));
+    expect(first).toHaveBeenCalledWith(expect.objectContaining({ messages: [toolResult] }));
+    expect(alternate).not.toHaveBeenCalled();
   });
 
-  it("clears partial streaming text and discards malformed tool parts", async () => {
+  it("clears partial streamed text without forwarding the proposed call or choosing another model", async () => {
+    const alternate = vi.fn(ok("unexpected redispatch").generate);
     const p = fallbackPool([
       slot("a", "k1", "m1", {
         generate: async () => malformed,
         stream: async (_req, emit) => {
           emit({ type: "text", text: "partial" });
-          return { ...malformed, parts: [{ type: "call", id: "invalid", name: "browser_click", args: {} }] };
+          return { ...malformed, parts: [{ type: "call", id: "invalid", name: "fixture_tool", args: {} }] };
         },
       }),
-      slot("b", "k1", "m2", ok("recovered")),
+      slot("b", "k1", "m2", { generate: alternate }),
     ]);
     const events: unknown[] = [];
-    expect((await p.stream!(req, (event) => events.push(event))).parts).toEqual([{ type: "text", text: "recovered" }]);
-    expect(events).toEqual([{ type: "text", text: "partial" }, { type: "reset" }, { type: "text", text: "recovered" }]);
+    await expect(p.stream!(req, event => events.push(event))).rejects.toMatchObject({ code: "MALFORMED_FUNCTION_CALL" });
+    expect(events).toEqual([{ type: "text", text: "partial" }, { type: "reset" }]);
+    expect(alternate).not.toHaveBeenCalled();
   });
 
-  it("tries a single configured slot once more and preserves a specific failure", async () => {
+  it("hands an explicit malformed response to the caller without silently trying a second model", async () => {
+    const first = vi.fn(async () => { throw new MalformedResponseError({ inputTokens: 4 }, "fixture-ref"); });
+    const alternate = vi.fn(ok("unexpected redispatch").generate);
+    const p = fallbackPool([slot("a", "k1", "m1", { generate: first }), slot("b", "k2", "m2", { generate: alternate })]);
+    await expect(p.generate(req)).rejects.toMatchObject({ code: "MALFORMED_RESPONSE", requestId: "fixture-ref" });
+    expect(first).toHaveBeenCalledOnce();
+    expect(alternate).not.toHaveBeenCalled();
+  });
+
+  it("does not call a lone slot again after a malformed reply", async () => {
     const generate = vi.fn(async () => malformed);
     const p = fallbackPool([slot("a", "k1", "m1", { generate })]);
     await expect(p.generate(req)).rejects.toMatchObject({ code: "MALFORMED_FUNCTION_CALL" });
-    expect(generate).toHaveBeenCalledTimes(2);
+    expect(generate).toHaveBeenCalledOnce();
   });
 });
 

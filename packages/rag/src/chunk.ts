@@ -10,6 +10,10 @@ interface Ent { n: number; s: string }
  * never exceeding `max` (very long lines are sliced), with a small line overlap between neighbours.
  */
 export function chunkText(text: string, o: ChunkOptions = {}): Chunk[] {
+  return chunkCoverage(text, o).chunks;
+}
+
+export function chunkCoverage(text: string, o: ChunkOptions = {}): { chunks: Chunk[]; truncated: boolean } {
   const target = o.target ?? 1000, min = o.min ?? 400, max = o.max ?? 1400, overlap = o.overlap ?? 150, maxChunks = o.maxChunks ?? 400;
   const ents: Ent[] = [];
   text.split(/\r?\n/).forEach((line, i) => {
@@ -42,7 +46,8 @@ export function chunkText(text: string, o: ChunkOptions = {}): Chunk[] {
     fresh = 0;
   };
 
-  for (let i = 0; i < ents.length; i++) {
+  let i = 0;
+  for (; i < ents.length; i++) {
     if (out.length >= maxChunks) break;
     const e = ents[i]!;
     const added = e.s.length + 1;
@@ -57,7 +62,7 @@ export function chunkText(text: string, o: ChunkOptions = {}): Chunk[] {
     else if (size >= min && next && BOUNDARY.test(next.s)) emit();
   }
   if (fresh > 0 && out.length < maxChunks) emit();
-  return out;
+  return { chunks: out, truncated: ents.slice(i).some(e => !!e.s.trim()) };
 }
 
 const STOP = new Set("the a an and or of to in on for is are was were be how what where when why which who does do did with by from at as it this that these those i we you can into about code file files function find show used use using handled handle".split(" "));

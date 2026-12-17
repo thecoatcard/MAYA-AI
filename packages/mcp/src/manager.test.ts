@@ -46,7 +46,6 @@ describe("lazy start, tools and risk", () => {
     expect(names(reg)).toContain("mcp__fk__echo");
     const echo = reg.get("mcp__fk__echo")!;
     expect(echo.risk).toBe("external");
-    expect(echo.undoable).toBe(false);
     const spec = reg.specs().find((x) => x.name === "mcp__fk__echo")!;
     expect(spec.parameters).toMatchObject({ type: "object", properties: { text: { type: "string" } }, required: ["text"] });
     expect(JSON.stringify(spec.parameters)).not.toMatch(/additionalProperties|\$schema/);

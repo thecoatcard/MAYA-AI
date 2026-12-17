@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { resolve, relative, isAbsolute } from "node:path";
+import { isSensitivePath, redactSecrets, resolveInside } from "@coatcard/tools-fs";
 
 /** Resolve a path and refuse anything outside the working directory. */
 export function inside(cwd: string, p: string): string {
@@ -7,6 +8,22 @@ export function inside(cwd: string, p: string): string {
   const rel = relative(cwd, abs);
   if (rel.startsWith("..") || isAbsolute(rel)) throw new Error(`Path escapes working directory: ${p}`);
   return abs;
+}
+
+/** Symlink-safe path resolution for document reads, refusing sensitive paths. */
+export async function resolveSafeDocumentPath(cwd: string, p: string): Promise<string> {
+  const abs = await resolveInside(cwd, p);
+  if (isSensitivePath(abs) || isSensitivePath(p)) {
+    throw new Error("This path may contain secrets and cannot be read. Ask the user for the specific non-secret value needed.");
+  }
+  return abs;
+}
+
+/** Wrap extracted document text in an untrusted-content tag with secret redaction and closing-tag defanging. */
+export function wrapUntrustedDocument(path: string, body: string): string {
+  const safePath = path.replace(/[&"<>]/g, (ch) => (ch === "&" ? "&amp;" : ch === '"' ? "&quot;" : ch === "<" ? "&lt;" : "&gt;"));
+  const safeBody = redactSecrets(body).replace(/<(\s*\/?\s*untrusted_document(?=[\s>/]))/gi, "&lt;$1");
+  return `<untrusted_document path="${safePath}">\n${safeBody}\n</untrusted_document>`;
 }
 
 const text = z.string().describe("Text. Inline **bold**, *italic* and `code` are supported in docx; pdf shows the plain text.");

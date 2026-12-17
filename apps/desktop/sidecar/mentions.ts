@@ -1,6 +1,6 @@
 // RPC surface for `@` mentions and `/` commands. Kept out of rpc.ts so the shared file only holds wiring.
 import { z } from "zod";
-import { PERMISSION_MODES, type AgentManager, type CheckpointStore, type ModeController, type PermissionMode, type SkillManager } from "@coatcard/core";
+import { PERMISSION_MODES, type AgentManager, type ModeController, type PermissionMode, type SkillManager } from "@coatcard/core";
 import type { DecodedImage } from "@coatcard/core";
 import { cachedScanCommands, expandCommand, expandMentions, noteRecentFile, parseSlash, resolveSlash, suggestCommands, suggestMentions, invalidateFileIndex, type MentionMeta } from "@coatcard/tools-fs";
 
@@ -13,7 +13,12 @@ export type MentionsMethod = keyof typeof mentionSchemas;
 export const isMentionsMethod = (m: string): m is MentionsMethod => Object.hasOwn(mentionSchemas, m);
 
 /** Built-ins the desktop chat handles itself (everything else, incl. unknown names, passes through as text / custom command). */
-export const DESKTOP_BUILTINS: ReadonlySet<string> = new Set(["mode", "clear", "new", "undo"]);
+export function retiredFileCommand(text: string): string | undefined {
+  const name = parseSlash(text.trim())?.name;
+  return name === "undo" || name === "checkpoints" ? name : undefined;
+}
+
+export const DESKTOP_BUILTINS: ReadonlySet<string> = new Set(["mode", "clear", "new"]);
 
 export interface MentionHostDeps {
   cwd: () => string;
@@ -21,7 +26,6 @@ export interface MentionHostDeps {
   skills: SkillManager;
   env: NodeJS.ProcessEnv;
   modes: ModeController;
-  checkpoints: () => CheckpointStore;
   /** Start a fresh session (the host asserts idleness). */
   newSession: () => Promise<unknown>;
 }
@@ -34,7 +38,7 @@ export interface Prepared {
   /** Expanded message for the agent. Absent when a built-in command consumed the line. */
   send?: string;
   /** Built-in command outcome (no agent turn). */
-  command?: { name: string; ok: boolean; message: string; action?: "confirm-undo"; checkpoint?: { id: string; label: string; files: number; paths: string[] } };
+  command?: { name: string; ok: boolean; message: string };
   /** `!` commands of a custom command (not run; the model is told to run them via bash). */
   shellCommands?: string[];
   /** Image files named with @image.png (validated; the host attaches them as image parts). */
@@ -58,6 +62,10 @@ export class MentionHost {
   /** Server-side expansion shared by chat.send, tasks and voice-typed text. Never throws for bad mentions. */
   async prepare(text: string, o: { builtins?: boolean; imageSlots?: number; imageBytes?: number } = {}): Promise<Prepared> {
     const cwd = this.d.cwd();
+    const retired = retiredFileCommand(text);
+    if (retired) {
+      return { display: text, mentions: [], warnings: [], command: { name: retired, ok: false, message: "This command is no longer available." } };
+    }
     const slash = text.trimStart().startsWith("/") ? await resolveSlash(text.trim(), {
       ...this.ctx(), env: this.d.env, hostBuiltins: o.builtins === false ? new Set<string>() : DESKTOP_BUILTINS,
       skill: (name, args) => {
@@ -93,12 +101,6 @@ export class MentionHost {
       case "clear":
       case "new":
         try { await this.d.newSession(); return { name, ok: true, message: "New session" }; } catch (e) { return { name, ok: false, message: (e as Error).message }; }
-      case "undo": {
-        const c = (await this.d.checkpoints().list())[0];
-        if (!c) return { name, ok: false, message: "Nothing to undo." };
-        // Never restored here: the UI must confirm, then call checkpoint.restore {id}.
-        return { name, ok: true, message: `Restore ${c.files} file(s) to before: ${c.label}`, action: "confirm-undo", checkpoint: { id: c.id, label: c.label, files: c.files, paths: c.paths.slice(0, 30) } };
-      }
     }
     return { name, ok: false, message: "Unsupported here." };
   }

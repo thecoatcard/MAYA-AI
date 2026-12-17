@@ -18,6 +18,7 @@ export function createMockTransport(): Transport {
   const emit = (ev: string, data: unknown) => handlers.forEach((h) => h(ev, data));
   const later = (ms: number, fn: () => void) => setTimeout(fn, ms);
   const now = Date.now();
+  let marketplaceReads = 0;
   let cwd = "C:\\Projects\\VideoAi";
   const nameOf = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
   const sessions: { id: string; title: string; updatedAt: number; messages: { role: "user" | "model"; text: string; via?: "voice"; images?: { id: string; name: string; mime: string; bytes: number }[] }[] }[] = [
@@ -166,13 +167,9 @@ Shall I start?`;
     emit("chat.done", {});
   };
 
-  /* ---- Permission modes, plan approval, terminal output, jobs, checkpoints ---- */
+  /* ---- Permission modes, plan approval, terminal output, jobs ---- */
   let mode = "manual";
   const setMode = (m: string, reason = "user") => { mode = m; emit("mode", { mode, reason }); };
-  const checkpoints: { id: string; createdAt: number; label: string; files: number; paths: string[]; skipped: unknown[]; bytes: number }[] = [
-    { id: "cp-old", createdAt: now - 5400e3, label: "Add a README section", files: 1, paths: ["README.md"], skipped: [], bytes: 2210 },
-  ];
-  const addCheckpoint = (label: string, paths: string[]) => { checkpoints.unshift({ id: "cp" + Date.now(), createdAt: Date.now(), label, files: paths.length, paths, skipped: [], bytes: 1500 * paths.length }); };
   const approvedBy = () => (mode === "auto-edit" ? "mode:auto-edit" : mode === "allow-all" ? "mode:allow-all" : "user");
 
   const planning = new Map<string, (r: { decision: string; feedback?: string }) => void>();
@@ -238,7 +235,6 @@ Shall I start?`;
       if (outcome === "approve-auto-edit") setMode("auto-edit", "plan-approved"); else setMode("manual", "plan-approved");
       await nap(400);
       step({ id: "e1", kind: "tool", tool: "edit_file", title: "edit_file", detail: "src/signup.ts", status: "done", startedAt: Date.now(), endedAt: Date.now() + 300, approvedBy: outcome === "approve-auto-edit" ? "mode:auto-edit" : "user" });
-      addCheckpoint("Add input validation to the signup form", ["src/signup.ts", "src/signup.test.ts"]);
       await streamBash(turnId, "b1", "npm test", ["> signup@1.0.0 test", "> vitest run", "", " ✓ src/signup.test.ts (3 tests) 12ms", "", " Test Files  1 passed (1)", "      Tests  3 passed (3)"], outcome === "approve-auto-edit" ? "mode:auto-edit" : "user");
       emit("text", { turnId, text: "Done. I added validation and three tests, and `npm test` passes." });
     }
@@ -259,7 +255,7 @@ Shall I start?`;
     return job;
   };
 
-  /** bash with a permission card (with prefix), streamed output, a background job and a checkpoint. */
+  /** bash with a permission card (with prefix), streamed output, and a background job. */
   const bashMe = async (text: string) => {
     const turnId = "turn" + Date.now();
     const t0 = Date.now();
@@ -292,7 +288,6 @@ Shall I start?`;
     } else step({ id: "k2", kind: "tool", tool: "bash", title: "bash", detail: "git diff --stat", status: "done", startedAt: t0, endedAt: Date.now() + 200, approvedBy: by });
     await streamBash(turnId, "k3", "npm run build", ["> app@1.0.0 build", "> vite build", "vite v6.0.0 building for production...", "transforming (1) src/main.tsx", "transforming (84) src/App.tsx", "✓ 112 modules transformed.", "dist/index.html          0.46 kB", "dist/assets/index.js   212.30 kB │ gzip: 68.10 kB", "✓ built in 3.21s"], by);
     step({ id: "k4", kind: "tool", tool: "write_file", title: "write_file", detail: "notes/build-log.txt", status: "done", startedAt: Date.now(), endedAt: Date.now() + 200, approvedBy: by });
-    addCheckpoint(text.slice(0, 60) || "Run the build", ["notes/build-log.txt"]);
     startJob("npm run dev");
     step({ id: "k5", kind: "tool", tool: "bash", title: "bash", detail: "npm run dev (background)", status: "done", startedAt: Date.now(), endedAt: Date.now() + 100, approvedBy: by });
     emit("text", { turnId, text: "The build passes. I started the dev server as a background job. Open **Jobs** to see its output or stop it." });
@@ -471,7 +466,6 @@ Let me know if you want more detail.`;
     step({ id: "p1", kind: "tool", tool: "read_file", title: "read_file", detail: "package.json", status: "done", startedAt: t0, endedAt: t0 + 150 });
     await streamBash(turnId, "p2", "npm run build", ["> app@1.0.0 build", "> vite build", "vite v6.0.0 building for production...", "\u001b[32m✓\u001b[0m 112 modules transformed.", "dist/assets/index.js   212.30 kB │ gzip: 68.10 kB", "\u001b[32m✓ built in 3.21s\u001b[0m"], undefined);
     startJob("npm run dev");
-    addCheckpoint("Run the panels demo", ["notes/build-log.txt"]);
     await streamBash(turnId, "p3", "npm test", ["> app@1.0.0 test", " ✓ src/format.test.ts (4)", " ✗ src/signup.test.ts (1 failed)", "AssertionError: expected undefined to equal Enter a valid email"], undefined, { err: true, fail: true });
     step({ id: "p4", kind: "tool", tool: "write_file", title: "write_file", detail: "C:\\Windows\\system.ini", status: "denied", startedAt: Date.now(), endedAt: Date.now() + 50 });
     emit("notice", { level: "warn", message: "@docs/missing.md could not be attached: file not found." });
@@ -548,11 +542,11 @@ Let me know if you want more detail.`;
   const mm = createMentionsMock({
     setMode: (m) => setMode(m, "user"),
     newSession: () => { const id = "s" + (sessions.length + 1 + Math.floor(Math.random() * 1e6)); sessions.unshift({ id, title: "New conversation", updatedAt: Date.now(), messages: [] }); current = id; emit("session", { id, title: "New conversation" }); },
-    latestCheckpoint: () => checkpoints[0],
   });
   const methods: Record<string, (p: any) => unknown> = {
-    "workspace.get": () => ({ cwd, name: nameOf(cwd), recent: [{ path: cwd, name: nameOf(cwd) }, { path: "C:\\Projects\\Notes", name: "Notes" }] }),
-    "workspace.set": (p) => { voiceRun++; cwd = p.path; return { cwd, name: nameOf(cwd) }; },
+    "workspace.get": () => ({ cwd, name: nameOf(cwd), trusted: false, recent: [{ path: cwd, name: nameOf(cwd) }, { path: "C:\\Projects\\Notes", name: "Notes" }] }),
+    "workspace.set": (p) => { voiceRun++; cwd = p.path; return { cwd, name: nameOf(cwd), trusted: false }; },
+    "workspace.trust": (p) => ({ cwd, name: nameOf(cwd), trusted: !!p?.trusted }),
     "rag.status": () => indexStatus(),
     "rag.reindex": () => {
       if (indexingFolder !== cwd) {
@@ -602,13 +596,6 @@ Let me know if you want more detail.`;
       planning.delete(p.id);
       done({ decision: String(p.decision), feedback: p.feedback });
       return { ok: true };
-    },
-    "checkpoint.list": () => ({ checkpoints: checkpoints.map((c) => ({ ...c })) }),
-    "checkpoint.restore": (p) => {
-      const i = checkpoints.findIndex((c) => c.id === p.id);
-      if (i < 0) throw new Error("no such checkpoint");
-      const gone = checkpoints.splice(0, i + 1); // this one and every newer one are consumed
-      return { restored: [...new Set(gone.flatMap((c) => c.paths))] };
     },
     "project.info": () => ({ cwd, os: "win32", shell: "powershell", git: { branch: "main", staged: 0, modified: 2, untracked: 1, deleted: 0, conflicts: 0, clean: false }, packageManager: "pnpm", languages: ["typescript"], frameworks: ["react"], hasTests: true, text: "" }),
     "jobs.list": () => ({ jobs: jobs.map((j) => ({ ...j })) }),
@@ -707,6 +694,17 @@ Let me know if you want more detail.`;
     "memory.get": () => ({ path: cwd + "\\COATCARD.md", content: memory, exists: true }),
     "memory.set": (p) => { memory = String(p.content); return { ok: true }; },
     "connections.status": () => secrets.connections(),
+    "composio.toolkits": (p) => {
+      const query = String(p.search ?? "").toLowerCase();
+      const connected = qaScene !== "marketplace-sync" || query !== "" || ++marketplaceReads === 1;
+      const apps = [
+        { slug: "slack", name: "Slack", connected, isNoAuth: false },
+        { slug: "github", name: "GitHub", connected: false, isNoAuth: false },
+        { slug: "hackernews", name: "Hacker News", connected: false, isNoAuth: true },
+      ];
+      return { items: apps.filter((app) => app.name.toLowerCase().includes(query)), cursor: null, totalPages: 1 };
+    },
+    "composio.reviewed": () => [],
     "connections.test": (p) => secrets.test(p),
     "attachments.get": (p) => { const a = attachments.get(String(p.id)); if (!a) throw new Error("Attachment not found."); return { id: a.id, mime: a.mime, bytes: a.bytes, dataBase64: a.dataBase64 }; },
     "attachments.saveToFolder": (p) => {
@@ -766,7 +764,7 @@ Let me know if you want more detail.`;
     request: (method, params) => new Promise((resolve, reject) => {
       // Keep the first-load skeleton visible until QA navigates away.
       if (method === pendingList) return;
-      later(60, () => { try { resolve(run(method, params) as any); } catch (e) { reject(e); } });
+      later(qaScene === "marketplace-sync" && method === "composio.toolkits" ? 480 : 60, () => { try { resolve(run(method, params) as any); } catch (e) { reject(e); } });
     }),
     onEvent: (h) => { handlers.add(h); return () => handlers.delete(h); },
     secrets: secrets.api,

@@ -1,4 +1,4 @@
-import { extractMentions, parseSlashText } from "../lib/mentions.js";
+import { extractMentions, isRetiredDesktopCommand, parseSlashText, RETIRED_FILE_UNDO_NOTICE } from "../lib/mentions.js";
 
 /** Mock of the sidecar's suggest.mentions / suggest.commands / chat.send expansion over a fake in-memory workspace (?mock=1). */
 const FILES: [string, number][] = [
@@ -19,8 +19,6 @@ const BUILTINS: { name: string; description: string; argumentHint?: string }[] =
   { name: "clear", description: "Start a new conversation" },
   { name: "new", description: "Start a new conversation" },
   { name: "mode", description: "Change the permission mode", argumentHint: "<manual|auto-edit|plan>" },
-  { name: "undo", description: "Restore files to before the last agent turn" },
-  { name: "checkpoints", description: "List restore points" },
   { name: "memory", description: "Show or edit the project memory" },
   { name: "mcp", description: "List connected MCP servers" },
 ];
@@ -101,7 +99,7 @@ export function suggestCommands(rawQuery: string, limit = 30) {
 }
 
 export interface MockMention { kind: string; path: string; range?: { start: number; end: number }; bytes: number; truncated?: boolean; status: "attached" | "refused" | "missing" | "skipped"; reason?: string }
-export interface MockCommandResult { name: string; ok: boolean; message: string; action?: "confirm-undo"; checkpoint?: { id: string; label: string; files: number; paths: string[] } }
+export interface MockCommandResult { name: string; ok: boolean; message: string }
 export interface Prepared { mentions: MockMention[]; warnings: string[]; command?: MockCommandResult }
 
 const SECRET = /(^|\/)(\.env(\..*)?|.*\.(pem|key)|id_[a-z0-9]+|\.npmrc)$/i;
@@ -109,12 +107,12 @@ const SECRET = /(^|\/)(\.env(\..*)?|.*\.(pem|key)|id_[a-z0-9]+|\.npmrc)$/i;
 export function createMentionsMock(env: {
   setMode: (m: string) => void;
   newSession: () => void;
-  latestCheckpoint: () => { id: string; label: string; files: number; paths: string[] } | undefined;
 }) {
   const prepare = (text: string, builtins = true): Prepared => {
     const slash = parseSlashText(text);
     if (builtins && slash) {
       const n = slash.name.toLowerCase();
+      if (isRetiredDesktopCommand(text)) return { mentions: [], warnings: [], command: { name: n, ok: false, message: RETIRED_FILE_UNDO_NOTICE } };
       if (n === "mode") {
         const want = slash.args.toLowerCase();
         if (want === "allow-all") return { mentions: [], warnings: [], command: { name: n, ok: false, message: "allow-all needs an explicit confirmation: switch it from the mode selector." } };
@@ -123,11 +121,7 @@ export function createMentionsMock(env: {
         return { mentions: [], warnings: [], command: { name: n, ok: true, message: `Mode: ${want}` } };
       }
       if (n === "clear" || n === "new") { env.newSession(); return { mentions: [], warnings: [], command: { name: n, ok: true, message: "New session" } }; }
-      if (n === "undo") {
-        const c = env.latestCheckpoint();
-        if (!c) return { mentions: [], warnings: [], command: { name: n, ok: false, message: "Nothing to undo." } };
-        return { mentions: [], warnings: [], command: { name: n, ok: true, message: `Restore ${c.files} file(s) to before: ${c.label}`, action: "confirm-undo", checkpoint: { id: c.id, label: c.label, files: c.files, paths: c.paths.slice(0, 30) } } };
-      }
+
     }
     const mentions: MockMention[] = []; const warnings: string[] = [];
     for (const t of extractMentions(text)) {

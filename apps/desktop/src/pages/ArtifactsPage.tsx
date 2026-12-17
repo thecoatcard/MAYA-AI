@@ -12,7 +12,7 @@ import type { ArtifactInfo } from "../lib/types.js";
 import { bumpData, intents, useDataRev, useIntents } from "../lib/sidebar/intents.js";
 import { flash as flashEl } from "../workbench/usePageIntents.js";
 import { notify } from "../lib/workbench/notify.js";
-import { openPreview } from "../lib/workbench/bus.js";
+import { artifactScope, openPreview, updateArtifactPath } from "../lib/workbench/bus.js";
 import { Button, EmptyState, IconButton, Input, Select, Table } from "../ui/index.js";
 
 const ICON = { doc: DocIcon, slides: SlidesIcon, sheet: TableIcon, pdf: PdfIcon, image: ImageIcon, code: CodeIcon, md: MarkdownIcon, other: FileIcon } as const;
@@ -81,8 +81,8 @@ function ArtifactItem({ a, view, editing, error, onPreview, onOpen, onStartRenam
   );
 }
 
-function ArtifactTableRow({ a, editing, error, onPreview, onOpen, onStartRename, onRename, onCancelRename, onDelete, canOpen }: {
-  a: ArtifactInfo; editing: boolean; error: string | null; canOpen: boolean;
+function ArtifactTableRow({ a, editing, error, onPreview, onOpen, onStartRename, onRename, onCancelRename, onDelete, canOpen, selected }: {
+  a: ArtifactInfo; editing: boolean; error: string | null; canOpen: boolean; selected: boolean;
   onPreview: () => void; onOpen: () => void; onStartRename: () => void; onRename: (name: string) => void; onCancelRename: () => void; onDelete: () => void;
 }) {
   const t = artType(a), Icon = ICON[t];
@@ -91,7 +91,7 @@ function ArtifactTableRow({ a, editing, error, onPreview, onOpen, onStartRename,
   useEffect(() => { if (editing) { setName(a.name); input.current?.focus(); } }, [editing, a.name]);
   const commit = () => { if (name.trim() === a.name) onCancelRename(); else onRename(name); };
   return (
-    <tr data-path={a.path} style={{ ["--art" as string]: ART_COLOR[t] }} onKeyDown={(e) => { if (e.key === "F2") { e.preventDefault(); onStartRename(); } else if (e.key === "Delete") { e.preventDefault(); onDelete(); } }}>
+    <tr data-path={a.path} className={selected ? "selected" : undefined} style={{ ["--art" as string]: ART_COLOR[t] }} onKeyDown={(e) => { if (e.key === "F2") { e.preventDefault(); onStartRename(); } else if (e.key === "Delete") { e.preventDefault(); onDelete(); } }}>
       <td><div className="art-table-name"><Icon size={16} aria-hidden="true" />{editing
         ? <span><Input ref={input} aria-label={`New name for ${a.name}`} value={name} maxLength={200} invalid={!!error} onChange={(e) => setName(e.target.value)} onBlur={commit} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); commit(); } if (e.key === "Escape") { e.stopPropagation(); onCancelRename(); } }} />{error && <span className="art-err" role="alert">{error}</span>}</span>
         : <button type="button" className="art-name" onClick={onPreview}>{a.name}</button>}</div></td>
@@ -120,27 +120,29 @@ export function ArtifactsPage() {
   const [editing, setEditing] = useState<string | null>(null);
   const [editErr, setEditErr] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<ArtifactInfo | null>(null);
-  const [preview, setPreview] = useState<ArtifactInfo | null>(null);
   const [note, setNote] = useState<{ tone: "ok" | "bad"; text: string } | null>(null);
   const list = useRef<HTMLUListElement>(null);
+  const main = useRef<HTMLDivElement>(null);
+  const pending = useRef(new Set<string>());
   const all = r.data ?? [];
   // The side bar asked for a file: preview it (when asked) and bring its card into view.
-  const { artifact: artIntent } = useIntents();
+  const { artifact: artIntent, selArtifact } = useIntents();
   const handledIntent = useRef(0);
   useEffect(() => {
     if (!artIntent || !r.data || handledIntent.current === artIntent.nonce) return;
     const a = r.data.find((x) => x.path === artIntent.path);
     if (!a) return;
     handledIntent.current = artIntent.nonce;
-    if (artIntent.preview) { setPreview(a); openPreview(a.path); }
-    requestAnimationFrame(() => {
-      const li = Array.from(list.current?.children ?? []).find((c) => (c as HTMLElement).dataset.path === a.path) as HTMLElement | undefined;
-      li?.scrollIntoView?.({ block: "nearest" });
-      flashEl(li);
-    });
+    if (artIntent.preview) openPreview(a.path);
+    const row = Array.from(main.current?.querySelectorAll<HTMLElement>("[data-path]") ?? []).find((el) => el.dataset.path === a.path);
+    row?.scrollIntoView?.({ block: "nearest" });
+    flashEl(row);
   }, [artIntent, r.data]);
   const counts = useMemo(() => typeCounts(all), [all]);
-  const shown = useMemo(() => sortArtifacts(filterByTypes(searchArtifacts(all, q), types), sort), [all, q, types, sort]);
+  const filtered = useMemo(() => sortArtifacts(filterByTypes(searchArtifacts(all, q), types), sort), [all, q, types, sort]);
+  const pinned = artIntent?.path === selArtifact && !filtered.some((file) => file.path === selArtifact)
+    ? all.find((file) => file.path === selArtifact) : undefined;
+  const shown = pinned ? [pinned, ...filtered] : filtered;
   const capture = useFlipList(list, shown.map((a) => a.path).join("|"));
   const flash = useCallback((tone: "ok" | "bad", text: string) => { if (tone === "ok") notify.push({ text, tone: "ok", key: "artifact" }); else setNote({ tone, text }); }, []);
   useEffect(() => { if (!note) return; const h = setTimeout(() => setNote(null), 7000); return () => clearTimeout(h); }, [note]);
@@ -151,25 +153,30 @@ export function ArtifactsPage() {
   }, [flash]);
 
   const rename = async (a: ArtifactInfo, raw: string) => {
+    const scope = artifactScope();
     const next = raw.trim();
     if (next === a.name) { setEditing(null); setEditErr(null); return; }
     const bad = validateName(a.name, next);
     if (bad) { setEditErr(bad); return; }
-    const prev = r.data ?? [];
+    const key = `${scope}:${a.path}`;
+    if (pending.current.has(key)) return;
+    pending.current.add(key);
     setEditErr(null); setEditing(null);
-    capture();
-    r.setData((l) => withRenamed(l ?? [], a.path, next)); // optimistic
     try {
       const res = await tp.request<{ ok: boolean; path: string; name: string }>("artifacts.rename", { path: a.path, newName: next });
+      if (scope !== artifactScope()) return;
+      if (!res?.ok) throw new Error("Rename did not complete.");
       const guess = renamedPath(a.path, next);
-      if (res?.path && res.name && (res.path !== guess || res.name !== next)) r.setData((l) => (l ?? []).map((x) => (x.path === guess ? { ...x, path: res.path, name: res.name } : x)));
-      if (preview?.path === a.path) setPreview(null);
+      capture();
+      r.setData((l) => withRenamed(l ?? [], a.path, res.name || next, res.path || guess));
+      updateArtifactPath(a.path, res.path || guess, scope);
       flash("ok", `Renamed to ${res?.name ?? next}.`);
       bumpData("artifacts");
     } catch (e) {
-      capture();
-      r.setData(prev); // rollback, then let the user correct the name with the backend's message
-      setEditing(a.path); setEditErr(msg(e));
+      if (scope !== artifactScope()) return;
+      flash("bad", `Could not rename ${a.name}: ${msg(e)}`);
+    } finally {
+      pending.current.delete(key);
     }
   };
 
@@ -180,16 +187,25 @@ export function ArtifactsPage() {
   });
 
   const del = async (a: ArtifactInfo) => {
-    const prev = r.data ?? [];
+    const scope = artifactScope();
+    const key = `${scope}:${a.path}`;
+    if (pending.current.has(key)) return;
+    pending.current.add(key);
     setConfirm(null);
-    if (preview?.path === a.path) setPreview(null);
-    const req = tp.request<{ ok: boolean; trashPath?: string }>("artifacts.delete", { path: a.path }).then((v) => ({ v }), (e) => ({ e }));
-    await exit(a.path);
-    capture();
-    r.setData((l) => withoutPath(l ?? [], a.path)); // optimistic
-    const res = await req;
-    if ("e" in res) { capture(); r.setData(prev); flash("bad", `Could not delete ${a.name}: ${msg(res.e)}`); }
-    else { flash("ok", `${a.name} was moved to .coatcard/trash in your folder.`); bumpData("artifacts"); }
+    try {
+      const result = await tp.request<{ ok: boolean }>("artifacts.delete", { path: a.path });
+      if (scope !== artifactScope()) return;
+      if (!result?.ok) throw new Error("Deletion did not complete.");
+      await exit(a.path);
+      if (scope !== artifactScope()) return;
+      capture();
+      r.setData((l) => withoutPath(l ?? [], a.path));
+      updateArtifactPath(a.path, null, scope);
+      flash("ok", `${a.name} was moved to .coatcard/trash in your folder.`);
+      bumpData("artifacts");
+    } catch (e) {
+      if (scope === artifactScope()) flash("bad", `Could not delete ${a.name}: ${msg(e)}`);
+    } finally { pending.current.delete(key); }
   };
 
   const toggleType = (t: ArtType) => { capture(); setTypes((s) => { const n = new Set(s); if (n.has(t)) n.delete(t); else n.add(t); return n; }); };
@@ -202,7 +218,7 @@ export function ArtifactsPage() {
         ? <EmptyState icon={<InboxIcon size={20} />} title="No artifacts yet" text="Ask for a PDF, deck, spreadsheet or document and it will show up here." />
         : (
           <div className="art-layout">
-            <div className="art-main">
+            <div className="art-main" ref={main}>
               <div className="art-toolbar" role="search">
                 <Input type="search" aria-label="Search artifacts" placeholder="Search files" value={q} leading={<SearchIcon size={15} />} onChange={(e) => { capture(); setQ(e.target.value); }} wrapperClassName="art-search" />
                 <label className="art-sort"><span className="muted small">Sort</span>
@@ -224,19 +240,20 @@ export function ArtifactsPage() {
                 {types.size > 0 && <button type="button" className="fchip clear" onClick={() => { capture(); setTypes(new Set()); }}>Clear</button>}
               </div>
               {note && <p className={`art-note ${note.tone}`} role={note.tone === "bad" ? "alert" : "status"}>{note.tone === "bad" ? <AlertIcon size={14} /> : null}{note.text}</p>}
+              {pinned && <p className="muted small" role="status">Showing {pinned.name} from the sidebar outside the current filters.</p>}
               {shown.length === 0
                 ? <EmptyState icon={<SearchIcon size={20} />} title="No files match" text="Try a different search or clear the type filters." action={<Button size="sm" onClick={() => { setQ(""); setTypes(new Set()); }}>Clear filters</Button>} />
                 : view === "grid" ? (
                   <ul ref={list} className="grid art-grid" aria-label="Artifacts">
-                    {shown.map((a) => <ArtifactItem key={a.path} a={a} view="grid" canOpen={canOpen} selected={preview?.path === a.path}
+                    {shown.map((a) => <ArtifactItem key={a.path} a={a} view="grid" canOpen={canOpen} selected={selArtifact === a.path}
                       editing={editing === a.path} error={editing === a.path ? editErr : null}
-                      onPreview={() => { setPreview(a); intents.setSelArtifact(a.path); openPreview(a.path); }} onOpen={() => void open(a)}
+                      onPreview={() => { intents.setSelArtifact(a.path); openPreview(a.path); }} onOpen={() => void open(a)}
                       onStartRename={() => { setEditErr(null); setEditing(a.path); }} onRename={(n) => void rename(a, n)} onCancelRename={() => { setEditing(null); setEditErr(null); }} onDelete={() => setConfirm(a)} />)}
                   </ul>
                 ) : (
                   <Table caption="Artifacts" className="art-table"><thead><tr><th scope="col">Name</th><th scope="col">Kind</th><th scope="col" className="ui-num">Size</th><th scope="col">Modified</th><th scope="col">Actions</th></tr></thead><tbody>
-                    {shown.map((a) => <ArtifactTableRow key={a.path} a={a} canOpen={canOpen} editing={editing === a.path} error={editing === a.path ? editErr : null}
-                      onPreview={() => { setPreview(a); intents.setSelArtifact(a.path); openPreview(a.path); }} onOpen={() => void open(a)}
+                    {shown.map((a) => <ArtifactTableRow key={a.path} a={a} canOpen={canOpen} selected={selArtifact === a.path} editing={editing === a.path} error={editing === a.path ? editErr : null}
+                      onPreview={() => { intents.setSelArtifact(a.path); openPreview(a.path); }} onOpen={() => void open(a)}
                       onStartRename={() => { setEditErr(null); setEditing(a.path); }} onRename={(n) => void rename(a, n)} onCancelRename={() => { setEditing(null); setEditErr(null); }} onDelete={() => setConfirm(a)} />)}
                   </tbody></Table>
                 )}

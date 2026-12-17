@@ -1,12 +1,19 @@
 .terminal-views, .interactive-terminal { min-width: 0; min-height: 0; display: flex; flex: 1; flex-direction: column; }
 .terminal-view-switch, .interactive-terminal-toolbar {
-  display: flex; flex-wrap: wrap; gap: var(--s-1); align-items: center;
-  padding: var(--s-1) var(--s-2); border-bottom: 1px solid var(--border);
+  flex: none; display: flex; flex-wrap: wrap; gap: var(--s-1); align-items: center;
+  padding: var(--s-1) var(--s-2); border-bottom: 1px solid var(--border-soft);
+}
+.terminal-view-switch .ui-btn[aria-pressed="true"] {
+  background: var(--accent-soft); color: var(--fg-strong);
 }
 .interactive-terminal-toolbar select {
-  max-width: 100%; min-width: 0; min-height: var(--row-h); padding-inline: var(--s-2);
-  color: var(--fg); background: var(--panel); border: 1px solid var(--border); border-radius: var(--r-xs);
+  max-width: min(100%, 240px); min-width: 0; min-height: var(--row-h); padding-inline: var(--s-2);
+  color: var(--fg); background: var(--input-bg); border: 1px solid var(--input-border); border-radius: var(--r-xs);
 }
-.interactive-terminal-location { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dim); padding-inline: var(--s-2); padding-block: var(--s-1); }
+.interactive-terminal-toolbar select:focus-visible { outline: 2px solid var(--focus-border); }
+.interactive-terminal-location {
+  display: flex; align-items: center; gap: var(--s-2); min-width: 0; color: var(--dim);
+  padding: var(--s-1) var(--s-2); font-size: var(--fs-xs);
+}
 .interactive-terminal-slot { position: relative; flex: 1; min-height: 0; overflow: hidden; background: var(--terminal-bg); }
 .interactive-terminal-emulator { width: 100%; height: 100%; }

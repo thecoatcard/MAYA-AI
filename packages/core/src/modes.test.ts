@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { z } from "zod";
 import {
-  Agent, CheckpointStore, CHECKPOINT_LIMITS, ModeController, Permissions, RuleStore, ToolRegistry, PLAN_BLOCKED_MESSAGE,
+  Agent, ModeController, Permissions, RuleStore, ToolRegistry, PLAN_BLOCKED_MESSAGE,
   commandPrefix, formatProjectContext, loadWorkspaceMode, matchesPrefix, modeNote, nextMode, projectInfo, saveWorkspaceMode, buildSystemPrompt,
   type Message, type ModelProvider, type PermissionMode, type Risk, type Tool,
 } from "./index.js";
@@ -252,89 +252,6 @@ describe("Agent in plan mode", () => {
     const cut = a.indexOf("Mode: manual");
     expect(b.slice(0, cut)).toBe(a.slice(0, cut));
     expect(b).toContain("exit_plan_mode");
-  });
-});
-
-describe("checkpoints", () => {
-  it("snapshots create/modify/delete and restores exactly (deleting files that did not exist)", async () => {
-    const cwd = tmp();
-    writeFileSync(join(cwd, "mod.txt"), "old");
-    writeFileSync(join(cwd, "del.txt"), "keep me");
-    const store = new CheckpointStore(cwd);
-    const t = store.begin("turn 1");
-    await t.snapshot(["mod.txt", "new.txt", "del.txt", "mod.txt"]);
-    writeFileSync(join(cwd, "mod.txt"), "new"); writeFileSync(join(cwd, "new.txt"), "x"); rmSync(join(cwd, "del.txt"));
-    const [c] = await store.list();
-    expect(c.files).toBe(3); expect(c.label).toBe("turn 1");
-    const restored = await store.restore(c.id);
-    expect(restored.sort()).toEqual(["del.txt", "mod.txt", "new.txt"]);
-    expect(readFileSync(join(cwd, "mod.txt"), "utf8")).toBe("old");
-    expect(readFileSync(join(cwd, "del.txt"), "utf8")).toBe("keep me");
-    expect(existsSync(join(cwd, "new.txt"))).toBe(false);
-    expect(await store.list()).toEqual([]);
-  });
-  it("restoring an older checkpoint also undoes newer ones; first state wins", async () => {
-    const cwd = tmp();
-    writeFileSync(join(cwd, "f.txt"), "v0");
-    const store = new CheckpointStore(cwd);
-    await store.begin("a").snapshot(["f.txt"]); writeFileSync(join(cwd, "f.txt"), "v1");
-    await new Promise((r) => setTimeout(r, 5));
-    await store.begin("b").snapshot(["f.txt"]); writeFileSync(join(cwd, "f.txt"), "v2");
-    const list = await store.list();
-    expect(list.map((c) => c.label)).toEqual(["b", "a"]);
-    await store.restore(list[1].id);
-    expect(readFileSync(join(cwd, "f.txt"), "utf8")).toBe("v0");
-    expect(await store.list()).toEqual([]);
-  });
-  it("refuses outside-workspace, secret, internal and symlink-escaped paths", async () => {
-    const cwd = tmp(); const other = tmp();
-    writeFileSync(join(other, "o.txt"), "secret-ish"); writeFileSync(join(cwd, ".env"), "KEY=1");
-    try { symlinkSync(other, join(cwd, "link"), "junction"); } catch { /* may be unsupported */ }
-    const store = new CheckpointStore(cwd);
-    await store.begin("t").snapshot([join(other, "o.txt"), "../x.txt", ".env", ".coatcard/settings.json", "link/o.txt"]);
-    const [c] = await store.list();
-    expect(c.files).toBe(0);
-    expect(c.skipped.map((s) => s.reason).sort()).toEqual(existsSync(join(cwd, "link")) ? ["outside-workspace", "outside-workspace", "outside-workspace", "secret"] : ["outside-workspace", "outside-workspace", "secret"]);
-    expect(existsSync(join(cwd, ".coatcard", "checkpoints"))).toBe(true);
-    expect(await store.restore(c.id)).toEqual([]);
-  });
-  it("size caps: large binary skipped, text kept; restore of unknown id fails", async () => {
-    const cwd = tmp();
-    writeFileSync(join(cwd, "big.bin"), Buffer.concat([Buffer.from([0]), Buffer.alloc(CHECKPOINT_LIMITS.maxBinaryBytes + 10, 1)]));
-    writeFileSync(join(cwd, "t.txt"), "a".repeat(CHECKPOINT_LIMITS.maxBinaryBytes + 10));
-    const store = new CheckpointStore(cwd);
-    await store.begin("t").snapshot(["big.bin", "t.txt"]);
-    const [c] = await store.list();
-    expect(c.paths).toEqual(["t.txt"]);
-    expect(c.skipped).toEqual([{ path: "big.bin", reason: "too-large" }]);
-    await expect(store.restore("nope")).rejects.toThrow();
-    await expect(store.restore("../etc")).rejects.toThrow();
-  });
-  it("prunes to the last N checkpoints and the total byte cap (keeping the newest)", async () => {
-    const cwd = tmp();
-    writeFileSync(join(cwd, "f.txt"), "x".repeat(1000));
-    const store = new CheckpointStore(cwd, { ...CHECKPOINT_LIMITS, maxCount: 3 });
-    for (let i = 0; i < 6; i++) { await store.begin(`t${i}`).snapshot(["f.txt"]); await new Promise((r) => setTimeout(r, 3)); }
-    expect((await store.list()).map((c) => c.label)).toEqual(["t5", "t4", "t3"]);
-    const small = new CheckpointStore(tmp(), { ...CHECKPOINT_LIMITS, maxTotalBytes: 1500 });
-    writeFileSync(join(small.cwd, "f.txt"), "y".repeat(1000));
-    for (let i = 0; i < 4; i++) { await small.begin(`s${i}`).snapshot(["f.txt"]); await new Promise((r) => setTimeout(r, 3)); }
-    expect((await small.list()).map((c) => c.label)).toEqual(["s3", "s2"].slice(0, 1));
-  });
-  it("Agent snapshots before write tools run (one checkpoint per turn), sub-agent ctx inherits", async () => {
-    const cwd = tmp();
-    writeFileSync(join(cwd, "a.txt"), "before");
-    const w = mkTool("write_file", "write", { schema: z.object({ path: z.string() }), run: async ({ path }: any) => { writeFileSync(join(cwd, path), "after"); return "ok"; } });
-    let n = 0;
-    const model: ModelProvider = { async generate(): Promise<Message> { return n++ === 0 ? { role: "model", parts: [{ type: "call", id: "1", name: "write_file", args: { path: "a.txt" } }] } : { role: "model", parts: [{ type: "text", text: "done" }] }; } };
-    const checkpoints = new CheckpointStore(cwd);
-    const a = new Agent({ model, tools: new ToolRegistry([w]), permissions: new Permissions(always as any), system: "", ctx: { cwd }, compaction: false, checkpoints });
-    await a.send("edit it");
-    expect(readFileSync(join(cwd, "a.txt"), "utf8")).toBe("after");
-    const l = await checkpoints.list();
-    expect(l).toHaveLength(1);
-    await checkpoints.restore(l[0].id);
-    expect(readFileSync(join(cwd, "a.txt"), "utf8")).toBe("before");
   });
 });
 

@@ -1,6 +1,6 @@
 import { redactError, redactSecrets, registerSecret, type Permissions, ToolContext, ToolRegistry } from "@coatcard/core";
 import { LiveSlotPicker, type LiveSlot } from "./picker.js";
-import { geminiTransport, type LiveTransport, type ToolCallReq, type ToolResp, type TransportFactory } from "./transport.js";
+import { type LiveTransport, type ToolCallReq, type ToolResp, type TransportFactory } from "./transport.js";
 
 export interface LiveEvents {
   onAudio(pcm24k: Uint8Array): void;
@@ -10,11 +10,26 @@ export interface LiveEvents {
   onReconnect?(info: { from: string; to: string; reason: string }): void;
   onClose(reason: string): void;
 }
+/**
+ * Trusted host adapter for the opt-in file pilot. The host binds this stable per-connection guard
+ * to its approval and executor, which must recheck it immediately before effects.
+ */
+export interface LivePilotGuard {
+  signal: AbortSignal;
+  isCurrent(): boolean;
+}
+export interface LivePilotTools {
+  tools: ToolRegistry;
+  execute(call: ToolCallReq, guard: LivePilotGuard): Promise<ToolResp>;
+}
+
 export interface LiveOptions {
   keys: string[]; models: string[];
   system: string;
   tools: ToolRegistry; permissions: Permissions; ctx: ToolContext;
   events: LiveEvents;
+  /** Replaces the entire legacy tool surface while enabled. No legacy fallback. */
+  pilotTools?: LivePilotTools;
   /** Test/advanced hooks (optional). */
   transport?: TransportFactory;
   /** Proactive reconnect interval; default 9 min. 0 disables. */
@@ -39,6 +54,7 @@ export class LiveSession {
   private transport?: LiveTransport;
   private slot?: LiveSlot;
   private gen = 0;
+  private pilotGeneration?: { controller: AbortController; guard: LivePilotGuard };
   private closed = false;
   private connecting = false;
   private pendingReconnect?: { gen: number; reason: string };
@@ -50,7 +66,8 @@ export class LiveSession {
   private constructor(private o: LiveOptions) {
     o.keys.forEach(registerSecret);
     this.picker = new LiveSlotPicker(o.keys, o.models, o.now);
-    this.factory = o.transport ?? geminiTransport;
+    if (!o.transport) throw new Error("AiMagic Live transport is unavailable.");
+    this.factory = o.transport;
   }
 
   static async start(opts: LiveOptions): Promise<LiveSession> {
@@ -72,6 +89,7 @@ export class LiveSession {
     if (this.closed) return;
     this.closed = true;
     this.gen++;
+    this.invalidatePilot();
     clearTimeout(this.timer);
     this.transport?.close();
     this.o.events.onClose("closed");
@@ -100,6 +118,9 @@ export class LiveSession {
       if (this.closed) return false;
       const slot = this.picker.next();
       if (!slot) {
+        // Initial Start is user-visible. Try healthy fallbacks, but don't hide a provider
+        // failure behind the active-session cooldown; the user can explicitly retry.
+        if (!isReconnect) return false;
         const w = this.picker.waitMs();
         if (!Number.isFinite(w) || waited + w > maxWait) return false;
         await sleep(w);
@@ -110,11 +131,12 @@ export class LiveSession {
       const useHandle = this.handle && slot.model === prevModel ? this.handle : undefined;
       try {
         const t = await this.openTransport({
-          key: slot.key, model: slot.model, system: this.o.system, tools: this.o.tools.specs(), resumeHandle: useHandle,
+          key: slot.key, model: slot.model, system: this.o.system, tools: (this.o.pilotTools?.tools ?? this.o.tools).specs(), resumeHandle: useHandle,
           handlers: this.handlers(gen),
         });
         if (this.closed || gen !== this.gen) { t.close(); return false; }
         this.transport = t;
+        if (this.o.pilotTools && this.pendingReconnect?.gen !== gen) this.openPilot(gen);
         this.slot = slot;
         if (!useHandle) this.handle = undefined;
         if (isReconnect) {
@@ -124,6 +146,7 @@ export class LiveSession {
         this.armTimer(gen);
         return true;
       } catch (e) {
+        this.invalidatePilot();
         redactError(e);
         this.picker.fail(slot, e);
       }
@@ -161,12 +184,17 @@ export class LiveSession {
   private reconnect(gen: number, reason: string) {
     if (gen !== this.gen || this.closed) return;
     // A failure that arrives while a reconnect is in flight (e.g. the fresh transport dies immediately) must not be lost.
-    if (this.connecting) { this.pendingReconnect = { gen, reason }; return; }
+    if (this.connecting) {
+      this.pendingReconnect = { gen, reason };
+      this.invalidatePilot();
+      return;
+    }
     clearTimeout(this.timer);
     const old = this.transport;
     this.transport = undefined;
     this.gen++; // invalidate old transport events
     this.connecting = true;
+    this.invalidatePilot();
     void (async () => {
       const ok = await this.connect(reason, true);
       old?.close();
@@ -183,6 +211,24 @@ export class LiveSession {
     });
   }
 
+  private openPilot(gen: number) {
+    const controller = new AbortController();
+    const signal = this.o.ctx.signal
+      ? AbortSignal.any([controller.signal, this.o.ctx.signal])
+      : controller.signal;
+    const guard: LivePilotGuard = {
+      signal,
+      isCurrent: () => !signal.aborted && !this.closed && gen === this.gen && this.pilotGeneration?.guard === guard,
+    };
+    this.pilotGeneration = { controller, guard };
+  }
+
+  private invalidatePilot() {
+    const previous = this.pilotGeneration;
+    this.pilotGeneration = undefined;
+    previous?.controller.abort();
+  }
+
   private handlers(gen: number) {
     const live = () => gen === this.gen && !this.closed;
     const ev = this.o.events;
@@ -191,12 +237,41 @@ export class LiveSession {
       onText: (t: string, r: "user" | "model") => { if (!live()) return; this.record(r, t); ev.onText(t, r); },
       onInterrupted: () => { if (live()) ev.onInterrupted(); },
       onTurnComplete: () => {},
-      onToolCalls: (calls: ToolCallReq[]) => { if (live()) void this.runCalls(gen, calls); },
+      onToolCalls: (calls: ToolCallReq[]) => {
+        if (!live()) return;
+        if (this.o.pilotTools) {
+          const guard = this.pilotGeneration?.guard;
+          if (guard?.isCurrent()) void this.runPilotCalls(gen, calls, this.o.pilotTools, guard);
+        } else {
+          void this.runCalls(gen, calls);
+        }
+      },
       onResumeHandle: (h: string) => { if (live()) this.handle = h; },
       onGoAway: () => this.reconnect(gen, "server goAway"),
       onError: (e: unknown) => this.onFailure(gen, e),
       onClose: (r: string) => this.onFailure(gen, new Error(redactSecrets(r || "connection closed"))),
     };
+  }
+
+  private async runPilotCalls(gen: number, calls: ToolCallReq[], pilot: LivePilotTools, guard: LivePilotGuard) {
+    const results: ToolResp[] = [];
+    for (const c of calls) {
+      if (!guard.isCurrent()) return;
+      let result: ToolResp;
+      try {
+        result = pilot.tools.get(c.name)
+          ? await pilot.execute(c, guard)
+          : { id: c.id, name: c.name, output: "Tool unavailable in the workspace pilot.", isError: true };
+      } catch (e) {
+        result = { id: c.id, name: c.name, output: errText(e), isError: true };
+      }
+      if (!guard.isCurrent()) return;
+      // Keep correlation transport-owned. A late result is never forwarded to the replacement connection.
+      results.push({ ...result, id: c.id, name: c.name });
+      this.o.events.onToolStatus?.(c.name, result.isError ? "error" : "done");
+    }
+    if (!guard.isCurrent()) return;
+    try { this.transport?.sendToolResponses(results); } catch (e) { this.onFailure(gen, e); }
   }
 
   private async runCalls(gen: number, calls: ToolCallReq[]) {
@@ -226,11 +301,4 @@ export class LiveSession {
       return fail(errText(e), "error");
     }
   }
-}
-
-export function liveOptionsFromEnv(env = process.env): Pick<LiveOptions, "keys" | "models"> {
-  const split = (v?: string) => (v ?? "").split(",").map((s) => s.trim()).filter(Boolean);
-  const keys = split(env.GEMINI_API_KEYS || env.GEMINI_API_KEY);
-  const models = split(env.COATCARD_LIVE_MODELS);
-  return { keys, models: models.length ? models : ["gemini-3.8-live", "gemini-3.8-live-extended-thinking"] };
 }

@@ -6,7 +6,7 @@ import { EMPTY_QUESTIONS, normalizeRequest, reduceQuestions, type QAnswer, type 
 import type { TaskModeParams } from "../lib/taskMode.js";
 import { setModeParams } from "../lib/taskMode.js";
 import type { Mode } from "../lib/modes.js";
-import { EMPTY_PLANS, normalizePlan, reducePlans, canRevise, type PlanDecision, type PlanEntry } from "./usePlans.js";
+import { EMPTY_PLANS, normalizePlan, normalizePlanTrace, reducePlans, canRevise, type PlanDecision, type PlanEntry } from "./usePlans.js";
 
 /**
  * Task store, mounted once at the App level so events that arrive while another page is open are not lost.
@@ -16,7 +16,9 @@ import { EMPTY_PLANS, normalizePlan, reducePlans, canRevise, type PlanDecision, 
 export function useTasks(tp: Transport) {
   const [state, dispatch] = useReducer(reduceTasks, EMPTY_TASKS);
   const alive = useRef(true);
-  const loading = useRef(new Set<string>());
+  const loading = useRef(new Map<string, symbol>());
+  const workspaceRevision = useRef(0);
+  const [detailErrors, setDetailErrors] = useState<Record<string, string>>({});
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
 
   const reload = useCallback(() => tp.request("tasks.list", {}).then(
@@ -30,20 +32,37 @@ export function useTasks(tp: Transport) {
       if (ev === "task.update") dispatch({ type: "update", task: d?.task });
       else if (ev === "task.step") dispatch({ type: "step", taskId: String(d?.taskId ?? ""), step: d?.step });
       else if (ev === "agent.step" && d?.taskId) dispatch({ type: "agentStep", taskId: String(d.taskId), step: d });
-      else if (ev === "task.output") dispatch({ type: "output", taskId: String(d?.taskId ?? ""), text: String(d?.text ?? "") });
-      else if (ev === "workspace") void reload();
+      else if (ev === "task.output") dispatch({ type: "output", taskId: String(d?.taskId ?? ""), text: String(d?.text ?? ""),
+        ...(d?.replace === true ? { replace: true } : {}), revision: d?.revision });
+      else if (ev === "workspace") {
+        workspaceRevision.current++;
+        loading.current.clear();
+        setDetailErrors({});
+        void reload();
+      }
     });
   }, [tp, reload]);
 
   /** Load the full log of one task (steps + output). Safe to call repeatedly. */
   const loadDetail = useCallback(async (id: string) => {
     if (loading.current.has(id)) return;
-    loading.current.add(id);
+    const token = Symbol(id);
+    loading.current.set(id, token);
+    const current = () => alive.current && loading.current.get(id) === token;
+    setDetailErrors((p) => {
+      if (!(id in p)) return p;
+      const { [id]: _error, ...rest } = p;
+      return rest;
+    });
     try {
       const t = await tp.request("tasks.get", { id });
-      if (alive.current) dispatch({ type: "detail", id, task: t });
-    } catch { /* the card still works from the summary */ }
-    finally { loading.current.delete(id); }
+      if (t?.id !== id) throw new Error("Task log is unavailable.");
+      if (current()) dispatch({ type: "detail", id, task: t });
+    } catch (e) {
+      if (current()) setDetailErrors((p) => ({ ...p, [id]: friendlyTaskError(e) }));
+    } finally {
+      if (loading.current.get(id) === token) loading.current.delete(id);
+    }
   }, [tp]);
 
   const create = useCallback(async (prompt: string, title?: string, start = true, extra: TaskModeParams & { images?: { name: string; mime: string; dataBase64: string }[] } = {}): Promise<{ task?: Task; error?: string; warnings?: string[] }> => {
@@ -86,15 +105,25 @@ export function useTasks(tp: Transport) {
   const setMode = useCallback(async (id: string, mode: Mode, confirmed = false): Promise<string | null> => {
     const p = setModeParams(id, mode, confirmed);
     if ("error" in p) return p.error;
-    return act("tasks.setMode", p);
-  }, [act]);
+    const revision = workspaceRevision.current;
+    try {
+      const response = await tp.request("tasks.setMode", p);
+      if (workspaceRevision.current !== revision) return "The workspace changed before the mode was confirmed.";
+      if (response?.ok !== true || response?.task?.id !== id || response.task.mode !== mode) return "The task did not confirm the mode change.";
+      dispatch({ type: "update", task: response.task });
+      return null;
+    } catch (e) {
+      if (workspaceRevision.current === revision) void reload();
+      return friendlyTaskError(e);
+    }
+  }, [tp, reload]);
   const remove = useCallback(async (id: string) => {
     const err = await act("tasks.delete", { id });
     if (!err) dispatch({ type: "remove", id });
     return err;
   }, [act]);
 
-  return { ...state, reload, loadDetail, create, start, cancel, rename, setMode, remove };
+  return { ...state, detailErrors, reload, loadDetail, create, start, cancel, rename, setMode, remove };
 }
 
 /* ---------- approvals that belong to a task (permission / question / plan with taskId) ---------- */
@@ -136,6 +165,7 @@ export function useTaskInbox(tp: Transport): TaskInbox {
       case "question.request": { const r = normalizeRequest(d); if (r?.taskId) dq({ type: "request", req: r }); break; }
       case "question.cancel": if (typeof d?.id === "string") dq({ type: "cancel", id: d.id }); break;
       case "plan.request": { const r = normalizePlan(d); if (r?.taskId) dp({ type: "request", req: r }); break; }
+      case "plan.resolved": { const trace = normalizePlanTrace(d); if (d?.taskId && trace) dp(trace); break; }
       case "plan.cancel": if (typeof d?.id === "string") dp({ type: "cancel", id: d.id }); break;
       case "workspace": setPerms([]); dq({ type: "reset" }); dp({ type: "reset" }); break;
     }

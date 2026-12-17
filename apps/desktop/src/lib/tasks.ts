@@ -1,3 +1,5 @@
+import { isDone as isTodoDone } from "./todos.js";
+import { toUiError, type UiError } from "./errors.js";
 import type { Todo, ImageRef } from "./types.js";
 import { isMode, type Mode } from "./modes.js";
 import { appendChild, findSpawnParent, type ChildStep } from "./extensions.js";
@@ -9,13 +11,15 @@ export interface TaskStep { id: string; name: string; summary?: string; status: 
 export interface Task {
   id: string; title: string; prompt?: string; status: TaskStatus;
   createdAt?: number; startedAt?: number; finishedAt?: number;
-  todos: Todo[]; result?: string; waitingForUser?: boolean; stepCount?: number; outputLength?: number;
+  todos: Todo[]; result?: string; preflight?: "images" | "mentions"; error?: UiError; waitingForUser?: boolean; stepCount?: number; outputLength?: number;
+  outputRevision?: number;
+  officeOutput?: { verified: string[]; missing: string[] };
   /** This task's own permission mode (older backends do not send it). */
   mode?: Mode;
   /** Pictures sent with the prompt (references; fetch with attachments.get). */
   images?: ImageRef[];
 }
-export interface TaskDetail { steps: TaskStep[]; output: string; loaded: boolean }
+export interface TaskDetail { steps: TaskStep[]; output: string; loaded: boolean; outputRevision?: number; outputReplaced?: boolean }
 export interface TasksState { tasks: Task[]; detail: Record<string, TaskDetail>; loaded: boolean; available: boolean }
 export const EMPTY_TASKS: TasksState = { tasks: [], detail: {}, loaded: false, available: true };
 
@@ -34,14 +38,25 @@ export function normalizeTask(d: any): Task | null {
   const id = typeof d?.id === "string" && d.id ? d.id : "";
   if (!id) return null;
   const status: TaskStatus = STATUSES.includes(d.status) ? d.status : "queued";
+  const error = status === "failed" && typeof d.error?.title === "string" && typeof d.error?.message === "string"
+    ? toUiError({ error: { ...d.error, detail: undefined,
+      ...(d.error.kind === "unknown" && d.error.title === "Something went wrong" && { message: "The task could not finish." }),
+    } }) : undefined;
   return {
     id, status, title: String(d.title ?? d.prompt ?? id).slice(0, 200), prompt: typeof d.prompt === "string" ? d.prompt : undefined,
     createdAt: num(d.createdAt), startedAt: num(d.startedAt), finishedAt: num(d.finishedAt),
     todos: Array.isArray(d.todos) ? d.todos.filter((t: any) => t && typeof t.content === "string").map((t: any) => ({ content: t.content, status: String(t.status ?? "pending") })) : [],
     result: typeof d.result === "string" ? d.result : undefined,
+    preflight: status === "failed" && (d.preflight === "images" || d.preflight === "mentions") ? d.preflight : undefined,
+    error,
+    officeOutput: d.officeOutput && Array.isArray(d.officeOutput.verified) && Array.isArray(d.officeOutput.missing) ? {
+      verified: d.officeOutput.verified.filter((v: unknown) => typeof v === "string" && v.length <= 1024),
+      missing: d.officeOutput.missing.filter((v: unknown) => typeof v === "string" && v.length <= 1024),
+    } : undefined,
     waitingForUser: d.waitingForUser === true || status === "waiting-input",
     stepCount: typeof d.stepCount === "number" ? d.stepCount : Array.isArray(d.steps) ? d.steps.length : undefined,
     outputLength: typeof d.outputLength === "number" ? d.outputLength : typeof d.output === "string" ? d.output.length : undefined,
+    outputRevision: outputRevision(d.outputRevision),
     mode: isMode(d.mode) ? d.mode : undefined,
     images: Array.isArray(d.images) ? d.images.flatMap((x: any) => (x && typeof x.id === "string" ? [{ id: x.id, name: String(x.name ?? "image"), mime: String(x.mime ?? "image/png"), bytes: Number(x.bytes) || 0 }] : [])) : undefined,
   };
@@ -67,12 +82,22 @@ export type TasksAction =
   | { type: "update"; task: unknown }
   | { type: "detail"; id: string; task: any }
   | { type: "step"; taskId: string; step: unknown }
-  | { type: "output"; taskId: string; text: string }
+  | { type: "output"; taskId: string; text: string; replace?: boolean; revision?: unknown }
   | { type: "agentStep"; taskId: string; step: unknown }
   | { type: "remove"; id: string };
 
 export const isActive = (s: TaskStatus) => s === "running" || s === "waiting-input";
 export const isFinished = (s: TaskStatus) => s === "done" || s === "failed" || s === "cancelled";
+/** Project a pending input request onto active work; terminal events keep their actual result. */
+export function taskDisplayStatus(t: Pick<Task, "status" | "waitingForUser">, pending = 0): TaskStatus {
+  return isActive(t.status) && (t.waitingForUser || pending > 0) ? "waiting-input" : t.status;
+}
+
+export function taskDisplayCounts(tasks: readonly Task[], pending: Readonly<Record<string, number>>) {
+  const counts: Record<TaskStatus, number> = { queued: 0, running: 0, "waiting-input": 0, done: 0, failed: 0, cancelled: 0 };
+  for (const task of tasks) counts[taskDisplayStatus(task, pending[task.id])]++;
+  return counts;
+}
 export const canStart = (s: TaskStatus) => s === "queued" || isFinished(s);
 export const canCancel = (s: TaskStatus) => s === "queued" || isActive(s);
 /** The backend lets a task's mode change while it is queued or running (not once it finished). */
@@ -91,11 +116,23 @@ const upsert = (list: Task[], t: Task): Task[] => {
   return list.map((x, k) => (k === i ? { ...x, ...t, prompt: t.prompt ?? x.prompt } : x));
 };
 
+/** A late list or detail receipt cannot restart a finished task without a newer run timestamp. */
+const staleTaskRun = (previous: Task | undefined, incoming: Task) => {
+  if (!previous) return false;
+  if (previous.startedAt !== undefined && incoming.startedAt !== undefined && incoming.startedAt < previous.startedAt) return true;
+  return isFinished(previous.status) && incoming.status !== previous.status &&
+    (incoming.startedAt === undefined || previous.startedAt === undefined || incoming.startedAt <= previous.startedAt);
+};
+
+const outputRevision = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+
 export function reduceTasks(s: TasksState, a: TasksAction): TasksState {
   switch (a.type) {
     case "list": {
       if (!Array.isArray(a.tasks)) return { ...s, loaded: true };
-      const tasks = (a.tasks as unknown[]).map(normalizeTask).filter((t): t is Task => !!t);
+      const current = new Map(s.tasks.map((task) => [task.id, task]));
+      const tasks = (a.tasks as unknown[]).map(normalizeTask).filter((t): t is Task => !!t)
+        .map((task) => staleTaskRun(current.get(task.id), task) ? current.get(task.id)! : task);
       return { ...s, tasks, loaded: true, available: true };
     }
     case "unavailable": return { ...s, loaded: true, available: false };
@@ -103,17 +140,24 @@ export function reduceTasks(s: TasksState, a: TasksAction): TasksState {
       const t = normalizeTask(a.task);
       if (!t) return s;
       const prev = s.tasks.find((x) => x.id === t.id);
+      if (staleTaskRun(prev, t)) return s;
       // A re-run resets the log: drop the stale detail so the new run starts clean.
       const reran = !!prev && isFinished(prev.status) && t.status === "running" && t.startedAt !== prev.startedAt;
-      const detail = reran ? { ...s.detail, [t.id]: { steps: [], output: "", loaded: true } } : s.detail;
+      const detail = reran ? { ...s.detail, [t.id]: { steps: [], output: "", loaded: true, outputRevision: t.outputRevision } } : s.detail;
       return { ...s, tasks: upsert(s.tasks, t), detail };
     }
     case "detail": {
       const t = normalizeTask(a.task);
-      if (!t) return s;
+      if (!t || t.id !== a.id || staleTaskRun(s.tasks.find((task) => task.id === a.id), t)) return s;
       const steps = (Array.isArray(a.task?.steps) ? a.task.steps : []).map(normalizeStep).filter((x: TaskStep | null): x is TaskStep => !!x).slice(-MAX_STEPS);
-      const output = clipOutput(typeof a.task?.output === "string" ? a.task.output : "");
-      return { ...s, tasks: upsert(s.tasks, t), detail: { ...s.detail, [a.id]: { steps, output, loaded: true } } };
+      const current = s.detail[a.id];
+      const revision = outputRevision(a.task?.outputRevision);
+      const keepLive = current?.outputRevision !== undefined && (current.loaded || current.outputReplaced) &&
+        (revision === undefined || current.outputRevision > revision);
+      const output = keepLive ? current.output : clipOutput(typeof a.task?.output === "string" ? a.task.output : "");
+      return { ...s, tasks: upsert(s.tasks, t), detail: { ...s.detail, [a.id]: {
+        steps, output, loaded: true, outputRevision: keepLive ? current.outputRevision : revision,
+      } } };
     }
     case "step": {
       const st = normalizeStep(a.step);
@@ -133,9 +177,14 @@ export function reduceTasks(s: TasksState, a: TasksAction): TasksState {
       return { ...s, detail: { ...s.detail, [a.taskId]: { ...d, steps: d.steps.map((x, k) => (k === pi ? { ...x, children: kids } : x)) } } };
     }
     case "output": {
-      if (!a.text) return s;
+      if (!a.text && !a.replace) return s;
       const d = s.detail[a.taskId] ?? { steps: [], output: "", loaded: false };
-      return { ...s, detail: { ...s.detail, [a.taskId]: { ...d, output: clipOutput(d.output + a.text) } } };
+      const revision = outputRevision(a.revision);
+      if (revision !== undefined && d.outputRevision !== undefined && revision <= d.outputRevision) return s;
+      return { ...s, detail: { ...s.detail, [a.taskId]: { ...d,
+        output: clipOutput(a.replace ? a.text : d.output + a.text), outputRevision: revision ?? d.outputRevision,
+        outputReplaced: a.replace || d.outputReplaced,
+      } } };
     }
     case "remove": {
       const { [a.id]: _gone, ...detail } = s.detail;
@@ -146,7 +195,7 @@ export function reduceTasks(s: TasksState, a: TasksAction): TasksState {
 
 export const todoProgress = (t: Pick<Task, "todos">) => {
   const total = t.todos.length;
-  const done = t.todos.filter((x) => /complete|done/i.test(x.status)).length;
+  const done = t.todos.filter((x) => isTodoDone(x.status)).length;
   return { done, total, pct: total ? Math.round((done / total) * 100) : 0 };
 };
 
@@ -157,7 +206,7 @@ export function elapsedMs(t: Pick<Task, "status" | "startedAt" | "finishedAt">, 
   return Math.max(0, end - t.startedAt);
 }
 
-export const STATUS_LABEL: Record<TaskStatus, string> = { queued: "Queued", running: "Running", "waiting-input": "Needs input", done: "Done", failed: "Failed", cancelled: "Cancelled" };
+export const STATUS_LABEL: Record<TaskStatus, string> = { queued: "Queued", running: "Working", "waiting-input": "Needs input", done: "Done", failed: "Failed", cancelled: "Stopped" };
 export const STATUS_TONE: Record<TaskStatus, "dim" | "accent" | "warn" | "ok" | "bad"> = { queued: "dim", running: "accent", "waiting-input": "warn", done: "ok", failed: "bad", cancelled: "dim" };
 
 /** Turn a backend error into a sentence a person can act on. */

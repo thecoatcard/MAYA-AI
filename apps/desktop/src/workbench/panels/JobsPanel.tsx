@@ -4,6 +4,8 @@ import { runningCount } from "../../hooks/useJobs.js";
 import type { PanelBadge } from "../registry.js";
 import { useApp } from "../appContext.js";
 
+import { BottomEmpty } from "./BottomEmpty.js";
+
 export function useJobsBadge(): PanelBadge | null {
   const { jobs } = useApp();
   const n = runningCount(jobs.jobs);
@@ -13,18 +15,19 @@ export function useJobsBadge(): PanelBadge | null {
 /** Background jobs (long-running shell commands): status, elapsed time, live tail, Stop. Moved here from the composer popover. */
 export function JobsPanel() {
   const { jobs } = useApp();
+  const running = runningCount(jobs.jobs);
   return (
     <div className="pn" data-testid="jobs-panel">
       <div className="pn-toolbar" role="toolbar" aria-label="Jobs actions">
-        <span className="pn-place">{jobs.available ? `${runningCount(jobs.jobs)} running · ${jobs.jobs.length} total` : "Background jobs"}</span>
+        <span className="bottom-status"><strong>Background jobs</strong>{jobs.available && <><span className="bottom-badge" data-tone={running ? "accent" : undefined}>{running} running</span><span>{jobs.jobs.length} total</span></>}</span>
         <span className="grow" />
         <button type="button" className="icon-btn small" aria-label="Refresh jobs" title="Refresh jobs" onClick={() => void jobs.reload()}><RefreshIcon size={14} /></button>
       </div>
       <div className="pn-scroll">
         {!jobs.available
-          ? <p className="pn-empty">{jobs.checked ? "Background jobs are not available in this backend version yet." : "Checking for background jobs…"}</p>
+          ? <BottomEmpty title={jobs.checked ? "Jobs unavailable" : "Checking for jobs"} description={jobs.checked ? "This backend version does not report background jobs." : "Maya is checking whether background job information is available."} />
           : jobs.jobs.length === 0
-            ? <p className="pn-empty">No background jobs. Long-running commands the assistant starts, like a dev server, show up here.</p>
+            ? <BottomEmpty title="No background jobs" description="Long-running commands Maya starts, such as a development server, appear here." />
             : <JobsList jobs={jobs} openRunning />}
       </div>
     </div>
