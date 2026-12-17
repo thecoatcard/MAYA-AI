@@ -2,7 +2,7 @@
 //
 // File: <userData>/secrets.json  {version:1, entries:{ENV_NAME:{v:<base64 safeStorage ciphertext>, t:<ISO time>}}}
 // Names are plain, values are encrypted with Electron's safeStorage (DPAPI / Keychain / libsecret). If encryption is not
-// available the store REFUSES to save (the UI is told to use .env); a corrupted file fails closed (nothing is loaded and
+// available the store refuses to save and asks you to enable secure storage. A corrupted file fails closed (nothing is loaded and
 // nothing is overwritten until the user clears it). The renderer only ever receives {configured, masked, updatedAt}
 // plus non-secret settings (mail address, hosts, ports, model names).
 import fs from "node:fs";
@@ -98,10 +98,10 @@ export function createSecretStore({ file, safeStorage, now = () => new Date() })
 
   const availability = () => {
     try {
-      if (!safeStorage || !safeStorage.isEncryptionAvailable()) return { available: false, reason: "Secure storage is not available on this system. Put your keys in the .env file instead." };
-      if (safeStorage.getSelectedStorageBackend?.() === "basic_text") return { available: false, reason: "No system keyring was found, so keys cannot be stored securely. Put them in the .env file instead." };
+      if (!safeStorage || !safeStorage.isEncryptionAvailable()) return { available: false, reason: "Secure storage is unavailable. Enable your system credential store and restart Coatcard to sign in." };
+      if (safeStorage.getSelectedStorageBackend?.() === "basic_text") return { available: false, reason: "No system keyring was found. Enable your system credential store and restart Coatcard to sign in." };
       return { available: true };
-    } catch { return { available: false, reason: "Secure storage is not available on this system. Put your keys in the .env file instead." }; }
+    } catch { return { available: false, reason: "Secure storage is unavailable. Enable your system credential store and restart Coatcard to sign in." }; }
   };
 
   /** @returns {{ corrupt: boolean, entries: Record<string, {v:string,t:string}> }} */

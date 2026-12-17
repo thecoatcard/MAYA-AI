@@ -13,11 +13,12 @@ import { registerInstagramIpc } from "./instagram.mjs";
 import { registerSecretsIpc } from "./secretsIpc.mjs";
 import { registerAuthIpc } from "./authIpc.mjs";
 import { nativeLiveController, nativeLiveVault } from "./nativeLive.mjs";
+import { managedAuthValues, sidecarRuntimeEnv } from "../shared/packagedRuntime.mjs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const desktopDir = process.env.COATCARD_DESKTOP_DIR ?? path.join(here, "..");
+const desktopDir = (!app.isPackaged && process.env.COATCARD_DESKTOP_DIR) || path.join(here, "..");
 const distDir = path.resolve(desktopDir, "dist");
 const MAX_LINE = 24 * 1024 * 1024; // one JSON-RPC line from the renderer (chat.send with 4 images of 5 MB; equals MAX_LINE in sidecar/rpc.ts)
 const devUrl = app.isPackaged ? "" : process.env.VITE_DEV_SERVER_URL || "";
@@ -88,7 +89,7 @@ function spawnSidecar() {
   const executable = app.isPackaged ? process.execPath : "node";
   const c = spawn(executable, ["--import", "tsx", "sidecar/server.ts"], {
     cwd: desktopDir,
-    env: { ...process.env, ...(app.isPackaged ? { ELECTRON_RUN_AS_NODE: "1" } : {}), COATCARD_USER_DATA: app.getPath("userData"), COATCARD_NATIVE_DESKTOP: "1", COATCARD_DESKTOP_DURABLE_PILOT: isDurablePilotLaunch ? "1" : "0" }, // recent-folders list lives there
+    env: { ...sidecarRuntimeEnv(process.env, app.isPackaged), ...(app.isPackaged ? { ELECTRON_RUN_AS_NODE: "1" } : {}), COATCARD_USER_DATA: app.getPath("userData"), COATCARD_NATIVE_DESKTOP: "1", COATCARD_DESKTOP_DURABLE_PILOT: isDurablePilotLaunch ? "1" : "0" }, // recent-folders list lives there
     stdio: ["pipe", "pipe", "inherit"],
     windowsHide: true,
     shell: false,
@@ -107,7 +108,7 @@ function spawnSidecar() {
     const wasCurrent = child === c;
     if (wasCurrent) child = null;
     if (quitting || (isDurablePilotLaunch && !wasCurrent)) return;
-    if (isDurablePilotLaunch) emitLine(JSON.stringify({ event: "sidecar.disconnected", data: {} }));
+    if (wasCurrent) emitLine(JSON.stringify({ event: "sidecar.disconnected", data: {} }));
     emitError(`sidecar exited (${sig ?? code})`);
     if (restarts++ < 3) setTimeout(() => !quitting && spawnSidecar(), 500);
     else emitError("sidecar restart limit reached; restart the app");
@@ -119,7 +120,7 @@ let secretStore;
 const store = () => (secretStore ??= createSecretStore({ file: path.join(app.getPath("userData"), "secrets.json"), safeStorage }));
 function pushSecrets() {
   try {
-    const env = applyPayload(store());
+    const env = managedAuthValues(applyPayload(store()), app.isPackaged);
     lastLegacyBearer = env.AIMAGIC_TOKEN;
     sidecarWrite({ id: `m:${++mainCallSeq}`, method: "secrets.apply", params: { env } });
   } catch { /* the next change or restart applies them */ }
@@ -151,7 +152,7 @@ const terminals = registerTerminalIpc({ ipcMain, guard, getDirectory: async () =
   catch { return app.getPath("home"); }
 } });
 const nativeLive = nativeLiveController({
-  auth: () => store().env(),
+  auth: () => managedAuthValues(store().env(), app.isPackaged),
   vault: {
     available: () => voiceVault().available(),
     ensureWritable: () => voiceVault().ensureWritable(),
@@ -172,7 +173,7 @@ const nativeLive = nativeLiveController({
 const voiceVault = () => nativeLiveVault({ file: path.join(app.getPath("userData"), "native-live.vault"), safeStorage });
 let lastLegacyBearer;
 const applyStoredSecrets = async () => {
-  const env = applyPayload(store());
+  const env = managedAuthValues(applyPayload(store()), app.isPackaged);
   if (lastLegacyBearer !== env.AIMAGIC_TOKEN) {
     lastLegacyBearer = env.AIMAGIC_TOKEN;
     await nativeLive.invalidate().catch(() => {});
@@ -195,6 +196,7 @@ registerSecretsIpc({ ipcMain, guard, store: { status: () => store().status(), se
 registerAuthIpc({
   ipcMain,
   guard,
+  packaged: app.isPackaged,
   store: { env: () => store().env(), set: (s, f) => store().set(s, f), clear: (s) => store().clear(s) },
   apply: applyStoredSecrets,
   notifySession: (s) => { if (win && !win.isDestroyed()) win.webContents.send("auth-session-changed", s); },
@@ -286,6 +288,7 @@ function createWindow() {
     show: !smoke, title: WINDOW_TITLE, icon: path.join(here, "icon.png"),
     webPreferences: {
       preload: path.join(here, "preload.cjs"),
+      additionalArguments: app.isPackaged ? ["--coatcard-managed-session"] : [],
       contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true,
       webviewTag: false, allowRunningInsecureContent: false, nodeIntegrationInSubFrames: false,
       devTools: !app.isPackaged, // no DevTools in a packaged build

@@ -14,13 +14,16 @@ describe("sessions", () => {
         { role: "model", parts: [{ type: "text", text: "hi" }], raw: { sig: 1 } },
       ];
       expect(await listSessions(cwd)).toEqual([]);
-      await saveSession(cwd, "a", h);
+      await saveSession(cwd, "a", h, { todos: [{ content: "Verified Bearer TestFixtureAbc12345", status: "in_progress" }] });
       await new Promise((r) => setTimeout(r, 5));
       await saveSession(cwd, "b", h.slice(0, 1));
       expect((await listSessions(cwd)).map((s) => s.id)).toEqual(["b", "a"]);
       expect(await latestSessionId(cwd)).toBe("b");
       const s = await loadSession(cwd, "a");
       expect(s.title).toBe("hello world");
+      expect(s.todos).toEqual([{ content: "Verified Bearer [REDACTED]", status: "in_progress" }]);
+      expect((await listSessions(cwd)).find((item) => item.id === "a")).not.toHaveProperty("todos");
+      expect((await loadSession(cwd, "b")).todos).toBeUndefined();
       expect(s.history).toHaveLength(2);
       expect(s.history[1].raw).toBeUndefined();
       await expect(loadSession(cwd, "../x")).rejects.toThrow(/Invalid/);

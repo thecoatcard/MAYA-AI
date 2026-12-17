@@ -22,7 +22,7 @@ const setup = () => {
   const ws = new SocketFixture();
   const socket = vi.fn(() => ws);
   const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json(ticket, { status: 201 }));
-  const events = { onAudio: vi.fn(), onText: vi.fn(), onClose: vi.fn(), onInterrupted: vi.fn() };
+  const events = { onTurnComplete: vi.fn(), onAudio: vi.fn(), onText: vi.fn(), onClose: vi.fn(), onInterrupted: vi.fn() };
   const cancel = new AbortController();
   return { ws, socket, fetch, events, cancel, args: { identity, fetch, socket, events, signal: cancel.signal } };
 };
@@ -69,10 +69,71 @@ describe("Coatcard native Live client", () => {
     expect(s.events.onAudio).toHaveBeenCalledWith(pcm);
     expect(s.events.onText).toHaveBeenCalledWith("fixture", "model");
     expect(s.events.onInterrupted).toHaveBeenCalledOnce();
+    session.endAudio?.();
+    session.endAudio?.();
+    expect(s.ws.send).toHaveBeenLastCalledWith(JSON.stringify({ type: "audio_end" }));
+    s.ws.frame(JSON.stringify({ type: "auth_expiring" }));
+    s.ws.frame(JSON.stringify({ type: "transcript", role: "input", text: "hel", final: false }));
+    s.ws.frame(JSON.stringify({ type: "transcript", role: "input", text: "hello", final: true }));
+    s.ws.frame(JSON.stringify({ type: "transcript", role: "input", text: "", finished: true }));
+    s.ws.frame(JSON.stringify({ type: "turn_complete" }));
+    expect(s.events.onTurnComplete).toHaveBeenCalledOnce();
+    expect(s.events.onText).toHaveBeenCalledTimes(2);
+    expect(s.events.onText).toHaveBeenLastCalledWith("hello", "user");
+    expect(s.events.onClose).not.toHaveBeenCalled();
     session.close();
     session.sendAudio(pcm);
-    expect(s.ws.send).toHaveBeenCalledTimes(2);
+    expect(s.ws.send).toHaveBeenCalledTimes(3);
     expect(s.ws.close).toHaveBeenCalledOnce();
+  });
+
+  it("opts into desktop chat and returns only one result for each authorized call", async () => {
+    const s = setup();
+    const chat = vi.fn(async (_request: string, _signal: AbortSignal) => "No connected inbox.");
+    const opening = startCoatcardLive({ ...s.args, events: { ...s.events, onChatRequest: chat } });
+    await vi.waitFor(() => expect(s.socket).toHaveBeenCalledOnce());
+    expect(JSON.parse(String(s.fetch.mock.calls[0][1]?.body)).tools).toEqual(["maya_chat"]);
+    const call = { type: "tool_call", call_id: "id-1", name: "maya_chat", args: { request: "Check my mail" } };
+    s.ws.frame(JSON.stringify(call));
+    expect(chat).not.toHaveBeenCalled();
+    s.ws.dispatchEvent(new Event("open"));
+    s.ws.frame(JSON.stringify({ type: "ready", session_id: ticket.session_id }));
+    const session = await opening;
+    s.ws.frame(JSON.stringify({ ...call, name: "composio_execute" }));
+    s.ws.frame(JSON.stringify(call));
+    s.ws.frame(JSON.stringify(call));
+    await vi.waitFor(() => expect(s.ws.send).toHaveBeenCalledTimes(2));
+    expect(chat).toHaveBeenCalledExactlyOnceWith("Check my mail", expect.any(AbortSignal));
+    expect(JSON.parse(s.ws.send.mock.calls[1][0])).toEqual({
+      type: "tool_result", call_id: "id-1", name: "maya_chat", response: { result: "No connected inbox." },
+    });
+    s.ws.frame(JSON.stringify({ ...call, call_id: "bad", args: { request: "mail", approve: true } }));
+    expect(chat).toHaveBeenCalledOnce();
+    expect(JSON.parse(s.ws.send.mock.calls[2][0]).response.error).toBeTruthy();
+    session.close();
+  });
+
+  it("cancels desktop work on provider cancellation and disconnect and suppresses late results", async () => {
+    const s = setup();
+    const signals: AbortSignal[] = [];
+    const onChatRequest = (_: string, signal: AbortSignal) => new Promise<string>(resolve => {
+      signals.push(signal);
+      signal.addEventListener("abort", () => resolve("late"));
+    });
+    const opening = startCoatcardLive({ ...s.args, events: { ...s.events, onChatRequest } });
+    await vi.waitFor(() => expect(s.socket).toHaveBeenCalledOnce());
+    s.ws.dispatchEvent(new Event("open"));
+    s.ws.frame(JSON.stringify({ type: "ready", session_id: ticket.session_id }));
+    const session = await opening;
+    for (const call_id of ["one", "two"]) s.ws.frame(JSON.stringify({
+      type: "tool_call", call_id, name: "maya_chat", args: { request: "help" },
+    }));
+    s.ws.frame(JSON.stringify({ type: "tool_cancel", call_ids: ["one"] }));
+    expect(signals.map(s => s.aborted)).toEqual([true, false]);
+    session.close();
+    await Promise.resolve();
+    expect(signals.map(s => s.aborted)).toEqual([true, true]);
+    expect(s.ws.send).toHaveBeenCalledOnce();
   });
 
   it("fails closed on origin changes, HTTP denial, redirects and untrusted ticket paths", async () => {
@@ -88,6 +149,16 @@ describe("Coatcard native Live client", () => {
     await expect(startCoatcardLive(s.args)).rejects.toThrow("approved");
     await expect(startCoatcardLive(s.args)).rejects.toThrow("invalid connection");
     expect(s.socket).not.toHaveBeenCalled();
+  });
+
+  it("releases a pending server reservation when socket creation fails", async () => {
+    const s = setup();
+    const id = "12345678-1234-4567-8123-123456789abc";
+    s.fetch.mockResolvedValueOnce(Response.json({ ...ticket, session_id: id }, { status: 201 }));
+    s.socket.mockImplementationOnce(() => { throw new Error("offline"); });
+    await expect(startCoatcardLive(s.args)).rejects.toThrow("offline");
+    expect(s.fetch).toHaveBeenLastCalledWith(site + "/v1/ai/live/sessions/" + id,
+      expect.objectContaining({ method: "DELETE", redirect: "error" }));
   });
 
   it("closes a cancelled pending handshake and ignores late ready and audio", async () => {

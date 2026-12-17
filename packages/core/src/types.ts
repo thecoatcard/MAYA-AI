@@ -22,6 +22,8 @@ export interface Answer {
 }
 
 export interface ToolContext {
+  /** Report each produced path to hosts that index artifacts. */
+  reportArtifact?: (path: string) => void;
   cwd: string;
   signal?: AbortSignal;
   /** Ask the human a question and wait for the answer. Absent when nobody can answer (headless). Must resolve {cancelled:true} when abandoned. */
@@ -41,6 +43,8 @@ export interface ToolContext {
 export interface PlanReview {
   decision: "approve-auto-edit" | "approve-manual" | "revise" | "reject";
   feedback?: string;
+  /** Host ended review without a user decision; not approval. */
+  interrupted?: "cancelled" | "expired";
 }
 
 /** What the user sees before approving a call (e.g. the rendered email). Never contains credentials. */

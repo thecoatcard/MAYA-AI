@@ -6,6 +6,8 @@ import { CloseIcon, MaximizeIcon, RestoreIcon } from "../components/Icons.js";
 import { ErrorBoundary } from "../components/ErrorBoundary.js";
 import { IconButton, Tabs } from "../ui/index.js";
 import { Slot, usePanelViews, type PanelView } from "./registry.js";
+import "./panels/bottomPanels.css";
+import "./panels/workbenchDepth.css";
 
 const bodyId = (zone: string) => `pbody-${zone}`;
 

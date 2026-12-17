@@ -27,6 +27,8 @@ import "./styles/images.css";
 import "./styles/settings.css";
 import "./styles/errors.css";
 import "./styles/ui.css";
+import "./styles/studio.css";
+import "./styles/spatial.css";
 // Settings > General > Startup: "always start in Chat" overrides the remembered activity.
 bindDensity(layoutStore); // data-density on <html> from the stored layout (comfortable by default)
 if (prefsStore.get().startPage === "chat") layoutStore.setActive("chat");

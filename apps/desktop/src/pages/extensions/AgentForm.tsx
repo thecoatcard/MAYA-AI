@@ -27,6 +27,7 @@ export function AgentForm({ agents, mcp, limits, onClose, onSaved }: {
 }) {
   const tp = useTransport();
   const id = useId();
+  const formId = `${id}-form`;
   const [f, setF] = useState<Form>(() => ({ ...EMPTY_AGENT_FORM, ceiling: "plan" }));
   const [tools, setTools] = useState<ToolEntry[] | null>(null);
   const [toolsErr, setToolsErr] = useState<string | null>(null);
@@ -86,7 +87,13 @@ export function AgentForm({ agents, mcp, limits, onClose, onSaved }: {
   const box = (t: ToolEntry) => <ToolBox key={t.name} t={t} on={f.tools.includes(t.name)} asked={requested.includes(t.name)} onToggle={() => set("tools", toggleIn(f.tools, t.name))} />;
 
   return (
-    <Dialog open title="New agent" onClose={onClose} size="lg" className="ext-agent-dialog">
+    <Dialog open title="New agent" onClose={onClose} size="lg" className="ext-managed-dialog ext-agent-dialog" busy={!!save.busy}
+      footer={<>
+        {errors.length > 0 && <ul className="inline-err ext-errs ext-footer-error" role="alert">{errors.map((e, i) => <li key={i}>{e}</li>)}</ul>}
+        {save.error && <div className="ext-footer-error"><InlineError message={save.error} /></div>}
+        <button type="button" className="btn ghost" disabled={!!save.busy} onClick={onClose}>Cancel</button>
+        <button type="submit" form={formId} className="btn primary" disabled={!!save.busy}>{save.busy ? "Saving..." : agentSaveLabel(f)}</button>
+      </>}>
       <section className="ext-agent-form">
 
       <div className="ext-gen">
@@ -104,7 +111,7 @@ export function AgentForm({ agents, mcp, limits, onClose, onSaved }: {
       </div>
 
       <div className="ext-form-grid">
-        <form className="ext-form" onSubmit={(e) => { e.preventDefault(); submit(); }} noValidate>
+        <form id={formId} className="ext-form" onSubmit={(e) => { e.preventDefault(); submit(); }} noValidate>
           <FormField label="Name">{(a) => <Input {...a} className="mono" value={f.name} maxLength={64} placeholder="code-reviewer" autoComplete="off" spellCheck={false} onChange={(e) => set("name", e.target.value)} />}</FormField>
           <FormField label="Description" hint={`${f.description.length}/${limits?.description ?? 300}. The assistant reads this to decide when to call the agent.`}>{(a) => <Input {...a} value={f.description} maxLength={limits?.description ?? 300} placeholder="When should the assistant use this agent?" onChange={(e) => set("description", e.target.value)} />}</FormField>
           <div className="ext-field"><Segmented label="Scope" value={f.scope} onChange={(s) => setF((p) => ({ ...p, scope: s, enableNow: false }))} items={[{ id: "project", label: "Project" }, { id: "user", label: "User" }]} /></div>
@@ -149,12 +156,6 @@ export function AgentForm({ agents, mcp, limits, onClose, onSaved }: {
             <Checkbox checked={f.enableNow} onChange={(e) => set("enableNow", e.target.checked)} label="Enable now. Otherwise it starts disabled and you approve it from the list." />
           )}
           {f.scope === "user" && <p className="muted small">A new user agent becomes available across projects when saved. Choose Project to save it disabled for review first.</p>}
-          {errors.length > 0 && <ul className="inline-err ext-errs" role="alert">{errors.map((e, i) => <li key={i}>{e}</li>)}</ul>}
-          <InlineError message={save.error} />
-          <div className="ext-form-actions">
-            <button type="submit" className="btn primary" disabled={!!save.busy}>{save.busy ? "Saving..." : agentSaveLabel(f)}</button>
-            <button type="button" className="btn ghost" onClick={onClose}>Cancel</button>
-          </div>
         </form>
 
         <div className="ext-preview">

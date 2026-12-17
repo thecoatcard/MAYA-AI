@@ -16,6 +16,9 @@ const CONFIGS = {
   d900: { width: 900, height: 600, theme: "coatcard-dark" },
   d700z: { width: 700, height: 600, dsf: 2, theme: "coatcard-dark" },
   d1920: { width: 1920, height: 1080, theme: "coatcard-dark" },
+  l768: { width: 768, height: 840, theme: "coatcard-light" },
+  d360: { width: 360, height: 740, theme: "coatcard-dark" },
+  l360: { width: 360, height: 740, theme: "coatcard-light" },
 };
 const wanted = (typeof flags.configs === "string" ? flags.configs.split(",") : Object.keys(CONFIGS)).filter((c) => CONFIGS[c]);
 const sceneRe = typeof flags.scenes === "string" ? new RegExp(flags.scenes, "i") : null;
@@ -48,7 +51,13 @@ function buildScenes() {
   const settle = (c) => c.cdp.until(() => c.cdp.run(`!document.querySelector('[data-run-state=working], [data-run-state=needs-input]')`), 20000, 250);
   const chat = (id, prompt, ms, o = {}) => add(id, async (c) => { await c.app.sendChat(prompt); await sleep(ms); if (o.idle) { await settle(c); await sleep(400); } }, o);
 
-  add("chat-empty", async () => sleep(500));
+  add("chat-empty", async ({ cdp }) => {
+    await sleep(500);
+    const layout = await cdp.run("(() => { const composer = document.querySelector('.composer'); const dialog = document.querySelector('.chat'); const glyph = document.querySelector('.wb-header-search svg'); return { viewport: innerWidth, width: dialog?.clientWidth, cols: getComputedStyle(document.querySelector('.suggest')).gridTemplateColumns.split(' ').length, cards: document.querySelectorAll('.suggest-row').length, composerOverflow: composer.scrollWidth - composer.clientWidth, searchGlyph: (glyph?.getBoundingClientRect().width ?? 0) > 0 }; })()");
+    if (layout.cards !== 4 || layout.cols !== (layout.width <= 480 ? 1 : 2)) throw new Error("Draft starters do not fit the chat width");
+    if (layout.composerOverflow > 1 || !layout.searchGlyph) throw new Error("Composer overflow or hidden search icon");
+    return "Draft starters, composer width and search icon verified";
+  });
   chat("chat-markdown", "demo markdown", 3000, { idle: true });
   chat("chat-math", "math", 3000, { idle: true });
   chat("chat-approval", "run the build", 2500);

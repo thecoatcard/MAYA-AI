@@ -11,8 +11,8 @@ const email = "fixture@example.test";
 const token = "legacy-test-token-fixture";
 const access = "native-access-token-fixture";
 const refresh = "native-refresh-token-fixture";
-const registration = { product: "coatcard", installation_id: "device-fixture", access_token: access, refresh_token: refresh, access_expires_in: 600 };
-const saved = { account: email, installationId: registration.installation_id, accessToken: access, refreshToken: refresh, expiresAt: now + 600_000 };
+const registration = { product: "coatcard", installation_id: "device-fixture", access_token: access, refresh_token: refresh, access_expires_in: 900 };
+const saved = { account: email, installationId: registration.installation_id, accessToken: access, refreshToken: refresh, expiresAt: now + 900_000 };
 const response = (body: object, status = 200) => Response.json(body, { status });
 
 function setup(existing: typeof saved | null = null) {
@@ -32,6 +32,37 @@ function setup(existing: typeof saved | null = null) {
 }
 
 describe("explicit Coatcard Live enrollment", () => {
+  it.each([
+    [200, { product: "coatcard", capabilities: { live: true } }, "enrolled", true],
+    [401, { error: "installation_revoked", code: "UNAUTHORIZED" }, "revoked", false],
+    [401, { error: "token_expired", code: "UNAUTHORIZED" }, "unavailable", false],
+    [503, { error: "unavailable" }, "unavailable", false],
+  ] as const)("checks saved native enrollment remotely without rotation or writes (%s)", async (status, body, enrollment, enrolled) => {
+    const s = setup(saved);
+    s.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({ available: true }))
+      .mockResolvedValueOnce(response(body, status));
+    expect(await s.live.status()).toMatchObject({ available: enrolled, enrolled, enrollment });
+    expect(s.fetch.mock.calls.map(([url]) => url)).toEqual([
+      origin + "/auth/me", origin + "/auth/v2/coatcard/live/availability", origin + "/v1/ai/status",
+    ]);
+    expect(new Headers(s.fetch.mock.calls[2][1]?.headers).get("authorization")).toBe("Bearer " + access);
+    expect(s.vault.save).not.toHaveBeenCalled();
+    expect(s.vault.clear).not.toHaveBeenCalled();
+    expect(s.deliver).not.toHaveBeenCalled();
+    expect(s.confirm).not.toHaveBeenCalled();
+  });
+
+  it("does not probe saved native credentials when the deployment is off or the saved token locally expired", async () => {
+    const off = setup(saved);
+    off.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({ available: false }));
+    expect(await off.live.status()).toMatchObject({ enrolled: false, enrollment: "unavailable" });
+    expect(off.fetch).toHaveBeenCalledTimes(2);
+
+    const expired = setup({ ...saved, expiresAt: now });
+    expired.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({ available: true }));
+    expect(await expired.live.status()).toMatchObject({ enrolled: false, enrollment: "unavailable" });
+    expect(expired.fetch).toHaveBeenCalledTimes(2);
+  });
   it("fails closed on absent deployment preflight without consent, enrollment or stored writes", async () => {
     const s = setup();
     s.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({}, 404));
@@ -116,8 +147,18 @@ describe("explicit Coatcard Live enrollment", () => {
     expect(s.vault.save).not.toHaveBeenCalled();
   });
 
+  it("recovers once when the gateway rejects a locally fresh access token", async () => {
+    const s = setup(saved);
+    s.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({}, 401))
+      .mockResolvedValueOnce(response({ available: true })).mockResolvedValueOnce(response(registration))
+      .mockResolvedValueOnce(response({ product: "coatcard", capabilities: { live: true } }));
+    expect(await s.live.prepare()).toEqual({ ok: true });
+    expect(s.vault.save).toHaveBeenCalledOnce();
+    expect(s.deliver).toHaveBeenCalledOnce();
+  });
+
   it("rotates an expiring native token once and persists the new installation pair before handoff", async () => {
-    const s = setup({ ...saved, expiresAt: now });
+    const s = setup({ ...saved, expiresAt: now + 5 * 60_000 });
     s.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({ available: true }))
       .mockResolvedValueOnce(response({ ...registration, access_token: "rotated-native-access-token", refresh_token: "rotated-native-refresh-token" }))
       .mockResolvedValueOnce(response({ product: "coatcard", capabilities: { live: true } }));

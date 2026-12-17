@@ -142,10 +142,11 @@ describe("plan flow", () => {
     await s.call("mode.set", { mode: "plan" });
     await s.call("chat.send", { text: "go" });
     await until(() => s.of("plan.request").length === 1);
-    const id = s.of("plan.request")[0].id;
+    const { id, turnId } = s.of("plan.request")[0];
     await s.call("chat.abort");
     await until(() => s.of("chat.done").length === 1);
-    expect(s.of("plan.cancel")).toContainEqual({ id });
+    expect(turnId).toEqual(expect.any(String));
+    expect(s.of("plan.cancel")).toEqual([{ id, turnId }]);
     expect((await s.call("plan.reply", { id, decision: "approve-manual" })).error).toMatch(/unknown plan id/);
     expect(s.modes.get()).toBe("plan");
   });

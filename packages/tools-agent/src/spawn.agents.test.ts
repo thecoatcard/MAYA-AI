@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { z } from "zod";
-import { AGENT_LIMITS, AgentManager, ModeController, Permissions, SkillManager, ToolRegistry, type Message, type ModelProvider, type Tool } from "@coatcard/core";
+import { AGENT_LIMITS, Agent, AgentManager, ModeController, Permissions, SkillManager, ToolRegistry, type Message, type ModelProvider, type Tool } from "@coatcard/core";
 import { SpawnGate, makeAgentTools, makeSkillTools, makeSpawnAgentTool, type ChildStep } from "./index.js";
 
 const dirs: string[] = [];
@@ -27,7 +27,14 @@ function setup(modeInit: "plan" | "manual" | "auto-edit" | "allow-all" = "manual
   return { cwd, userDir, agents, put, modes, permissions, asks };
 }
 
-const toolNames = (r: { tools: { name: string }[] }) => r.tools.map((t) => t.name).filter((n) => n !== "todo_write").sort();
+const toolNames = (r: { tools: { name: string }[] }) => {
+  const names = r.tools.map((t) => t.name).sort();
+  const isChecklist = (n: string) => n === "todo_read" || n === "todo_write";
+  // Ordinary Agent instances own an in-memory checklist. Assert the built-ins
+  // separately so exact assertions below still catch extra registry tools.
+  expect(names.filter(isChecklist)).toEqual(["todo_read", "todo_write"]);
+  return names.filter((n) => !isChecklist(n));
+};
 
 describe("spawn_agent with `agent`", () => {
   it("child gets allowlist intersect registry, never spawn_agent/exit_plan_mode/list_agents; framed system prompt; framed result", async () => {
@@ -228,6 +235,45 @@ describe("concurrency cap", () => {
 });
 
 describe("generic spawn", () => {
+  it("child checklist built-ins cannot read or overwrite the parent checklist", async () => {
+    const s = setup();
+    const reg = new ToolRegistry();
+    const parentTodos = [{ content: "parent task", status: "pending" as const }];
+    const childTodos = [{ content: "child-local task", status: "in_progress" as const }];
+    let childStep = 0;
+    const childModel: ModelProvider = {
+      generate: async ({ messages }) => {
+        const check = (id: string, expected: unknown) => {
+          const result = messages.flatMap((m) => m.parts).find((p) => p.type === "result" && p.id === id);
+          if (result?.type !== "result") throw new Error("Expected a checklist tool result");
+          expect(JSON.parse(result.output).todos).toEqual(expected);
+        };
+        switch (childStep++) {
+          case 0: return call("child-read-initial", "todo_read");
+          case 1:
+            check("child-read-initial", []);
+            return call("child-write", "todo_write", { todos: childTodos });
+          case 2: return call("child-read-final", "todo_read");
+          default:
+            check("child-read-final", childTodos);
+            return txt("child done");
+        }
+      },
+    };
+    reg.add(makeSpawnAgentTool({ model: childModel, registry: reg, permissions: s.permissions, cwd: s.cwd }));
+    let parentStep = 0;
+    const parent = new Agent({
+      model: { generate: async () => [
+        call("parent-write", "todo_write", { todos: parentTodos }),
+        call("spawn", "spawn_agent", { task: "use a local checklist" }),
+        txt("parent done"),
+      ][parentStep++] },
+      tools: reg, permissions: s.permissions, system: "parent", ctx: { cwd: s.cwd },
+    });
+    expect(await parent.send("start")).toBe("parent done");
+    expect(childStep).toBe(4);
+    expect(parent.todos).toEqual(parentTodos);
+  });
   it("without `agent`, child shares the parent permissions, gets requested tools minus spawn_agent, uses buildSystemPrompt with refusal rule, and frames result", async () => {
     const s = setup();
     const reg = new ToolRegistry([mk("echo")]);

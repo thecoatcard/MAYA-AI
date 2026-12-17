@@ -1,0 +1,134 @@
+import type { Transport } from "../transport.js";
+
+export interface Toolkit { slug: string; name: string; logo?: string; connected: boolean; isNoAuth: boolean }
+interface Page { items: Toolkit[]; cursor: string | null }
+export interface ReviewedAction { tool: string; version: string; trusted: boolean }
+
+interface Result {
+  items: Toolkit[]; cursor: string | null; pages: number; attempted: number | null; pending: boolean; error: string;
+}
+interface Authorization { slug: string; expires: number }
+const EMPTY: Result = { items: [], cursor: null, pages: 0, attempted: null, pending: false, error: "" };
+export const MARKETPLACE_SYNC_MS = 120_000;
+const MAX_QUERIES = 8;
+
+export function groupToolkits(items: readonly Toolkit[]) {
+  const groups: [Toolkit[], Toolkit[], Toolkit[]] = [[], [], []];
+  for (const item of items) groups[item.connected ? 0 : item.isNoAuth ? 2 : 1].push(item);
+  return groups;
+}
+
+function mergeToolkits(items: Toolkit[], next: Toolkit[]) {
+  return [...new Map([...items, ...next].map((item) => [item.slug, item])).values()];
+}
+
+const message = (e: unknown, fallback: string) => e instanceof Error ? e.message : fallback;
+const signedOut = (error: string) => /sign in to aimagic|unauthorized|not authenticated|\b(?:401|403)\b/i.test(error);
+
+/** Renderer-memory cache, owned by one app/account scope. No stored credentials or disk persistence. */
+export function createMarketplace(tp: Pick<Transport, "request">, now = Date.now) {
+  const cache = new Map<string, Result>();
+  const requests = new Map<string, Promise<void>>();
+  const listeners = new Set<() => void>();
+  let draft = "", query = "", epoch = 0, reviewSequence = 0;
+  let authorization: Authorization | null = null, reviewed: ReviewedAction[] = [];
+  let reviewedAt: number | null = null;
+  let snapshot: { draft: string; query: string; result: Result; authorization: Authorization | null; reviewed: ReviewedAction[] } = { draft, query, result: EMPTY, authorization, reviewed };
+  const publish = () => {
+    snapshot = { draft, query, result: cache.get(query) ?? EMPTY, authorization, reviewed };
+    listeners.forEach((listener) => listener());
+  };
+  const remember = (key: string, value: Result) => {
+    cache.delete(key);
+    cache.set(key, value);
+    for (const [oldKey, old] of cache) {
+      if (cache.size <= MAX_QUERIES) break;
+      if (oldKey !== query && !old.pending) cache.delete(oldKey);
+    }
+    if (key === query || snapshot.authorization !== authorization) publish();
+  };
+  const clear = (keepSearch = false) => {
+    epoch++;
+    reviewSequence++;
+    cache.clear();
+    requests.clear();
+    authorization = null;
+    reviewed = [];
+    reviewedAt = null;
+    if (!keepSearch) draft = query = "";
+    publish();
+  };
+  function update(key: string, mode: "stale" | "force" | "more", maxAge = MARKETPLACE_SYNC_MS) {
+    const existing = requests.get(key);
+    if (existing) return existing;
+    const before = cache.get(key) ?? EMPTY;
+    if (mode === "more" && !before.cursor) return Promise.resolve();
+    if (mode === "stale" && before.attempted !== null && now() - before.attempted < maxAge) return Promise.resolve();
+    const requestEpoch = epoch;
+    remember(key, { ...before, attempted: now(), pending: true, error: "" });
+    const request = Promise.resolve().then(async () => {
+      if (epoch !== requestEpoch) return;
+      const more = mode === "more";
+      let next = more ? before.cursor : null;
+      let items = more ? before.items : [];
+      let pages = more ? before.pages : 0;
+      const wanted = more ? 1 : Math.max(1, before.pages);
+      const seen = new Set<string>();
+      for (let n = 0; n < wanted && epoch === requestEpoch; n++) {
+        if (next) seen.add(next);
+        const response: Page = await tp.request<Page>("composio.toolkits", { search: key, ...(next ? { cursor: next } : {}) });
+        if (epoch !== requestEpoch) return;
+        items = mergeToolkits(items, response.items);
+        pages++;
+        next = response.cursor && !seen.has(response.cursor) ? response.cursor : null;
+        if (!next) break;
+      }
+      if (authorization && (now() >= authorization.expires || items.some((app) => app.slug === authorization?.slug && app.connected))) authorization = null;
+      remember(key, { items, cursor: next, pages, attempted: now(), pending: false, error: "" });
+    }).catch((e: unknown) => {
+      if (epoch !== requestEpoch) return;
+      const error = message(e, "Could not load connected apps.");
+      if (signedOut(error)) clear(true);
+      remember(key, { ...(signedOut(error) ? EMPTY : before), attempted: now(), pending: false, error });
+    }).finally(() => {
+      if (requests.get(key) === request) requests.delete(key);
+    });
+    requests.set(key, request);
+    return request;
+  }
+  async function refreshReviewed(force = false) {
+    if (!force && reviewedAt !== null && now() - reviewedAt < MARKETPLACE_SYNC_MS) return;
+    const sequence = ++reviewSequence;
+    reviewedAt = now();
+    try {
+      const actions = await tp.request<ReviewedAction[]>("composio.reviewed");
+      if (sequence === reviewSequence) { reviewed = actions; publish(); }
+    } catch { /* Keep the last reviewed list on a transient error in the same scope. */ }
+  }
+  return {
+    subscribe: (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; },
+    getSnapshot: () => snapshot,
+    scopeVersion: () => epoch,
+    clear,
+    setDraft(value: string) { draft = value; publish(); },
+    search(value: string) { query = value.trim(); publish(); return update(query, "stale"); },
+    refresh(force = false, maxAge?: number) {
+      if (authorization && now() >= authorization.expires) { authorization = null; maxAge = undefined; publish(); }
+      return update(query, force ? "force" : "stale", maxAge);
+    },
+    more() { return update(query, "more"); },
+    refreshReviewed,
+    startAuthorization(slug: string) { authorization = { slug, expires: now() + 5 * 60_000 }; publish(); },
+    disconnectResult(slug: string) {
+      // Invalidate pre-disconnect reads so they cannot put the old status back.
+      epoch++;
+      requests.clear();
+      if (authorization?.slug === slug) authorization = null;
+      for (const [key, entry] of cache) {
+        cache.set(key, { ...entry, attempted: null, pending: false, items: entry.items.map((item) => item.slug === slug ? { ...item, connected: false } : item) });
+      }
+      publish();
+    },
+  };
+}
+export type Marketplace = ReturnType<typeof createMarketplace>;

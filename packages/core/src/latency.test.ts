@@ -135,7 +135,7 @@ describe("thinking budget and fast path", () => {
     expect(seen[0].tools).toEqual([]);
     expect(seen[0].tools.length).toBe(0);
     await a.send("list the files"); // real task: full tools
-    expect(seen[1].tools.map((t) => t.name)).toEqual(["r", "todo_write"]);
+    expect(seen[1].tools.map((t) => t.name)).toEqual(["r", "todo_read", "todo_write"]);
     await a.send("thanks"); // history now contains tool calls: keep tools
     expect(seen.at(-1)!.tools.length).toBeGreaterThan(0);
     expect(isSmallTalk("hello", [])).toBe(true);
@@ -163,7 +163,7 @@ describe("cache-stable prefix", () => {
     await a.send("second question");
     expect(seen[1].system).toBe(seen[0].system);
     expect(JSON.stringify(seen[1].tools)).toBe(JSON.stringify(seen[0].tools));
-    expect(seen[1].tools.map((t) => t.name)).toEqual(["a", "b", "todo_write"]);
+    expect(seen[1].tools.map((t) => t.name)).toEqual(["a", "b", "todo_read", "todo_write"]);
   });
 
   it("system prompt: stable part first, dynamic content last, no timestamps, shared style block", () => {

@@ -102,8 +102,8 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
   const openSession = useCallback(async (id: string) => {
     navigate("chat");
     try {
-      const s = await tp.request<{ id: string; title: string; messages: { role: "user" | "model"; text: string; images?: unknown }[] }>("sessions.load", { id });
-      chat.reset(s.messages ?? [], s.id ?? id, s.title ?? null);
+      const s = await tp.request<{ id: string; title: string; messages: { role: "user" | "model"; text: string; images?: unknown }[]; todos?: unknown }>("sessions.load", { id });
+      chat.reset(s.messages ?? [], s.id ?? id, s.title ?? null, s.todos);
     } catch (e: any) { chat.notice(`Could not open conversation: ${e?.message ?? e}`); }
   }, [tp, chat, navigate]);
 

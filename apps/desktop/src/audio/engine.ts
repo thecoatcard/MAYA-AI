@@ -46,9 +46,11 @@ export class AudioEngine {
       const ctx = context = new AudioContext();
       await ctx.audioWorklet.addModule("/capture-worklet.js");
       signal?.throwIfAborted();
+      if (ctx.state === "suspended") await ctx.resume();
+      signal?.throwIfAborted();
       const node = new AudioWorkletNode(ctx, "capture");
       node.port.onmessage = (e: MessageEvent<Float32Array>) => {
-        if (this.muted || signal?.aborted) return;
+        if (this.mic?.node !== node || this.muted || signal?.aborted) return;
         onChunk(bytesToBase64(int16ToBytes(floatToInt16(resample(e.data, ctx.sampleRate, 16000)))));
       };
       const srcNode = ctx.createMediaStreamSource(stream);
@@ -68,6 +70,8 @@ export class AudioEngine {
     this.mic?.stream.getAudioTracks().forEach((t) => { t.enabled = open; });
   }
   stopMic() {
+    this.muted = true;
+    if (this.mic) this.mic.node.port.onmessage = null;
     this.mic?.stream.getTracks().forEach((t) => t.stop());
     void this.mic?.ctx.close().catch(() => {});
     this.mic = undefined; this.analysers.mic = undefined; emitLevel("mic", 0);

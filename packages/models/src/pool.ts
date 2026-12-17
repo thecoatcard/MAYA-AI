@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { redactError, registerSecret, type GenerateRequest, type Message, type ModelProvider, type StreamDelta } from "@coatcard/core";
+import { redactError, registerSecret, supportRequestId, type GenerateRequest, type Message, type ModelProvider, type StreamDelta } from "@coatcard/core";
 import { aimagicModel, gatewayFetch, normalizeBaseUrl } from "./aimagic.js";
 
 export interface Slot {
@@ -66,6 +66,7 @@ export class ModelsUnavailableError extends Error {
     },
     /** Per-slot diagnostics for logs only. Never show to users. */
     public readonly detail = "",
+    public readonly requestId?: string,
   ) {
     const mins = summary.retryAfterMs === undefined ? undefined : Math.max(1, Math.ceil(summary.retryAfterMs / 60_000));
     super(
@@ -246,6 +247,7 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
     const errors: string[] = [];
     const reasons = new Map<string, UnavailableReason>();
     const startedAt = now();
+    let lastRequestId: string | undefined;
     let fatals = 0;
     let malformed: { model: string; error: MalformedFunctionCallError } | undefined;
     let waited = 0;
@@ -258,6 +260,7 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
       return new ModelsUnavailableError(
         { counts, slots: slots.length, keys: new Set(slots.map((x) => x.keyId)).size, models: new Set(slots.map((x) => x.model)).size, retryAfterMs, cause },
         errors.length ? [...new Set(errors)].join(", ") : "no slot was ready",
+        lastRequestId,
       );
     };
 
@@ -266,6 +269,7 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
       sink?.onFail();
       redactError(e);
       if (req.signal?.aborted) throw e;
+      if (sink) lastRequestId = supportRequestId((e as { requestId?: unknown } | null)?.requestId) ?? lastRequestId;
       if (e instanceof MalformedFunctionCallError) {
         errors.push(`${slot.id}: malformed tool call`);
         st.fallbacks++;

@@ -257,7 +257,9 @@ describe("chat streaming", () => {
     expect(evs(s, "text.delta").map((d) => d.text)).toEqual(["Hel", "lo", "Let me ", "check", "Done."]);
     expect(evs(s, "text.reset")).toHaveLength(1);
     expect(evs(s, "text").map((t: any) => t.text)).toEqual(["Let me check", "Done."]);
-    expect(evs(s, "todos")).toEqual([{ todos: [{ content: "x", status: "pending" }] }]);
+    const [{ turnId }] = evs(s, "text.delta");
+    expect(turnId).toEqual(expect.any(String));
+    expect(evs(s, "todos")).toEqual([{ todos: [{ content: "x", status: "pending" }], turnId }]);
     expect(thinking).toEqual([true]);
     const act = await s.ok("activity.list");
     const t = act.find((a: any) => a.kind === "tool");

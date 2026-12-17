@@ -29,12 +29,12 @@ function AgentReview({ target, onClose, onDone }: { target: AgentInfo; onClose: 
   const review = agentNeedsReview(a);
   const canEnable = a.status === "disabled";
   return (
-    <Drawer title={a.name} onClose={onClose} subtitle={review ? "Review before enabling" : "Agent file"}
-      actions={d && (
+    <Drawer title={a.name} onClose={onClose} subtitle={review ? "Review before enabling" : "Agent file"} managed busy={!!act.busy}
+      actions={(
         <>
-          {canEnable && <button type="button" className="btn primary" disabled={!!act.busy} onClick={() => void act.run("enable", async () => { await tp.request("agents.enable", { name: a.name, ...(review ? { sha256: a.sha256 } : {}) }); onDone(); })}><CheckIcon size={16} /> {review ? "Approve & enable" : "Enable"}</button>}
-          {a.status === "enabled" && <button type="button" className="btn" disabled={!!act.busy} onClick={() => void act.run("disable", async () => { await tp.request("agents.disable", { name: a.name }); onDone(); })}>Disable</button>}
-          <button type="button" className="btn ghost" onClick={onClose}>Close</button>
+          {d && canEnable && <button type="button" className="btn primary" disabled={!!act.busy} onClick={() => void act.run("enable", async () => { await tp.request("agents.enable", { name: a.name, ...(review ? { sha256: a.sha256 } : {}) }); onDone(); })}><CheckIcon size={16} /> {review ? "Approve & enable" : "Enable"}</button>}
+          {d && a.status === "enabled" && <button type="button" className="btn" disabled={!!act.busy} onClick={() => void act.run("disable", async () => { await tp.request("agents.disable", { name: a.name }); onDone(); })}>Disable</button>}
+          <button type="button" className="btn ghost" disabled={!!act.busy} onClick={onClose}>Close</button>
         </>
       )}>
       <div className="ext-chips">
@@ -99,7 +99,7 @@ export function AgentsTab({ r, mcp, onChanged, onRun }: { r: RequestState<Agents
       <RequestStatus r={r} what="agents" />
       {r.data && (
         <>
-          <div className="art-toolbar">
+          <div className="art-toolbar ext-list-toolbar">
             <SearchBox value={q} onChange={setQ} label="Search agents" placeholder="Search agents" />
             <button type="button" className="btn primary" onClick={() => { setCreating(true); setSel(null); }}><PlusIcon size={16} /> New agent</button>
           </div>
@@ -120,7 +120,7 @@ export function AgentsTab({ r, mcp, onChanged, onRun }: { r: RequestState<Agents
                         <tr aria-selected={sel ? ak(sel) === ak(a) : undefined}>
                           <td><button type="button" className="task-open" onClick={() => setSel(a)} aria-label={(review ? "Review" : "Details for") + " " + a.name}><span className="card-title">{a.name}</span><span className="muted small ext-clamp">{a.description}</span></button></td>
                           <td><div className="ext-chips"><ChipEl c={{ label: a.scope, tone: a.scope === "project" ? "accent" : "dim" }} /><ChipEl c={{ label: "ceiling: " + ceilingLabel(String(a.ceiling)), tone: ceilingTone(String(a.ceiling)), title: "The most permission this agent can ever use" }} />{a.changed && <ChipEl c={{ label: "Changed since approved", tone: "warn" }} />}<span className="muted small">{agentToolsSummary(a)}</span></div></td>
-                          <td><ChipEl c={{ label: a.status, tone: AGENT_STATUS_TONE[a.status], title: a.reason }} /><Switch on={a.status === "enabled"} disabled={!toggleable || act.busy === ak(a)} label={(a.status === "enabled" ? "Disable" : review ? "Review and enable" : "Enable") + " " + a.name} title={!toggleable ? (a.reason ?? "This agent is " + a.status) : review ? "Opens the review first" : undefined} onChange={() => toggle(a)} /></td>
+                          <td><ChipEl c={{ label: a.status, tone: AGENT_STATUS_TONE[a.status], title: a.reason }} />{review && a.status === "disabled" ? <button type="button" className="btn small" aria-label={`Review and enable ${a.name}`} onClick={() => setSel(a)}>Review &amp; enable</button> : <Switch on={a.status === "enabled"} disabled={!toggleable || act.busy === ak(a)} label={(a.status === "enabled" ? "Disable" : "Enable") + " " + a.name} title={!toggleable ? (a.reason ?? "This agent is " + a.status) : undefined} onChange={() => toggle(a)} />}</td>
                           <td><div className="ext-actions">{a.status === "enabled" && <button type="button" className="btn small" onClick={() => setRunning(running === ak(a) ? null : ak(a))} aria-expanded={running === ak(a)}><SparkleIcon size={14} /> Run</button>}<button type="button" className="icon-btn sm danger" aria-label={"Delete " + a.name} title="Delete" onClick={() => setDel(a)}><TrashIcon size={15} /></button></div></td>
                         </tr>
                         {running === ak(a) && <tr><td colSpan={4}><RunBox name={a.name} onCancel={() => setRunning(null)} onRun={async (p) => { const err = await onRun(p); if (!err) setRunning(null); return err; }} /></td></tr>}

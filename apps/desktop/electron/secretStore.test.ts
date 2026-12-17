@@ -113,7 +113,7 @@ describe("secret store", () => {
 
   it("refuses to store when encryption is unavailable (fail closed), still lets you clear, reports why", async () => {
     const { store, file } = mk({ available: false });
-    expect(store.status()).toMatchObject({ available: false, reason: expect.stringMatching(/\.env/) });
+    expect(store.status()).toMatchObject({ available: false, reason: expect.stringMatching(/credential store/) });
     const e: any = await store.set("github", { token: GH }).catch((x: unknown) => x);
     expect(e.code).toBe("unavailable");
     expect(e.message).not.toContain(GH);
@@ -197,7 +197,7 @@ describe("secrets IPC", () => {
     const h = new Map<string, any>();
     registerSecretsIpc({ ipcMain: { handle: (c: string, f: any) => h.set(c, f) }, guard: () => {}, store: un, apply: async () => {} });
     const refused = await h.get("secrets_set")({}, { service: "github", fields: { token: GH } });
-    expect(refused).toMatchObject({ ok: false, error: expect.stringMatching(/\.env/) });
+    expect(refused).toMatchObject({ ok: false, error: expect.stringMatching(/credential store/) });
     noSecrets(refused);
   });
 });

@@ -6,7 +6,7 @@ import { EMPTY_QUESTIONS, normalizeRequest, reduceQuestions, type QAnswer, type 
 import type { TaskModeParams } from "../lib/taskMode.js";
 import { setModeParams } from "../lib/taskMode.js";
 import type { Mode } from "../lib/modes.js";
-import { EMPTY_PLANS, normalizePlan, reducePlans, canRevise, type PlanDecision, type PlanEntry } from "./usePlans.js";
+import { EMPTY_PLANS, normalizePlan, normalizePlanTrace, reducePlans, canRevise, type PlanDecision, type PlanEntry } from "./usePlans.js";
 
 /**
  * Task store, mounted once at the App level so events that arrive while another page is open are not lost.
@@ -136,6 +136,7 @@ export function useTaskInbox(tp: Transport): TaskInbox {
       case "question.request": { const r = normalizeRequest(d); if (r?.taskId) dq({ type: "request", req: r }); break; }
       case "question.cancel": if (typeof d?.id === "string") dq({ type: "cancel", id: d.id }); break;
       case "plan.request": { const r = normalizePlan(d); if (r?.taskId) dp({ type: "request", req: r }); break; }
+      case "plan.resolved": { const trace = normalizePlanTrace(d); if (d?.taskId && trace) dp(trace); break; }
       case "plan.cancel": if (typeof d?.id === "string") dp({ type: "cancel", id: d.id }); break;
       case "workspace": setPerms([]); dq({ type: "reset" }); dp({ type: "reset" }); break;
     }

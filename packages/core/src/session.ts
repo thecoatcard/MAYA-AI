@@ -1,6 +1,7 @@
 import { mkdir, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Message } from "./types.js";
+import { normalizeTodos, type Todo } from "./todos.js";
 import { repairHistory } from "./repair.js";
 import { deleteAttachments, hydrateImages, persistImages } from "./images.js";
 
@@ -17,8 +18,11 @@ export interface SessionData {
   /** Additive: reasons why the session was marked tainted. */
   taintReasons?: string[];
   history: Message[];
+  todos?: Todo[];
 }
-export type SessionInfo = Omit<SessionData, "history"> & { messages: number };
+export type SessionInfo = Omit<SessionData, "history" | "todos"> & { messages: number };
+
+export interface SessionSaveOptions { tainted?: boolean; taintReasons?: string[]; todos?: Todo[] }
 
 const dir = (cwd: string) => join(cwd, ".coatcard", "sessions");
 const safeId = (id: string) => {
@@ -53,7 +57,7 @@ async function atomicWrite(file: string, text: string) {
 }
 
 /** Save a session (raw payloads are never written). Saves to the same file are serialized; the write is atomic. */
-export function saveSession(cwd: string, id: string, history: Message[], opts?: { tainted?: boolean; taintReasons?: string[] }): Promise<void> {
+export function saveSession(cwd: string, id: string, history: Message[], opts?: SessionSaveOptions): Promise<void> {
   return writeSession(cwd, id, history, undefined, opts);
 }
 
@@ -71,7 +75,7 @@ export async function deleteSession(cwd: string, id: string): Promise<void> {
   await deleteAttachments(cwd, id); // its stored images go with it
 }
 
-function writeSession(cwd: string, id: string, history?: Message[], renameTo?: string, opts?: { tainted?: boolean; taintReasons?: string[] }): Promise<void> {
+function writeSession(cwd: string, id: string, history?: Message[], renameTo?: string, opts?: SessionSaveOptions): Promise<void> {
   safeId(id);
   const file = join(dir(cwd), `${id}.json`);
   const job = (queues.get(file) ?? Promise.resolve()).catch(() => {}).then(async () => {
@@ -90,7 +94,8 @@ function writeSession(cwd: string, id: string, history?: Message[], renameTo?: s
       ? Array.from(new Set(rawReasons.filter((x): x is string => typeof x === "string" && !!x.trim()).map((x) => x.trim())))
       : undefined;
     const title = renameTo ?? (prev.renamed === true && typeof prev.title === "string" ? prev.title : titleOf(history));
-    const data: SessionData = { id, createdAt, updatedAt: renameTo !== undefined && prev.updatedAt ? prev.updatedAt : new Date().toISOString(), title, ...(renamed ? { renamed: true } : {}), ...(tainted ? { tainted: true } : {}), ...(taintReasons?.length ? { taintReasons } : {}), history: stripRaw(await persistImages(cwd, id, history)) }; // image bytes live under .coatcard/attachments, never in this JSON
+    const currentTodos = opts?.todos ?? prev.todos;
+    const data: SessionData = { id, createdAt, updatedAt: renameTo !== undefined && prev.updatedAt ? prev.updatedAt : new Date().toISOString(), title, ...(renamed ? { renamed: true } : {}), ...(tainted ? { tainted: true } : {}), ...(taintReasons?.length ? { taintReasons } : {}), ...(currentTodos !== undefined ? { todos: normalizeTodos(currentTodos) } : {}), history: stripRaw(await persistImages(cwd, id, history)) }; // image bytes live under .coatcard/attachments, never in this JSON
     await atomicWrite(file, JSON.stringify(data, null, 1));
   });
   queues.set(file, job);
@@ -113,7 +118,7 @@ export async function loadSession(cwd: string, id: string): Promise<SessionData>
     throw new Error(`Session ${id} is unreadable or corrupted (${file})`);
   }
   if (!data || !Array.isArray(data.history) || !data.history.every(validMessage)) throw new Error(`Session ${id} is corrupted (bad history)`);
-  return { ...data, history: repairHistory(await hydrateImages(cwd, id, stripRaw(data.history))) };
+  return { ...data, ...(data.todos !== undefined ? { todos: normalizeTodos(data.todos) } : {}), history: repairHistory(await hydrateImages(cwd, id, stripRaw(data.history))) };
 }
 
 /** Sessions, most recently updated first. Unreadable files are skipped. */
@@ -123,7 +128,7 @@ export async function listSessions(cwd: string): Promise<SessionInfo[]> {
   const out: SessionInfo[] = [];
   for (const f of files) {
     try {
-      const { history, ...rest } = JSON.parse(await readFile(join(dir(cwd), f), "utf8")) as SessionData;
+      const { history, todos: _todos, ...rest } = JSON.parse(await readFile(join(dir(cwd), f), "utf8")) as SessionData;
       if (!Array.isArray(history)) continue;
       out.push({ ...rest, messages: history.length });
     } catch {}

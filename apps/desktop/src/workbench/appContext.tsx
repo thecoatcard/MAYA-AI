@@ -1,6 +1,10 @@
-import { createContext, useContext, useMemo, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useMemo, type ReactNode } from "react";
 import { createTransport, type Transport } from "../transport.js";
 import { TransportContext } from "../hooks/useTransport.js";
+import { MarketplaceIdentity } from "../components/AuthGate.js";
+import { createMarketplace, type Marketplace } from "../lib/marketplaceCache.js";
+
+export const MarketplaceContext = createContext<Marketplace | null>(null);
 import { useChat } from "../hooks/useChat.js";
 import { useMode } from "../hooks/useMode.js";
 import { useJobs } from "../hooks/useJobs.js";
@@ -33,6 +37,16 @@ export function useApp(): AppData {
 /** Creates the transport and the long-lived app hooks (the former top half of App.tsx) and provides them. */
 export function AppProviders({ children }: { children: ReactNode }) {
   const tp = useMemo(() => createTransport(), []);
+  const identity = useContext(MarketplaceIdentity);
+  const marketplace = useMemo(() => createMarketplace(tp), [tp, identity]);
+  useEffect(() => {
+    const off = tp.onEvent((event, data: { names?: unknown } | undefined) => {
+      const accountChanged = event === "connections.changed" && Array.isArray(data?.names) &&
+        data.names.some((name) => /^(?:AIMAGIC_TOKEN|AIMAGIC_EMAIL|AIMAGIC_BASE_URL)$/.test(String(name)));
+      if (accountChanged || event === "sidecar.disconnected") marketplace.clear();
+    });
+    return () => { off(); marketplace.clear(); };
+  }, [tp, marketplace]);
   const theme = useTheme();
   const chat = useChat(tp);
   const mode = useMode(tp, chat.notice);
@@ -44,7 +58,9 @@ export function AppProviders({ children }: { children: ReactNode }) {
   const value: AppData = { tp, theme, chat, mode, jobs, taskStore, taskInbox, voice, ws };
   return (
     <TransportContext.Provider value={tp}>
-      <AppCtx.Provider value={value}>{children}</AppCtx.Provider>
+      <MarketplaceContext.Provider value={marketplace}>
+        <AppCtx.Provider value={value}>{children}</AppCtx.Provider>
+      </MarketplaceContext.Provider>
     </TransportContext.Provider>
   );
 }

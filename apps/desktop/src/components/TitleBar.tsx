@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { MayaMark } from "./MayaMark.js";
 import { APP_NAME } from "../lib/appName.js";
 import { CloseIcon, GearIcon, MaximizeIcon, MenuIcon, MinimizeIcon, RestoreIcon, SearchIcon } from "./Icons.js";
 import { Button, IconButton } from "../ui/index.js";
@@ -32,10 +33,12 @@ export function TitleBar(p: Props) {
   return (
     <header className="titlebar" data-pane="titlebar" tabIndex={-1}>
       <IconButton data-sidebar-toggle="" aria-controls="workbench-sidebar" aria-label={p.sideBarShown ? "Hide side bar" : "Show side bar"} aria-expanded={p.sideBarShown} aria-keyshortcuts="Control+B" shortcut={["Ctrl", "B"]} size="sm" icon={<MenuIcon size={16} />} onClick={p.onToggleSidebar} />
-      <div className="tb-title"><strong>{APP_NAME}</strong><span>{p.title}</span></div>
+      <div className="tb-title" title={p.title}><MayaMark size={22} /><strong>{APP_NAME}</strong></div>
       <div className="tb-spacer" />
-      <Button size="sm" className="wb-header-search" aria-label="Search conversations" iconLeading={<SearchIcon size={16} />} onClick={p.onSearch}><span>Search conversations</span></Button>
-      <IconButton aria-label="Settings" size="sm" icon={<GearIcon size={16} />} onClick={p.onSettings} />
+      <div className="spatial-window-tools" role="group" aria-label="Workspace tools">
+        <Button size="sm" variant="ghost" className="wb-header-search" aria-label="Search conversations" iconLeading={<SearchIcon size={16} />} onClick={p.onSearch}><span>Search conversations</span></Button>
+        <IconButton aria-label="Settings" size="sm" icon={<GearIcon size={16} />} onClick={p.onSettings} />
+      </div>
       <WindowControls />
     </header>
   );

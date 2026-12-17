@@ -1,68 +1,61 @@
-import { useEffect, useRef, useState } from "react";
+import { useId, useState, type ReactNode } from "react";
 import type { Turn } from "../hooks/useTurns.js";
 import { fmtDuration, plural } from "../lib/format.js";
-import { toolStepLabel } from "../lib/toolLabels.js";
-import { ChevronRight, SpinnerIcon } from "./Icons.js";
+import { endedDuration, readTurnPhase, TURN_PHASE_LABEL, type TurnPhase } from "../lib/turnActivity.js";
+import { AlertIcon, ChevronRight } from "./Icons.js";
 import { StepRow } from "./StepRow.js";
-import { useCollapse } from "../hooks/useMotion.js";
+import "../styles/turnActivity.css";
 
-function useTick(active: boolean) {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!active) return;
-    setNow(Date.now());
-    const h = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(h);
-  }, [active]);
-  return now;
+function PhaseContent({ phase, children }: { phase: TurnPhase; children?: ReactNode }) {
+  return <>
+    <span className="turn-activity-mark" aria-hidden="true">{phase === "needs-input" ? <AlertIcon size={14} /> : <i />}</span>
+    <span className="turn-activity-label">{TURN_PHASE_LABEL[phase]}</span>
+    {children}
+  </>;
 }
 
-/** Whole seconds as "12s" or "1m 5s". */
-const fmtSecs = (s: number) => (s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`);
+export function TurnActivityPill({ phase }: { phase: TurnPhase }) {
+  return <div className="turn-activity" data-turn-phase={phase}><PhaseContent phase={phase} /></div>;
+}
 
-/** Chat events report lifecycle, not a reliable success/failure outcome. */
-export function WorkLog({ turn, waiting = false }: { turn: Turn; waiting?: boolean }) {
-  const running = !turn.done;
-  const now = useTick(running);
-  const [open, setOpen] = useState(running);
-  const touched = useRef(false);
-  const live = useRef(false); // steps that arrive after the log mounted animate in; the initial list does not
-  useEffect(() => { live.current = true; }, []);
-  const body = useCollapse<HTMLDivElement>(open);
-  useEffect(() => { if (turn.done && !touched.current) setOpen(false); }, [turn.done]);
-
+/** The active phase and the trace are one row. Only actual, recorded steps are expanded. */
+export function WorkLog({ turn, waiting = false, streaming = false, announce = true }: {
+  turn: Turn; waiting?: boolean; streaming?: boolean; announce?: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const traceId = useId();
   if (turn.voice) {
     return turn.steps.length ? <ul className="steps voice" aria-label="Voice tool calls">{turn.steps.map((s) => <StepRow key={s.id} step={s} compact />)}</ul> : null;
   }
 
+  const { phase, activity } = readTurnPhase(turn, { waiting, streaming });
+  const state = phase === "ended" || phase === "needs-input" ? phase : "working";
+  const issues = turn.steps.filter((step) => step.status === "error" || step.status === "denied").length;
   const n = turn.stats?.steps ?? turn.steps.length;
-  const total = (turn.endedAt ?? now) - turn.startedAt;
-  const active = turn.steps.find((s) => s.status === "running");
-  const activity = active?.kind === "tool" ? toolStepLabel(active.tool) : "";
-  const secs = Math.max(0, Math.floor(total / 1000));
-  const st = turn.stats;
-  const stats = [fmtDuration(total), plural(n, "step"), st && plural(st.turns, "turn"), st && st.tokensPerSec > 0 && `${st.tokensPerSec.toFixed(1)} tok/s`].filter(Boolean).join(" · ");
-  const toggle = () => { touched.current = true; setOpen((o) => !o); };
-  const state = !running ? "ended" : waiting ? "needs-input" : "working";
-  const label = state === "ended" ? "Run ended" : state === "needs-input" ? "Needs input" : "Working";
-  const detail = state === "ended" ? `${fmtDuration(total)} · ${plural(n, "step")}`
-    : [state === "working" ? activity : "", fmtSecs(secs)].filter(Boolean).join(" · ");
+  const elapsed = endedDuration(turn);
+  const hasTrace = turn.steps.length > 0;
+  const label = TURN_PHASE_LABEL[phase];
+  const detail = phase === "ended"
+    ? [elapsed === undefined ? "" : fmtDuration(elapsed), n > 0 ? plural(n, "step") : ""].filter(Boolean).join(" · ")
+    : activity;
+  const show = hasTrace && open;
+  const stats = phase === "ended" && turn.stats ? [
+    plural(turn.stats.turns, "turn"),
+    turn.stats.tokensPerSec > 0 && turn.stats.tokensPerSec.toFixed(1) + " tok/s",
+  ].filter(Boolean).join(" · ") : "";
+  const content = <PhaseContent phase={phase}>
+    {detail && <span className="turn-activity-detail">{detail}</span>}
+    {issues > 0 && <span className="turn-activity-issues">{plural(issues, "issue")}</span>}
+  </PhaseContent>;
 
-
-  return (
-    <div className={`worklog ${running ? "running" : "done"}${state === "needs-input" ? " waiting" : ""}`} data-run-state={state}>
-      <button type="button" className="wl-head" aria-expanded={open} onClick={toggle}>
-        <ChevronRight size={14} className="wl-chev" />
-        <span className={running ? "wl-title strong" : "wl-title"}>{label} · {detail}</span>
-        {running && !waiting && <SpinnerIcon size={14} className="spin" aria-hidden="true" />}
-      </button>
-      {body.mounted && (
-        <div className="wl-body" ref={body.ref}>
-          {turn.steps.length > 0 && <ul className="steps">{turn.steps.map((s) => <StepRow key={s.id} step={s} fresh={live.current} />)}</ul>}
-          {!running && <p className="wl-stats muted">{stats}</p>}
-        </div>
-      )}
-      <span className="sr-only" role="status" aria-live="polite">{label}</span>
-    </div>
-  );
+  return <div className="worklog turn-worklog" data-run-state={state} data-turn-phase={phase}>
+    {hasTrace ? <button type="button" className="wl-head turn-activity" aria-expanded={show} aria-controls={traceId} onClick={() => setOpen((value) => !value)}>
+      {content}<ChevronRight size={14} className="wl-chev" />
+    </button> : <div className="turn-activity">{content}</div>}
+    {hasTrace && <div className="wl-body" id={traceId} hidden={!show}>
+      {show && <ul className="steps" aria-label="Recorded steps">{turn.steps.map((step) => <StepRow key={step.id} step={step} staticProgress />)}</ul>}
+      {show && stats && <p className="wl-stats muted">{stats}</p>}
+    </div>}
+    {announce && <span className="sr-only" role="status" aria-live="polite">{label}</span>}
+  </div>;
 }

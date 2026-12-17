@@ -4,7 +4,7 @@ import { INITIAL_MODE, reduceMode } from "./useMode.js";
 import { approvalChip, canAllowPrefix, prefixLabel } from "../lib/permissions.js";
 import { reduceTurns } from "./useTurns.js";
 import { isPlanBlock, MAX_OUTPUT_CHARS, reduceOutputs } from "./useToolOutput.js";
-import { canRevise, EMPTY_PLANS, firstPendingPlan, normalizePlan, reducePlans, type PlanState } from "./usePlans.js";
+import { canRevise, EMPTY_PLANS, firstPendingPlan, normalizePlan, normalizePlanTrace, reducePlans, type PlanState } from "./usePlans.js";
 import { EMPTY_JOBS, normalizeJob, normalizeStatus, reduceJobs, runningCount } from "./useJobs.js";
 
 describe("modes", () => {
@@ -122,6 +122,16 @@ describe("plans reducer", () => {
     expect(s.entries[0]!.status).toBe("cancelled");
     expect(reducePlans(s, { type: "reset" })).toBe(EMPTY_PLANS);
     expect(reducePlans(EMPTY_PLANS, { type: "reset" })).toBe(EMPTY_PLANS);
+  });
+  it("stores backend timing and keeps expired reviews from becoming approved", () => {
+    const at = "2026-12-14T15:00:00.000Z";
+    const req = normalizePlan({ id: "p1", plan: "fixture", requestedAt: at })!;
+    const base = add(EMPTY_PLANS, req);
+    const trace = normalizePlanTrace({ id: "p1", decision: "expired", resolvedAt: at })!;
+    const expired = reducePlans(base, trace);
+    expect(expired.entries[0]).toMatchObject({ req: { requestedAt: Date.parse(at) }, outcome: "expired", status: "cancelled", resolvedAt: Date.parse(at) });
+    expect(reducePlans(expired, { type: "resolved", id: "p1", decision: "approve-manual" })).toEqual(expired);
+    expect(normalizePlanTrace({ id: "p1", decision: "approve-auto-edit", resolvedAt: "invalid" })).toBeNull();
   });
   it("revise needs non-empty feedback within the cap", () => {
     expect(canRevise("")).toBe(false);

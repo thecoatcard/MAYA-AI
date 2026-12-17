@@ -1,5 +1,5 @@
-// The public backend has no production Coatcard Live enrollment yet.
-export const LIVE_UNAVAILABLE = "AiMagic Live isn’t available in this build. Text Chat is still available.";
+// A missing native identity must never fall back to legacy web credentials.
+export const LIVE_UNAVAILABLE = "Enable AiMagic Live in Settings or sign in again. Text Chat is still available.";
 export async function unavailableDesktopLive(): Promise<never> {
   throw new Error(LIVE_UNAVAILABLE);
 }

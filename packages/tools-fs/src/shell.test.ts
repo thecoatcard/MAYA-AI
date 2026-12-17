@@ -206,12 +206,20 @@ describe("background jobs", () => {
     } finally { off(); }
   }, 30_000);
   it("reports exit code of a job that ends by itself", async () => {
-    const start = await bash(`node -e "console.log('bye');process.exit(5)"`, { run_in_background: true });
-    expect(start).toContain("bye");
-    const id = /job\d+/.exec(start)![0];
-    await sleep(500);
-    expect(jobOutput(id)!.status).toBe("exited");
-    expect(jobOutput(id, 0)!.exitCode).toBe(5);
+    await writeFile(join(ws, "job-exit-fixture.cjs"), "console.log('bye'); process.exitCode = 5;");
+    const events: JobEvent[] = [];
+    const off = onJobEvent((event) => events.push(event));
+    try {
+      const start = await bash("node job-exit-fixture.cjs", { run_in_background: true });
+      expect(start).toMatch(/Started background job/);
+      const id = /job\d+/.exec(start)![0];
+      // Start returns after startup output, not necessarily after PowerShell exits.
+      await vi.waitFor(() => {
+        expect(events.find((event) => event.type === "exited" && event.job.id === id))
+          .toMatchObject({ type: "exited", job: { id, status: "exited", exitCode: 5 } });
+      }, { timeout: 10_000, interval: 50 });
+      expect(jobOutput(id, 0)).toMatchObject({ status: "exited", exitCode: 5, text: expect.stringContaining("bye") });
+    } finally { off(); }
   }, 20_000);
   it("caps concurrent jobs per workspace", async () => {
     const ids: string[] = [];

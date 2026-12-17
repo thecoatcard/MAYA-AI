@@ -1,9 +1,11 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { createContext, useEffect, useRef, useState, type FormEvent } from "react";
 import { getAuthApi, type AuthSession } from "../lib/auth.js";
 import { SpinnerIcon } from "./Icons.js";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const RESEND_SECONDS = 60;
+// Renderer-only scope; never use the account token as a cache key.
+export const MarketplaceIdentity = createContext<string | null>(null);
 
 export function AuthGate({ children }: { children: React.ReactNode }) {
   const auth = getAuthApi();
@@ -15,15 +17,18 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [cooldown, setCooldown] = useState(0);
+  const authGeneration = useRef(0);
 
   useEffect(() => {
     if (!auth) return;
     let alive = true;
-    void auth.status().then((s) => { if (alive) setSession(s); }).catch(() => {
-      if (alive) setSession({ authenticated: false, email: null, role: null, plan: null, baseUrl: "https://aimagicbackend.onrender.com", quota: null });
+    const request = ++authGeneration.current;
+    void auth.status().then((s) => { if (alive && request === authGeneration.current) setSession(s); }).catch(() => {
+      if (alive && request === authGeneration.current) setSession({ authenticated: false, email: null, role: null, plan: null, baseUrl: "https://aimagicbackend.onrender.com", quota: null });
     });
     const off = auth.onSessionChanged((s) => {
       if (!alive) return;
+      authGeneration.current++;
       setSession(s);
       if (s.authenticated) {
         setStep("email");
@@ -33,7 +38,7 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
         setError("Your session ended. Sign in again to continue.");
       }
     });
-    return () => { alive = false; off(); };
+    return () => { alive = false; authGeneration.current++; off(); };
   }, [auth]);
 
   useEffect(() => {
@@ -55,7 +60,10 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
     );
   }
 
-  if (session.authenticated) return <>{children}</>;
+  if (session.authenticated) {
+    const scope = JSON.stringify([session.baseUrl, session.email?.trim().toLowerCase() ?? null]);
+    return <MarketplaceIdentity.Provider value={scope}>{children}</MarketplaceIdentity.Provider>;
+  }
 
   const sendOtp = async (e?: FormEvent) => {
     e?.preventDefault();
@@ -92,12 +100,15 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
     setBusy(true);
     setError(null);
     try {
+      const request = ++authGeneration.current;
       const res = await auth.verifyOtp({
         email: email.trim(),
         otp: digits,
         ...(referral.trim() ? { referralCode: referral.trim() } : {}),
       });
+      if (request !== authGeneration.current) return;
       if (!res.ok) {
+        if (res.session?.offline) setSession(res.session);
         setError(res.error || "Invalid verification code.");
         setOtp("");
         return;
@@ -125,7 +136,17 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
           Coatcard AI <span style={{ opacity: 0.55, fontWeight: 400 }}>· AiMagic</span>
         </div>
 
-        {step === "email" ? (
+        {session.offline ? (
+          <div>
+            <p role="alert">AiMagic session verification is temporarily unavailable.</p>
+            <button type="button" className="btn primary" disabled={busy} onClick={async () => {
+              setBusy(true);
+              const request = ++authGeneration.current;
+              try { const state = await auth.status(); if (request === authGeneration.current) setSession(state); } catch { /* Retain the unverified state. */ }
+              finally { setBusy(false); }
+            }}>Retry session check</button>
+          </div>
+        ) : step === "email" ? (
           <form onSubmit={(e) => void sendOtp(e)} noValidate>
             <h1 style={{ margin: "0 0 6px", fontSize: 21, fontWeight: 600 }}>Sign in to AiMagic</h1>
             <p style={{ margin: "0 0 20px", fontSize: 13, opacity: 0.72, lineHeight: 1.5 }}>

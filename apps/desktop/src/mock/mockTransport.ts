@@ -18,6 +18,7 @@ export function createMockTransport(): Transport {
   const emit = (ev: string, data: unknown) => handlers.forEach((h) => h(ev, data));
   const later = (ms: number, fn: () => void) => setTimeout(fn, ms);
   const now = Date.now();
+  let marketplaceReads = 0;
   let cwd = "C:\\Projects\\VideoAi";
   const nameOf = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
   const sessions: { id: string; title: string; updatedAt: number; messages: { role: "user" | "model"; text: string; via?: "voice"; images?: { id: string; name: string; mime: string; bytes: number }[] }[] }[] = [
@@ -693,6 +694,17 @@ Let me know if you want more detail.`;
     "memory.get": () => ({ path: cwd + "\\COATCARD.md", content: memory, exists: true }),
     "memory.set": (p) => { memory = String(p.content); return { ok: true }; },
     "connections.status": () => secrets.connections(),
+    "composio.toolkits": (p) => {
+      const query = String(p.search ?? "").toLowerCase();
+      const connected = qaScene !== "marketplace-sync" || query !== "" || ++marketplaceReads === 1;
+      const apps = [
+        { slug: "slack", name: "Slack", connected, isNoAuth: false },
+        { slug: "github", name: "GitHub", connected: false, isNoAuth: false },
+        { slug: "hackernews", name: "Hacker News", connected: false, isNoAuth: true },
+      ];
+      return { items: apps.filter((app) => app.name.toLowerCase().includes(query)), cursor: null, totalPages: 1 };
+    },
+    "composio.reviewed": () => [],
     "connections.test": (p) => secrets.test(p),
     "attachments.get": (p) => { const a = attachments.get(String(p.id)); if (!a) throw new Error("Attachment not found."); return { id: a.id, mime: a.mime, bytes: a.bytes, dataBase64: a.dataBase64 }; },
     "attachments.saveToFolder": (p) => {
@@ -752,7 +764,7 @@ Let me know if you want more detail.`;
     request: (method, params) => new Promise((resolve, reject) => {
       // Keep the first-load skeleton visible until QA navigates away.
       if (method === pendingList) return;
-      later(60, () => { try { resolve(run(method, params) as any); } catch (e) { reject(e); } });
+      later(qaScene === "marketplace-sync" && method === "composio.toolkits" ? 480 : 60, () => { try { resolve(run(method, params) as any); } catch (e) { reject(e); } });
     }),
     onEvent: (h) => { handlers.add(h); return () => handlers.delete(h); },
     secrets: secrets.api,

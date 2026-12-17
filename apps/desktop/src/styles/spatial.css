@@ -1,0 +1,112 @@
+/* Spatial cues for the flat desktop: a canvas, a framing plane, and foreground tools.
+   Semantic app colors are retained in custom themes, overlays and high contrast. */
+:root {
+  --space-canvas: var(--editor-bg);
+  --space-frame: color-mix(in srgb, var(--panel-2) 52%, var(--sidebar-bg));
+  --space-raised: var(--panel-2);
+  --space-edge: color-mix(in srgb, var(--border) 75%, var(--border-strong));
+  --space-active: color-mix(in srgb, var(--accent) 13%, var(--space-frame));
+  --space-motion: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+:root[data-theme="hc"] {
+  --space-frame: var(--panel);
+  --space-edge: var(--border-strong);
+}
+
+.shell > .titlebar, .shell > .status-bar { background: var(--space-frame); }
+.shell .wb-body { border-color: var(--space-edge); }
+.shell .editor, .shell .chat > .page-toolbar { background: var(--space-canvas); }
+.shell .chat > .page-toolbar { border-bottom-color: var(--space-edge); }
+.shell .chat > .page-toolbar h1 {
+  font-size: var(--fs-lg);
+  font-weight: var(--fw-semibold);
+  letter-spacing: -.015em;
+}
+
+.spatial-window-tools {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--s-1);
+  -webkit-app-region: no-drag;
+}
+.spatial-window-tools .wb-header-search {
+  background: var(--space-raised);
+  border-color: var(--space-edge);
+  border-radius: var(--r-sm);
+  transition: var(--space-motion);
+}
+.spatial-window-tools .wb-header-search:hover { background: var(--hover); }
+.shell [data-sidebar-toggle][aria-expanded="true"] { background: var(--space-active); color: var(--fg-strong); }
+
+.shell .wb-body .activity-bar { background: var(--space-frame); border-inline-end-color: var(--space-edge); }
+.shell .ab-stack .ab-item.active { background: var(--space-active); }
+.shell .wb-body .zone.side-bar { background: var(--space-frame); }
+.shell .side-bar > .zone-inner { border-inline-end-color: var(--space-edge); }
+.shell .side-bar.overlay > .zone-inner { background: var(--space-frame); border-inline-end-color: var(--border-strong); }
+.shell .sb-view[data-view="chat"] .sb-top { padding-bottom: var(--s-2); border-bottom: 1px solid var(--space-edge); }
+.shell .sb-view[data-view="chat"] .ws-btn:not(.wb-sidebar-new) { background: var(--space-canvas); border-color: var(--space-edge); }
+.shell .sb-view[data-view="chat"] .wb-sidebar-new { background: var(--space-active); color: var(--fg-strong); }
+.shell .sb-view[data-view="chat"] .wb-sidebar-new svg { color: var(--accent); }
+.shell .sb-view[data-view="chat"] .wb-sidebar-new:hover { background: var(--hover); }
+.shell .sb-view[data-view="chat"] .wb-sidebar-new svg:last-child { order: 0; }
+.shell .sb-view[data-view="chat"] .sb-search { background: var(--space-raised); }
+.shell .sb-view[data-view="chat"] .sb-search:focus-within { background: var(--space-canvas); }
+.shell .sb-view[data-view="chat"] .vrow.on { background: var(--space-active); }
+.shell .sb-view[data-view="chat"] .vrow.on::before {
+  content: "";
+  position: absolute;
+  inset-block: var(--s-1);
+  inset-inline-start: 0;
+  width: var(--s-0h);
+  border-radius: var(--r-2xs);
+  background: var(--accent);
+  pointer-events: none;
+}
+.shell .sb-view[data-view="chat"] .vrow:focus-visible { outline-width: var(--s-0h); outline-offset: calc(-1 * var(--s-0h)); }
+
+.shell .chat .suggest-row:not(:disabled) { background: var(--space-frame); }
+.shell .chat .suggest-row:not(:disabled):hover { background: var(--space-raised); }
+.shell .chat .thread .user-block { background: var(--space-raised); }
+.shell .composer-wrap > .composer { background: var(--space-raised); }
+.shell .composer-utilities {
+  border-top: 1px solid var(--space-edge);
+  margin-top: var(--s-0h);
+  padding-top: var(--s-1);
+}
+.shell .composer-tools { gap: var(--s-1) var(--s-2); }
+.spatial-composer-group {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-1);
+}
+.spatial-composer-group + .spatial-composer-group {
+  padding-inline-start: var(--s-2);
+  border-inline-start: 1px solid var(--space-edge);
+}
+
+/* Portal-mounted tools share the foreground treatment without changing their placement or focus trap. */
+.ui-popover, .ui-menu, .ui-dialog, .mm {
+  background: var(--space-raised);
+  border-color: var(--border-strong);
+  border-radius: var(--r-md);
+}
+.ui-popover, .ui-menu { outline: 1px solid var(--space-edge); }
+.ui-popover:focus-visible { outline: 2px solid var(--focus-border); }
+.ui-dialog .ui-dialog__foot { border-top: 1px solid var(--space-edge); }
+@container composer (max-width: 360px) {
+  .spatial-composer-group + .spatial-composer-group { padding-inline-start: var(--s-1); }
+}
+@media (max-width: 520px) {
+  .spatial-window-tools .wb-header-search { min-width: var(--control-h-sm); }
+  .shell .chat > .page-toolbar h1 { font-size: var(--fs-base); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .spatial-window-tools .wb-header-search { transition: none; }
+}
+@media (forced-colors: active) {
+  .shell .sb-view[data-view="chat"] .vrow.on::before, .shell .ab-item.active::before { background: Highlight; }
+  .shell .spatial-window-tools .wb-header-search, .shell .composer-wrap > .composer { border-color: ButtonText; }
+}

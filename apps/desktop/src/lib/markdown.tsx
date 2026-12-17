@@ -28,7 +28,7 @@ export type BlockBody =
   | { t: "list"; ordered: boolean; start: number; items: ListItem[] }
   | { t: "quote"; blocks: Block[] }
   | { t: "callout"; kind: CalloutKind; title: Inline[] | null; blocks: Block[] }
-  | { t: "code"; lang: string; text: string; closed: boolean }
+  | { t: "code"; lang: string; text: string; closed: boolean; pending?: boolean }
   | { t: "math"; tex: string; closed: boolean }
   | { t: "table"; align: Align[]; head: Inline[][]; rows: Inline[][][] };
 /** `raw` is the source text of the block; used as the memoization key. */
@@ -191,7 +191,7 @@ export function parseBlocks(src: string, opts: ParseOptions = {}, depth = 0): Bl
       while (i < n && !close.test(lines[i]!)) { body.push(lines[i]!.replace(new RegExp(`^ {0,${indent}}`), "")); i++; }
       const closed = i < n; // unclosed fence (streaming): runs to the end
       if (MATH_LANGS.has((fence[3] ?? "").toLowerCase())) { add({ t: "math", tex: body.join("\n").trim(), closed }, start, Math.min(i, n - 1)); continue; }
-      add({ t: "code", lang: fence[3] ?? "", text: body.join("\n"), closed }, start, Math.min(i, n - 1));
+      add({ t: "code", lang: fence[3] ?? "", text: body.join("\n"), closed, pending: !closed && opts.streaming ? true : undefined }, start, Math.min(i, n - 1));
       continue;
     }
 
@@ -366,10 +366,10 @@ function renderBlock(b: Block): ReactNode {
         createElement("div", { className: "md-callout-title" }, createElement(m.Icon, { size: 16 }), b.title ? renderInline(b.title) : m.label),
         b.blocks.length ? createElement("div", { className: "md-callout-body" }, renderBlocks(b.blocks)) : null);
     }
-    case "code": return createElement(CodeBlock, { lang: b.lang, code: b.text, closed: b.closed });
+    case "code": return createElement(CodeBlock, { lang: b.lang, code: b.text, closed: b.closed, pending: b.pending });
     case "math": return createElement(MathBlock, { tex: b.tex, pending: !b.closed });
     case "table":
-      return createElement("div", { className: "md-table-wrap", tabIndex: 0, role: "region", "aria-label": "Table" },
+      return createElement("div", { className: "md-table-wrap", tabIndex: 0, role: "region", "aria-label": "Scrollable table" },
         createElement("table", { className: "md-table" },
           createElement("thead", null, createElement("tr", null, b.head.map((c, k) => createElement("th", { key: k, scope: "col", className: b.align[k] ? `al-${b.align[k]}` : undefined }, renderInline(c))))),
           createElement("tbody", null, b.rows.map((r, ri) => createElement("tr", { key: ri }, r.map((c, k) => createElement("td", { key: k, className: b.align[k] ? `al-${b.align[k]}` : undefined }, renderInline(c))))))));
@@ -378,7 +378,9 @@ function renderBlock(b: Block): ReactNode {
 
 /** Memoized per top-level block: only blocks whose source changed re-render while streaming. */
 export const MdBlock = memo(function MdBlock({ b }: { b: Block }) { return renderBlock(b); },
-  (a, c) => a.b.raw === c.b.raw && a.b.t === c.b.t && ((a.b.t !== "code" && a.b.t !== "math") || a.b.closed === (c.b as typeof a.b).closed));
+  (a, c) => a.b.raw === c.b.raw && a.b.t === c.b.t &&
+    ((a.b.t !== "code" && a.b.t !== "math") || a.b.closed === (c.b as typeof a.b).closed) &&
+    (a.b.t !== "code" || a.b.pending === (c.b as typeof a.b).pending));
 
 export const Markdown = memo(function Markdown({ text, className, streaming }: { text: string; className?: string; streaming?: boolean }) {
   const blocks = useMemo(() => parseBlocks(text, { streaming }), [text, streaming]);

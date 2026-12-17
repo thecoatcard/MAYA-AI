@@ -32,7 +32,7 @@ describe("compaction", () => {
 });
 
 describe("agent features", () => {
-  it("todo_write updates state and calls onTodos", async () => {
+  it("todo_write updates state and calls onTodos without assuming work is complete", async () => {
     let n = 0;
     let seen: any;
     const model: ModelProvider = {
@@ -43,8 +43,9 @@ describe("agent features", () => {
     };
     const a = new Agent({ model, tools: new ToolRegistry(), permissions: perms(), system: "", ctx: { cwd: "." }, onTodos: (t) => (seen = t) });
     expect(await a.send("go")).toBe("done");
-    expect(seen).toEqual([{ content: "a", status: "completed" }]); // clean end completes the in_progress item (see Agent.finishTodos)
-    expect(a.todos.length).toBe(1);
+    // A final answer is not evidence that the checklist item was completed.
+    expect(seen).toEqual([{ content: "a", status: "in_progress" }]);
+    expect(a.todos).toEqual(seen);
   });
   it("abort cancels send", async () => {
     const model: ModelProvider = {

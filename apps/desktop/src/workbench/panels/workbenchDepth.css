@@ -1,0 +1,48 @@
+/* Spatial cues shared by the Inspector and Console, not app-wide chrome. */
+.panel-host[data-zone-host] {
+  --workbench-frame: var(--space-frame, var(--panel));
+  --workbench-paper: var(--space-raised, var(--panel-2));
+  --workbench-edge: var(--space-edge, var(--border));
+  background: var(--space-canvas, var(--editor-bg));
+}
+.panel-host[data-zone-host] .panel-head {
+  background: var(--workbench-frame);
+  border-bottom-color: var(--workbench-edge);
+}
+.panel-host[data-zone-host]:focus-within .panel-head {
+  border-bottom-color: color-mix(in srgb, var(--accent) 45%, var(--workbench-edge));
+}
+.panel-host[data-zone-host] .panel-tabs .ui-tab[aria-selected="true"] {
+  background: var(--workbench-paper);
+  color: var(--fg-strong);
+  border-radius: var(--r-xs) var(--r-xs) 0 0;
+}
+.panel-host[data-zone-host] .panel-tabs .ui-tab:focus-visible { outline-offset: -2px; }
+[data-zone-host="rightPanel"] .inspector-card {
+  background: var(--workbench-paper);
+  border-color: var(--workbench-edge);
+}
+[data-zone-host="rightPanel"] .inspector-controls,
+[data-zone-host="rightPanel"] .inspector-preview-head {
+  padding: var(--s-3);
+  background: var(--workbench-paper);
+  border: 1px solid var(--workbench-edge);
+  border-radius: var(--r-sm);
+}
+[data-zone-host="rightPanel"] .inspector-todos [data-state="active"] {
+  border-inline-start: 2px solid var(--accent);
+  padding-inline-start: var(--s-2);
+  background: var(--accent-soft);
+  border-radius: var(--r-xs);
+}
+[data-zone-host="bottomPanel"] :is(.pn-toolbar, .terminal-view-switch, .interactive-terminal-toolbar) {
+  background: var(--workbench-frame);
+  border-bottom-color: var(--workbench-edge);
+}
+[data-zone-host="bottomPanel"] :is(.pn-cmd-head, .interactive-terminal-location) {
+  background: var(--workbench-paper);
+}
+[data-zone-host="bottomPanel"] .ol-group + .ol-group {
+  border-top: 1px solid var(--workbench-edge);
+  padding-top: var(--s-1);
+}

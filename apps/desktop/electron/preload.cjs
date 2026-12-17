@@ -2,6 +2,7 @@
 const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("coatcard", {
+  managedSession: process.argv.includes("--coatcard-managed-session"),
   /** Send one JSON-RPC line to the sidecar. */
   send: (line) => ipcRenderer.invoke("rpc_send", String(line)),
   /** Subscribe to sidecar stdout lines. Returns an unsubscribe function. */

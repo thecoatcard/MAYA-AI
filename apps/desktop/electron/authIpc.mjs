@@ -48,9 +48,10 @@ function friendlyError(status, data, fallback) {
  *   store: ReturnType<typeof import("./secretStore.mjs").createSecretStore>,
  *   apply: () => Promise<void>,
  *   notifySession?: (session: any) => void,
+ *   packaged?: boolean,
  * }} o
  */
-export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession }) {
+export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession, packaged = false }) {
   let mutations = Promise.resolve();
   const serialize = (fn) => {
     const next = mutations.then(fn);
@@ -58,14 +59,16 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession })
     return next;
   };
   let clearedEnvironmentToken;
+  let revision = 0;
   const readAuthEnv = () => {
     const env = store.env();
-    const fallback = (process.env.AIMAGIC_TOKEN || "").trim();
-    const useFallback = fallback !== clearedEnvironmentToken;
+    const fallback = packaged ? "" : (process.env.AIMAGIC_TOKEN || "").trim();
+    const useFallback = !packaged && fallback !== clearedEnvironmentToken;
     return {
+      revision,
       token: (env.AIMAGIC_TOKEN || (useFallback ? fallback : "")).trim(),
       email: (env.AIMAGIC_EMAIL || (useFallback ? process.env.AIMAGIC_EMAIL : "") || "").trim(),
-      baseUrl: env.AIMAGIC_BASE_URL || process.env.AIMAGIC_BASE_URL || DEFAULT_AIMAGIC_BASE_URL,
+      baseUrl: packaged ? DEFAULT_AIMAGIC_BASE_URL : env.AIMAGIC_BASE_URL || process.env.AIMAGIC_BASE_URL || DEFAULT_AIMAGIC_BASE_URL,
     };
   };
 
@@ -73,21 +76,32 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession })
     authenticated: false, email: null, role: null, plan: null, baseUrl, quota: null, ...options,
   });
 
-  function clearSession({ token, baseUrl }, expired, email = null) {
+  function isCurrent(start) {
+    const now = readAuthEnv();
+    return start.revision === now.revision && start.token === now.token &&
+      start.baseUrl === now.baseUrl && start.email === now.email;
+  }
+  const changedSession = () => ({ ok: false, code: "STALE_SESSION", error: "The session changed. Refresh and try again." });
+
+  function clearSession(start, expired, email = null) {
     return serialize(async () => {
-      const current = readAuthEnv();
-      if (current.token !== token || current.baseUrl !== baseUrl) return null;
+      if (!isCurrent(start)) return null;
       await store.set("aimagic", expired ? { token: null } : { token: null, email: null });
-      clearedEnvironmentToken = (process.env.AIMAGIC_TOKEN || "").trim();
+      if (!packaged) clearedEnvironmentToken = (process.env.AIMAGIC_TOKEN || "").trim();
+      revision++;
       await apply();
-      const state = signedOut(baseUrl, expired ? { expired: true, email } : {});
+      const state = signedOut(start.baseUrl, expired ? { expired: true, email } : {});
       notifySession?.(state);
       return state;
     });
   }
 
   async function fetchSessionState(retryStale = true) {
-    const { token, email, baseUrl } = readAuthEnv();
+    const start = readAuthEnv();
+    const { token, email, baseUrl } = start;
+    const refreshCurrent = () => retryStale
+      ? fetchSessionState(false)
+      : signedOut(readAuthEnv().baseUrl, { offline: true });
     try { normalizeBaseUrl(baseUrl); } catch {
       return { authenticated: false, email: email || null, role: null, plan: null, baseUrl: DEFAULT_AIMAGIC_BASE_URL, quota: null, offline: true };
     }
@@ -99,36 +113,27 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession })
         backendFetch(baseUrl, "/v1/users/me", { token }),
         backendFetch(baseUrl, "/v1/quota", { token }),
       ]);
+      if (!isCurrent(start)) return refreshCurrent();
       const meRes = meResult.status === "fulfilled" ? meResult.value : null;
       const quotaRes = quotaResult.status === "fulfilled" ? quotaResult.value : null;
       if (meRes?.status === 401 || quotaRes?.status === 401) {
-        const state = await clearSession({ token, baseUrl }, true, email || null);
-        if (state) return state;
-        if (retryStale) return fetchSessionState(false);
-        const current = readAuthEnv();
-        return { ...signedOut(current.baseUrl), authenticated: !!current.token, email: current.email || null, offline: true };
+        const state = await clearSession(start, true, email || null);
+        return state || refreshCurrent();
       }
-      if (!meRes || !quotaRes) throw new Error("AiMagic session check incomplete.");
-      const user = meRes.ok ? meRes.data : null;
-      const quota = quotaRes.ok ? quotaRes.data : null;
+      const user = meRes?.ok ? meRes.data : null;
+      const verifiedEmail = emailSchema.safeParse({ email: user?.email });
+      if (!verifiedEmail.success) return signedOut(baseUrl, { email: email || null, offline: true });
+      const quota = quotaRes?.ok && quotaRes.data && typeof quotaRes.data === "object" ? quotaRes.data : null;
       return {
         authenticated: true,
-        email: user?.email || email || null,
+        email: verifiedEmail.data.email,
         role: user?.role || null,
-        plan: quota?.plan || user?.plan || "free",
+        plan: quota?.plan || user?.plan || null,
         baseUrl,
         quota,
       };
     } catch {
-      return {
-        authenticated: true,
-        email: email || null,
-        role: null,
-        plan: null,
-        baseUrl,
-        quota: null,
-        offline: true,
-      };
+      return isCurrent(start) ? signedOut(baseUrl, { email: email || null, offline: true }) : refreshCurrent();
     }
   }
 
@@ -158,6 +163,7 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession })
     guard(e);
     const parsed = verifySchema.safeParse(req);
     if (!parsed.success) return { ok: false, error: "Enter a valid email and 6-digit code." };
+    const start = readAuthEnv();
     try {
       const baseUrl = normalizeBaseUrl(parsed.data.baseUrl || readAuthEnv().baseUrl);
       const body = { email: parsed.data.email, otp: parsed.data.otp };
@@ -166,16 +172,23 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession })
       if (!res.ok || !res.data?.token) {
         return { ok: false, error: friendlyError(res.status, res.data, "Invalid or expired verification code."), code: res.data?.code };
       }
-      await serialize(async () => {
+      const written = await serialize(async () => {
+        if (!isCurrent(start)) return null;
         await store.set("aimagic", {
           token: res.data.token,
           email: parsed.data.email,
           baseUrl,
         });
+        revision++;
+        const written = readAuthEnv();
         await apply();
+        return written;
       });
+      if (!written || !isCurrent(written)) return changedSession();
       const session = await fetchSessionState();
+      if (!session.expired && !isCurrent(written)) return changedSession();
       if (!session.authenticated) {
+        if (session.offline) return { ok: false, error: "AiMagic could not verify your session. Retry the session check.", code: "SESSION_UNAVAILABLE", session };
         return { ok: false, error: "Your session could not be verified. Please sign in again.", code: "UNAUTHORIZED" };
       }
       notifySession?.(session);
@@ -187,7 +200,8 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession })
 
   ipcMain.handle("auth_logout", async (e) => {
     guard(e);
-    const { token, baseUrl } = readAuthEnv();
+    const start = readAuthEnv();
+    const { token, baseUrl } = start;
     let warning;
     if (token) {
       try {
@@ -198,7 +212,7 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession })
       }
     }
     try {
-      const session = await clearSession({ token, baseUrl }, false);
+      const session = await clearSession(start, false);
       if (!session) return { ok: false, error: "The session changed during sign-out. Try again if you still want to sign out." };
       return { ok: true, session, ...(warning ? { warning } : {}) };
     } catch {
@@ -208,19 +222,21 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession })
 
   ipcMain.handle("auth_quota", async (e) => {
     guard(e);
-    const { token, baseUrl } = readAuthEnv();
+    const start = readAuthEnv();
+    const { token, baseUrl } = start;
     if (!token) return { ok: false, error: "Not signed in.", code: "UNAUTHORIZED" };
     try {
       const res = await backendFetch(baseUrl, "/v1/quota", { token });
+      if (!isCurrent(start)) return changedSession();
       if (res.status === 401) {
-        const session = await clearSession({ token, baseUrl }, true);
+        const session = await clearSession(start, true);
         if (!session) return { ok: false, error: "The session changed while loading quota. Refresh to try again.", code: "STALE_SESSION" };
         return { ok: false, error: "Your session has expired. Please sign in again.", code: "UNAUTHORIZED" };
       }
       if (!res.ok) return { ok: false, error: friendlyError(res.status, res.data, "Could not load quota.") };
       return { ok: true, quota: res.data };
     } catch {
-      return { ok: false, error: "Could not reach AiMagic backend." };
+      return isCurrent(start) ? { ok: false, error: "Could not reach AiMagic backend." } : changedSession();
     }
   });
 }

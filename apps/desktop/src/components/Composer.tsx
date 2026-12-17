@@ -50,6 +50,9 @@ export function Composer(p: Props) {
   const showMeter = motion === "full" && (voiceView.state === "listening" || voiceView.state === "speaking");
   const voiceStateId = useId();
   const tp = useTransport();
+  useEffect(() => {
+    if (p.voiceLive && !tp.mock) tp.call("voice.thinking", { enabled: thinking });
+  }, [tp, p.voiceLive, thinking]);
   const sg = useSuggest(ta, p.value, p.onChange);
   const hist = useRef<HistState>(HIST_START);
   const [dropping, setDropping] = useState(false);
@@ -159,7 +162,7 @@ export function Composer(p: Props) {
           <button className="icon-btn" aria-label="Attach a file or image" title={`Attach a text file or an image (PNG, JPEG, WebP or GIF, up to ${MAX_IMAGES}). You can also paste or drop an image.${p.imagesBlocked ? " " + p.imagesBlocked : ""}`} onClick={() => file.current?.click()}><PaperclipIcon size={16} /></button>
           <input ref={file} type="file" multiple hidden onChange={(e) => pickAny(e.target.files)} />
           <div className="ta-wrap">
-            <textarea ref={ta} rows={1} value={p.value} placeholder="Write a message. @ adds a file, / runs a command." aria-label="Write a message" aria-describedby={keysId} {...sg.aria}
+            <textarea ref={ta} rows={1} value={p.value} placeholder="Message Maya" aria-label="Write a message" aria-describedby={keysId} {...sg.aria}
               onChange={(e) => p.onChange(e.target.value)} onPaste={tray.onPaste} onSelect={sg.sync} onBlur={sg.onBlur} onFocus={sg.onFocus}
               onKeyDown={(e) => {
                 if (sg.onKeyDown(e)) return;
@@ -180,17 +183,19 @@ export function Composer(p: Props) {
           </button>
         </div>
         {sg.menu}
-        <span id={keysId} className="sr-only">Enter to send. Shift+Enter for a new line.{p.onCycleMode ? " Shift+Tab changes the permission mode." : ""}</span>
-        <div className="composer-bar">
+        <span id={keysId} className="sr-only">@ adds a file. / runs a command. Enter to send. Shift+Enter for a new line.{p.onCycleMode ? " Shift+Tab changes the permission mode." : ""}</span>
+        <div className="composer-bar composer-utilities">
           <div className="composer-tools">
-            {p.toolbar}
-            <button className={`icon-btn think-btn ${thinking ? "on" : ""}`} aria-pressed={thinking} aria-label="Thinking mode" title={thinking ? "Thinking: on" : "Thinking: off"} onClick={() => setThinking((t) => !t)}><BrainIcon size={16} /></button>
-            <Button variant="ghost" size="sm" className="task-btn" iconLeading={<TasksIcon size={14} />} disabled={!hasText} aria-label="Run as task" title={hasPics ? "The text and pictures are sent as a task" : "Run this message as a background task"} onClick={task}>Run as task</Button>
+            <div className="spatial-composer-group" role="group" aria-label="Permissions and jobs">{p.toolbar}</div>
+            <div className="spatial-composer-group" role="group" aria-label="Response tools">
+              <button className={`icon-btn think-btn ${thinking ? "on" : ""}`} aria-pressed={thinking} aria-label="Thinking mode" title={thinking ? "Thinking: on" : "Thinking: off"} onClick={() => setThinking((t) => !t)}><BrainIcon size={16} /></button>
+              <Button variant="ghost" size="sm" className="task-btn" iconLeading={<TasksIcon size={14} />} disabled={!hasText} aria-label="Run as task" title={hasPics ? "The text and pictures are sent as a task" : "Run this message as a background task"} onClick={task}>Run as task</Button>
+            </div>
             {p.voiceOn && p.voiceLive && <MuteButton muted={p.muted} voiceOn={p.voiceOn} onToggle={p.onToggleMute} />}
           </div>
         </div>
       </div>
-      <p className="hint" id={voiceStateId} data-voice-state={voiceView.state} role="status" aria-atomic="true">{voiceView.label}</p>
+      <p className="hint" id={voiceStateId} data-voice-state={voiceView.state} role="status" aria-atomic="true">{voiceView.state === "off" ? <><span className="sr-only">{voiceView.label}. </span><span className="composer-shortcuts">@ files <span aria-hidden="true">·</span> / commands</span></> : voiceView.label}</p>
       {hint && <p className={`hint${p.waitingForAnswer ? " waiting" : ""}`} role={p.waitingForAnswer ? "status" : undefined}>{hint}</p>}
     </div>
   );

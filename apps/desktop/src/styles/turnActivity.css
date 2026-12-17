@@ -1,0 +1,46 @@
+/* A single, stable run line before the answer. Only its small marker moves. */
+.thread .turn-activity {
+  display: flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: var(--s-1h);
+  min-height: var(--control-h-sm);
+  max-width: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 0 var(--s-2);
+  border: 1px solid var(--space-edge, var(--border));
+  border-radius: var(--r-xs);
+  background: var(--space-frame, var(--panel));
+  color: var(--dim);
+  font-size: var(--fs-xs);
+  text-align: start;
+}
+.thread button.turn-activity:hover { background: var(--hover); }
+.thread .turn-activity:focus-visible { outline: 2px solid var(--focus-border); outline-offset: 2px; }
+.turn-activity-label { flex: none; color: var(--fg); font-weight: var(--fw-semibold); }
+.turn-activity-detail { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.turn-activity-issues { flex: none; color: var(--bad); font-weight: var(--fw-medium); }
+.turn-activity-mark { flex: none; display: inline-grid; width: var(--icon-md); place-items: center; color: var(--accent); }
+.turn-activity-mark i {
+  width: var(--s-1h);
+  height: var(--s-1h);
+  border-radius: var(--r-pill);
+  background: currentColor;
+}
+[data-turn-phase="needs-input"] :is(.turn-activity-mark, .turn-activity-label) { color: var(--warn); }
+[data-turn-phase="ended"] .turn-activity-mark { color: var(--dim); }
+.turn-worklog > .wl-body[hidden] { display: none; }
+.thread .turn-worklog > .wl-body { padding-block: var(--s-1); }
+.turn-worklog .wl-chev { flex: none; margin-inline-start: var(--s-0h); }
+
+@keyframes turn-status-breathe {
+  0%, 100% { opacity: .76; transform: scale(.85); }
+  50% { opacity: 1; transform: scale(1.14); }
+}
+html[data-motion="full"] [data-turn-phase]:not([data-turn-phase="ended"]):not([data-turn-phase="needs-input"]) .turn-activity-mark i {
+  animation: turn-status-breathe calc(var(--dur-slow) * 4) ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  html[data-motion="full"] [data-turn-phase]:not([data-turn-phase="ended"]):not([data-turn-phase="needs-input"]) .turn-activity-mark i { animation: none; }
+}

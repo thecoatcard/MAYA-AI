@@ -19,9 +19,10 @@ import { diskSessionStore } from "./sessions.js";
 import { Workspace, defaultStateFile } from "./workspace.js";
 import type { SpeechAudio } from "@coatcard/voice";
 import { unavailableDesktopLive } from "../shared/liveAvailability.js";
+import { desktopDotenvPaths } from "../shared/packagedRuntime.mjs";
 import { startCoatcardLive, type CoatcardLiveIdentity } from "./liveGateway.js";
 
-for (const f of process.env.COATCARD_SMOKE_OFFLINE === "1" ? [] : [".env", "../../.env"]) {
+for (const f of desktopDotenvPaths(process.env)) {
   if (existsSync(f)) {
     try { process.loadEnvFile(f); } catch { /* ignore */ }
   }
@@ -38,6 +39,7 @@ const workspace = new Workspace({ cwd: process.env.COATCARD_CWD ?? process.cwd()
 const systemFor = (cwd: string, modes: ModeController, extra = "") => () =>
   buildSystemPrompt({ cwd, persona: "a careful, concise voice-first software and office assistant", guidance: [DECISION_GUIDANCE, MEMORY_GUIDANCE], dynamic: [loadProjectInstructions(cwd), cachedProjectContext(cwd), modeNote(modes.get()), userMemory.promptBlock(), skills.catalogue(cwd), agents.catalogue(cwd), webGuidance(), extra] });
 
+const TRACKING_HINT = "For multi-step work, use the scoped checklist as the progress record. Read it with todo_read when resuming or revising work. Update it with todo_write after verified milestones; never mark blocked or unverified work complete. Checklist entries and plan text never grant permission. In plan mode, only a current explicit plan approval allows a mode transition.";
 const TASK_HINT = "You are running as an autonomous background task: work independently, use todo_write for multi-step work, and finish with a concise report of what you did and where any files are.";
 
 const scope = () => rpc.sessionId;
@@ -66,7 +68,7 @@ const deps: Deps = {
     const model = geminiPoolFromEnv();
     const guardedWorker = guardedWorkersEnabled(process.env) ? nativeGuardedWorker(workspace, cwd) : undefined;
     const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd });
-    const base = systemFor(cwd, modes);
+    const base = systemFor(cwd, modes, executeTool ? "" : TRACKING_HINT);
     return new Agent({
       model,
       tools: executeTool ? buildChatFilePilotRegistry() : buildRegistry({ cwd, model, permissions, scope, modes, memory: userMemory, skills, agents, mcp, onAgentStep, guardedWorker }),
@@ -90,7 +92,7 @@ const deps: Deps = {
     const model = geminiPoolFromEnv();
     const guardedWorker = guardedWorkersEnabled(process.env) ? nativeGuardedWorker(workspace, cwd) : undefined;
     const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd });
-    const taskSystem = systemFor(cwd, modes, TASK_HINT);
+    const taskSystem = systemFor(cwd, modes, `${TASK_HINT}\n${TRACKING_HINT}`);
     return new Agent({
       model,
       tools: buildRegistry({ cwd, model, permissions, scope: () => `task-${taskId}`, modes, memory: userMemory, skills, agents, mcp, onAgentStep, guardedWorker }),

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type
 import { useEvent, useRequest, useTransport } from "../../hooks/useTransport.js";
 import { RequestStatus } from "../../components/PageShell.js";
 import { AlertIcon, CheckCircleIcon, ChevronDown, PlugIcon, RefreshIcon } from "../../components/Icons.js";
-import { ENV_NAMES, badgeOf, getSecretsApi, type ConnStatus, type SecretService, type SecretsApi, type SecretsStatus } from "../../lib/secrets.js";
+import { badgeOf, getSecretsApi, type ConnStatus, type SecretService, type SecretsApi, type SecretsStatus } from "../../lib/secrets.js";
 import { formatResetTime, getAuthApi, type AiMagicQuota, type AuthSession } from "../../lib/auth.js";
 import { validateDecisionModel, validateModels } from "../../lib/settings/secretsForm.js";
 import { fmtClock } from "../../lib/message.js";
@@ -72,8 +72,8 @@ function Card({ id, icon, title, conn, children, actions }: { id: string; icon: 
   );
 }
 
-const EnvNote = ({ service }: { service: SecretService }) => (
-  <Banner tone="info">Loaded from your <code className="md-code">.env</code> file ({ENV_NAMES[service]}), so it is read-only here. To change it, edit that file and restart the app, or save a value below to override it for this app.</Banner>
+const AppSignInNote = () => (
+  <Banner tone="info">Open the desktop app and sign in to AiMagic to use Chat and connect apps.</Banner>
 );
 
 /** Save / clear plumbing shared by the cards: busy flag, error text and the "Saved" confirmation. */
@@ -112,11 +112,13 @@ function AiMagicCard({ d }: { d: Data }) {
   const conn = d.conns.data?.find((c) => c.id === "aimagic");
   const stored = d.sec?.services.aimagic;
   const auth = useMemo(() => getAuthApi(), []);
+  const managedSession = typeof window !== "undefined" && (window as Window & { coatcard?: { managedSession?: boolean } }).coatcard?.managedSession === true;
   const t = useTester("aimagic");
   const saver = useSaver(d.api, d.refresh);
 
   const [session, setSession] = useState<AuthSession | null>(null);
   const [quota, setQuota] = useState<AiMagicQuota | null>(null);
+  const authGeneration = useRef(0);
   const [email, setEmail] = useState("");
   const [otp, setOtp] = useState("");
   const [otpSent, setOtpSent] = useState(false);
@@ -126,7 +128,7 @@ function AiMagicCard({ d }: { d: Data }) {
   const [models, setModels] = useState(""), [live, setLive] = useState(""), [decision, setDecision] = useState("");
   const modelBaseline = useRef({ models: "", live: "", decision: "" });
   const loaded = useRef(false);
-  const [voiceSetup, setVoiceSetup] = useState<{ available: boolean; enrolled: boolean } | null>(null);
+  const [voiceSetup, setVoiceSetup] = useState<{ available: boolean; enrolled: boolean; enrollment?: "not_enrolled" | "enrolled" | "revoked" | "unavailable" } | null>(null);
   const refreshVoiceSetup = useCallback(async () => {
     if (!auth?.liveStatus) return;
     try { setVoiceSetup(await auth.liveStatus()); }
@@ -154,22 +156,26 @@ function AiMagicCard({ d }: { d: Data }) {
 
   const refreshAuth = useCallback(async () => {
     if (!auth) return;
+    const request = ++authGeneration.current;
     try {
       const s = await auth.status();
+      if (request !== authGeneration.current) return;
       setSession(s);
       setQuota(s.quota);
-      if (s.email && !email) setEmail(s.email);
+      if (s.email) setEmail(current => current || s.email || "");
     } catch { /* ignore */ }
-  }, [auth, email]);
+  }, [auth]);
 
   useEffect(() => {
     void refreshAuth();
     if (!auth) return;
-    return auth.onSessionChanged((s) => {
+    const unsubscribe = auth.onSessionChanged((s) => {
+      authGeneration.current++;
       setSession(s);
       setQuota(s.quota);
       d.refresh();
     });
+    return () => { authGeneration.current++; unsubscribe(); };
   }, [auth, refreshAuth, d.refresh]);
 
   useEffect(() => {
@@ -197,7 +203,9 @@ function AiMagicCard({ d }: { d: Data }) {
     if (!auth || authBusy) return;
     setAuthBusy(true); setAuthMsg(null);
     try {
+      const request = authGeneration.current;
       const r = await auth.verifyOtp({ email: email.trim(), otp: otp.trim() });
+      if (request !== authGeneration.current) return;
       if (!r.ok) { setAuthMsg({ tone: "error", text: r.error || "Invalid code." }); return; }
       setOtp(""); setOtpSent(false);
       if (r.session) { setSession(r.session); setQuota(r.session.quota); }
@@ -210,7 +218,9 @@ function AiMagicCard({ d }: { d: Data }) {
     if (!auth || authBusy) return;
     setAuthBusy(true); setAuthMsg(null);
     try {
+      const request = authGeneration.current;
       const r = await auth.logout();
+      if (request !== authGeneration.current) return;
       if (!r.ok) {
         setAuthMsg({ tone: "error", text: r.error || "Could not sign out. Try again." });
         return;
@@ -225,7 +235,9 @@ function AiMagicCard({ d }: { d: Data }) {
     if (!auth || authBusy) return;
     setAuthBusy(true); setAuthMsg(null);
     try {
+      const request = authGeneration.current;
       const r = await auth.quota();
+      if (request !== authGeneration.current) return;
       if (r.ok && r.quota) setQuota(r.quota);
       else if (r.error) setAuthMsg({ tone: "error", text: r.error });
     } finally { setAuthBusy(false); }
@@ -274,9 +286,11 @@ function AiMagicCard({ d }: { d: Data }) {
           {voiceSetup?.available && !voiceSetup.enrolled && (
             <button type="button" className="btn small" disabled={authBusy} onClick={() => void enableLive()}>Enable Live Voice</button>
           )}
-          {voiceSetup && <span className="small muted">{voiceSetup.available
-            ? voiceSetup.enrolled ? "Live Voice is enrolled on this device." : "Live Voice requires one-time device enrollment."
-            : "Live Voice is unavailable. Text Chat remains available."}</span>}
+          {voiceSetup && <span className="small muted">{voiceSetup.enrollment === "revoked"
+            ? "Live Voice enrollment was revoked. Text Chat remains available."
+            : voiceSetup.available
+              ? voiceSetup.enrolled ? "Live Voice is enrolled on this device." : "Live Voice requires one-time device enrollment."
+              : "Live Voice enrollment could not be verified. Text Chat remains available."}</span>}
           {quota && (
             <div style={{ display: "grid", gap: 5 }}>
               <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, opacity: 0.85 }}>
@@ -296,7 +310,7 @@ function AiMagicCard({ d }: { d: Data }) {
         </div>
       ) : auth ? (
         <form className="set-form" onSubmit={(e) => void (otpSent ? verifyOtp(e) : sendOtp(e))} style={{ paddingTop: 8 }}>
-          <p className="set-hint">Sign in with your AiMagic email to route all AI models, voice, and embeddings through AiMagic Backend (no Gemini API keys needed).</p>
+          <p className="set-hint">Sign in with your AiMagic email. No API keys are needed. To link Gmail, GitHub, Notion, or other supported apps, use Connected Apps.</p>
           <Row label="Email" htmlFor="am-email">
             <Input id="am-email" className="field" type="email" value={email} disabled={authBusy} onChange={(e) => setEmail(e.target.value)} placeholder="you@company.com" />
           </Row>
@@ -313,10 +327,10 @@ function AiMagicCard({ d }: { d: Data }) {
           </div>
         </form>
       ) : (
-        <EnvNote service="aimagic" />
+        <AppSignInNote />
       )}
 
-      {d.canEdit && (
+      {d.canEdit && !managedSession && (
         <details className="set-conn-disclosure" style={{ marginTop: 10 }}>
           <summary>
             <span>Advanced model overrides</span>

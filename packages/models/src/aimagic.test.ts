@@ -11,6 +11,25 @@ const sse = (text: string) => new Response(text, { headers: { "Content-Type": "t
 afterEach(() => vi.unstubAllGlobals());
 
 describe("AiMagic app-session Text Chat", () => {
+  it("keeps a safe existing support request ID across streaming errors", async () => {
+    const headers = { "content-type": "text/event-stream", "x-request-id": "req-fixture-850b" };
+    const failed = new ReadableStream({ start(controller) { controller.error(new Error("fixture transport detail")); } });
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(null, { headers }))
+      .mockResolvedValueOnce(new Response(chunk("incomplete"), { headers }))
+      .mockResolvedValueOnce(new Response('data: {"error":"Interrupted","code":"STREAM_IDLE_TIMEOUT"}\n\n', { headers }))
+      .mockResolvedValueOnce(new Response(failed, { headers }))
+      .mockResolvedValueOnce(new Response(null, { status: 503, headers }));
+    const model = aimagicModel({ token, baseUrl, fetchImpl });
+    for (const code of ["EMPTY_STREAM", "INCOMPLETE_STREAM", "STREAM_IDLE_TIMEOUT", "NETWORK_ERROR", "HTTP_503"]) {
+      await expect(model.stream!(req, vi.fn())).rejects.toMatchObject({ code, requestId: "req-fixture-850b" });
+    }
+  });
+
+  it.each(["Bearer unsafe", "a".repeat(129)])("drops unsafe stream request ID headers", async value => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => new Response(null, { headers: { "x-request-id": value } }));
+    const model = aimagicModel({ token, baseUrl, fetchImpl });
+    await expect(model.stream!(req, vi.fn())).rejects.toMatchObject({ code: "EMPTY_STREAM", requestId: undefined });
+  });
   it("uses the first-party legacy SSE route, model and request format, without forwarding redirects", async () => {
     const fetchImpl = vi.fn<typeof fetch>(async () => sse(": ok\n\n" + chunk("He") + chunk("llo", "STOP")));
     const first = vi.fn();

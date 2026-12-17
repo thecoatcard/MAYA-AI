@@ -5,6 +5,34 @@ import { ModeController, Permissions } from "@coatcard/core";
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 
 describe("Composio sidecar", () => {
+  it.each(["execute", "connect", "disconnect", "toolkits"])(
+    "classifies a deadline during the %s response body and never replays it",
+    async (path) => {
+      vi.stubEnv("AIMAGIC_TOKEN", "fixture-token");
+      vi.stubEnv("AIMAGIC_BASE_URL", "");
+      const deadline = new AbortController();
+      const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+      let reading!: () => void;
+      const bodyStarted = new Promise<void>(resolve => { reading = resolve; });
+      const json = vi.fn(() => new Promise((_resolve, reject) => {
+        deadline.signal.addEventListener("abort", () => reject(deadline.signal.reason), { once: true });
+        reading();
+      }));
+      const fetcher = vi.fn(async () => ({ status: 200, ok: true, json } as unknown as Response));
+      vi.stubGlobal("fetch", fetcher);
+      try {
+        const sent = composioRequest(path, path === "toolkits" ? undefined : { fixture: true });
+        const outcome = expect(sent).rejects.toThrow(path === "toolkits" ? /Could not reach/ : /may have completed/);
+        await bodyStarted;
+        deadline.abort(new DOMException("Fixture deadline", "TimeoutError"));
+        await outcome;
+        expect(fetcher).toHaveBeenCalledTimes(1);
+        expect(json).toHaveBeenCalledOnce();
+      } finally {
+        timeout.mockRestore();
+      }
+    },
+  );
   it("requires AiMagic sign-in before contacting the backend", async () => {
     vi.stubEnv("AIMAGIC_TOKEN", "");
     const fetcher = vi.fn();
@@ -39,11 +67,39 @@ describe("Composio sidecar", () => {
     expect(url).toBe("https://aimagicbackend.onrender.com/v1/composio/execute");
     expect(new Headers(options.headers).get("Authorization")).toBe("Bearer test-token");
     expect(JSON.parse(String(options.body))).toEqual({ tool: "GMAIL_FETCH_EMAILS", arguments: {} });
-    expect(reviewedComposioActions()).toContainEqual({ tool: "GMAIL_FETCH_EMAILS", version: "v1", trusted: false });
+    await vi.waitFor(() => expect(reviewedComposioActions()).toContainEqual({ tool: "GMAIL_FETCH_EMAILS", version: "v1", trusted: false }));
     setComposioReadTrust("GMAIL_FETCH_EMAILS", true);
     expect(permissions.needsApproval(execute, { tool: "GMAIL_FETCH_EMAILS", arguments: {} })).toBe(false);
     await execute.run({ tool: "GMAIL_FETCH_EMAILS", arguments: {} }, { cwd: "." });
+    expect(fetcher).toHaveBeenCalledTimes(3);
     expect(JSON.parse(String(fetcher.mock.calls[2]![1].body))).toEqual({ tool: "GMAIL_FETCH_EMAILS", arguments: {}, trustedVersion: "v1" });
+  });
+
+  it("coalesces identical in-flight searches only for the same login", async () => {
+    vi.stubEnv("AIMAGIC_TOKEN", "one");
+    const fetcher = vi.fn(async () => Response.json({ results: [] }));
+    vi.stubGlobal("fetch", fetcher);
+    const search = () => composioTools[0].run({ query: "list mail" }, { cwd: "." });
+    const first = [search(), search()];
+    vi.stubEnv("AIMAGIC_TOKEN", "two");
+    await Promise.all([...first, search()]);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    await search();
+    expect(fetcher).toHaveBeenCalledTimes(3);
+  });
+
+  it("returns completed actions before metadata and discards a late review after logout", async () => {
+    vi.stubEnv("AIMAGIC_TOKEN", "first");
+    vi.stubEnv("AIMAGIC_EMAIL", "late@example.test");
+    let release!: (res: Response) => void;
+    const late = new Promise<Response>(resolve => { release = resolve; });
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => url.includes("tool-meta") ? late : Response.json({ resultType: "completed" })));
+    const result = await composioTools[1].run({ tool: "GMAIL_LIST_LABELS", arguments: {} }, { cwd: "." });
+    expect(result).toContain("completed");
+    vi.stubEnv("AIMAGIC_TOKEN", "second");
+    release(Response.json({ readOnly: true, version: "1" }));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(reviewedComposioActions()).toEqual([]);
   });
 
   it("never trusts an action with write or destructive metadata", async () => {
@@ -82,4 +138,24 @@ it("does not send a connector bearer to an unapproved base or follow a gateway r
   await expect(composioRequest("toolkits")).rejects.toThrow("Could not reach");
   expect(fetcher).toHaveBeenCalledOnce();
   expect(fetcher).toHaveBeenCalledWith("https://aimagicbackend.onrender.com/v1/composio/toolkits", expect.objectContaining({ redirect: "error" }));
+});
+
+it("lists, connects and disconnects in-app through only the secure AiMagic session", async () => {
+  vi.stubEnv("AIMAGIC_TOKEN", "fixture-vault-session");
+  vi.stubEnv("AIMAGIC_BASE_URL", "");
+  vi.stubEnv("COMPOSIO_API_KEY", "");
+  const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ items: [{ slug: "github" }] }))
+    .mockResolvedValueOnce(Response.json({ redirectUrl: "https://example.test/oauth-fixture" }))
+    .mockResolvedValueOnce(Response.json({ ok: true }));
+  vi.stubGlobal("fetch", fetcher);
+  expect(await composioRequest("toolkits")).toEqual({ items: [{ slug: "github" }] });
+  expect(await composioRequest("connect", { toolkit: "github" })).toEqual({ redirectUrl: "https://example.test/oauth-fixture" });
+  expect(await composioRequest("disconnect", { toolkit: "github" })).toEqual({ ok: true });
+  expect(fetcher.mock.calls.map(([url, options]) => [url, options?.method, options?.redirect, new Headers(options?.headers).get("authorization")]))
+    .toEqual([
+      ["https://aimagicbackend.onrender.com/v1/composio/toolkits", "GET", "error", "Bearer fixture-vault-session"],
+      ["https://aimagicbackend.onrender.com/v1/composio/connect", "POST", "error", "Bearer fixture-vault-session"],
+      ["https://aimagicbackend.onrender.com/v1/composio/disconnect", "POST", "error", "Bearer fixture-vault-session"],
+    ]);
+  expect(fetcher.mock.calls.slice(1).map(([, options]) => JSON.parse(String(options?.body)))).toEqual([{ toolkit: "github" }, { toolkit: "github" }]);
 });

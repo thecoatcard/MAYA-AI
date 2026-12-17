@@ -6,12 +6,13 @@ import { CheckIcon, CopyIcon, WrapIcon } from "./Icons.js";
 const LABEL: Record<string, string> = { ts: "TypeScript", typescript: "TypeScript", tsx: "TSX", js: "JavaScript", javascript: "JavaScript", jsx: "JSX", py: "Python", python: "Python", sh: "Shell", bash: "Bash", zsh: "Zsh", shell: "Shell", ps1: "PowerShell", powershell: "PowerShell", pwsh: "PowerShell", yml: "YAML", yaml: "YAML", md: "Markdown", markdown: "Markdown", json: "JSON", html: "HTML", css: "CSS", sql: "SQL", diff: "Diff" };
 
 /** Fenced code: language label, wrap toggle, copy button, lightweight highlighting. */
-export const CodeBlock = memo(function CodeBlock({ lang, code, closed = true }: { lang: string; code: string; closed?: boolean }) {
+export const CodeBlock = memo(function CodeBlock({ lang, code, closed = true, pending = false }: { lang: string; code: string; closed?: boolean; pending?: boolean }) {
   const [wrap, setWrap] = useState(false);
   const [copied, setCopied] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
-  const tokens = useMemo(() => highlight(code, lang), [code, lang]);
+  // While the fence grows, avoid repeatedly tokenizing and remounting an entire code block.
+  const tokens = useMemo(() => pending ? undefined : highlight(code, lang), [code, lang, pending]);
   const l = normalizeLang(lang);
   const label = LABEL[l] ?? (l || "text");
   const copy = async () => {
@@ -32,8 +33,8 @@ export const CodeBlock = memo(function CodeBlock({ lang, code, closed = true }: 
           </button>
         </span>
       </div>
-      <pre className={`md-pre${wrap ? " wrap" : ""}`} data-lang={hasGrammar(l) ? l : undefined} tabIndex={0}>
-        <code>{tokens.map((t, i) => (t.c ? <span key={i} className={`tok-${t.c}`}>{t.v}</span> : t.v))}</code>
+      <pre className={`md-pre${wrap ? " wrap" : ""}`} data-lang={hasGrammar(l) ? l : undefined} aria-label={`${label} code`} tabIndex={0}>
+        <code>{tokens ? tokens.map((t, i) => (t.c ? <span key={i} className={`tok-${t.c}`}>{t.v}</span> : t.v)) : code}</code>
       </pre>
     </div>
   );

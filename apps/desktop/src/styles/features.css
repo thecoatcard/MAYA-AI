@@ -21,6 +21,9 @@
 .inline-err { display: flex; align-items: center; gap: var(--s-2); margin: 0; padding: var(--s-2) var(--s-3); border-radius: var(--r-sm); color: var(--bad); background: color-mix(in srgb, var(--bad) 10%, transparent); border: 1px solid color-mix(in srgb, var(--bad) 30%, transparent); font-size: var(--fs-sm); }
 .inline-err svg { flex: none; }
 
+.task-composer > details > summary { min-height: var(--control-h-sm); padding-block: var(--s-0h); cursor: pointer; }
+.task-composer > details > summary:focus-visible { outline: 2px solid var(--focus-border); outline-offset: 2px; border-radius: var(--r-xs); }
+
 /* ---------- Sidebar top controls share one height ---------- */
 .side-bar .ws-btn, .side-bar .search { height: 40px; border-radius: var(--r-sm); }
 

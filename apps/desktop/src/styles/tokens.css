@@ -13,13 +13,13 @@
 /* ---------- Layer 1: theme-set colours (defaults: Coatcard Dark) ---------- */
 :root {
   color-scheme: dark;
-  --t-surface-base: #0a0e1b; --t-surface-raised: #101629; --t-surface-overlay: #172037; --t-surface-high: #1f2a47; --t-list-hover: #1b2542;
-  --t-border-subtle: #161e35; --t-border-default: #1f2842; --t-border-strong: #2e3a5c; --t-input-border: #9ba7c7;
-  --t-text-primary: #e9edf9; --t-text-strong: #ffffff; --t-text-secondary: #9ba7c7; --t-text-onAccent: #0a0e1b;
-  --t-accent-base: #8e9bff; --t-accent-alt: #b08cff; --t-accent-gradFrom: #93a0ff; --t-accent-gradTo: #b39bff;
+  --t-surface-base: #101115; --t-surface-raised: #191a20; --t-surface-overlay: #22242c; --t-surface-high: #2c2e39; --t-list-hover: #24262e;
+  --t-border-subtle: #23252d; --t-border-default: #2a2c35; --t-border-strong: #3b3e4a; --t-input-border: #a4a8b9;
+  --t-text-primary: #e8e9f0; --t-text-strong: #ffffff; --t-text-secondary: #a4a8b9; --t-text-onAccent: #101115;
+  --t-accent-base: #afa7ff; --t-accent-alt: #b08cff; --t-accent-gradFrom: #93a0ff; --t-accent-gradTo: #b39bff;
   --t-status-ok: #4ade80; --t-status-warn: #fbbf24; --t-status-bad: #ff7b7b; --t-status-info: #60a5fa; --t-status-dangerSolid: #d92d43; --t-text-onSolid: #ffffff;
   --t-scrim: rgba(3, 6, 16, .62); --t-shadow-color: #000000;
-  --t-code-bg: #070b17; --t-code-head: #0d1426;
+  --t-code-bg: #0c0d11; --t-code-head: #17181d;
   --t-chat-userBubbleFrom: #2a3560; --t-chat-userBubbleTo: #2c2f63; --t-chat-userFg: #f2f4ff;
   --t-kind-pptx: #fb923c; --t-kind-docx: #60a5fa; --t-kind-xlsx: #4ade80; --t-kind-pdf: #ff7b7b; --t-kind-image: #c084fc; --t-kind-code: #7dd3fc; --t-kind-md: #a5b4fc;
   --t-syntax-kw: #c4a7ff; --t-syntax-str: #9ee2a8; --t-syntax-com: #7f8cb0; --t-syntax-num: #ffb98a; --t-syntax-fn: #8fc7ff; --t-syntax-type: #ffd98a; --t-syntax-attr: #8de3e0; --t-syntax-var: #f9a8d4; --t-syntax-add: #4ade80; --t-syntax-del: #ff7b7b;

@@ -12,6 +12,8 @@ import { ArrowDownIcon, CheckCircleIcon, ChevronRight, CopyIcon, SearchIcon, Tra
 import { Button } from "../../ui/index.js";
 import "./interactiveTerminal.css";
 
+import { BottomEmpty } from "./BottomEmpty.js";
+
 const InteractiveTerminal = lazy(() => import("./InteractiveTerminal.js"));
 
 export function TerminalPanel() {
@@ -21,8 +23,8 @@ export function TerminalPanel() {
   return (
     <div className="terminal-views">
       <div className="terminal-view-switch" role="group" aria-label="Terminal view">
-        <Button size="sm" variant="ghost" aria-pressed={view === "shells"} onClick={() => selectTerminalView("shells")}>Interactive terminals</Button>
-        <Button size="sm" variant="ghost" aria-pressed={view === "output"} onClick={() => selectTerminalView("output")}>Maya output</Button>
+        <Button size="sm" variant="ghost" aria-pressed={view === "shells"} onClick={() => selectTerminalView("shells")} title="Open and manage your own shell sessions">Interactive terminals</Button>
+        <Button size="sm" variant="ghost" aria-pressed={view === "output"} onClick={() => selectTerminalView("output")} title="Read command output from Maya chat and tasks">Maya output</Button>
       </div>
       {view === "output" ? <AssistantOutput /> : (
         <Suspense fallback={<p className="pn-empty" role="status">Loading terminal…</p>}>
@@ -122,7 +124,8 @@ function AssistantOutput() {
   return (
     <div ref={root} tabIndex={-1} className="pn pn-term" onKeyDown={onKeyDown} data-testid="terminal-panel">
       <div className="pn-toolbar" role="toolbar" aria-label="Terminal actions">
-        <span className="pn-place mono" title={place}>{place || "Shell commands run by the assistant"}</span>
+        <span className="bottom-status"><strong>Maya command log</strong>{running > 0 && <span className="bottom-badge" data-tone="accent">{running} running</span>}</span>
+        {place && <span className="pn-place mono bottom-path" title={place}>{place}</span>}
         {searching && (
           <span className="pn-search" role="search">
             <SearchIcon size={14} />
@@ -140,7 +143,7 @@ function AssistantOutput() {
       </div>
       <div ref={scroller} className="pn-scroll pn-term-list" tabIndex={-1} onScroll={(e) => { const el = e.currentTarget; const at = isAtBottom(el.scrollHeight, el.scrollTop, el.clientHeight); stick.current = at; setAtEnd((p) => (p === at ? p : at)); }}>
         {term.items.length === 0
-          ? <p className="pn-empty">No commands yet. When the assistant runs a shell command, its output streams here.</p>
+          ? <BottomEmpty title="No command output yet" description="When Maya runs a shell command in chat or a task, its output streams here. Use Interactive terminals for your own shell sessions." />
           : term.items.map((c) => <Command key={c.id} c={c} now={now} closed={!!closed[c.id]} query={query} onToggle={() => setClosed((m) => ({ ...m, [c.id]: !m[c.id] }))} />)}
       </div>
       {!atEnd && term.items.length > 0 && <button type="button" className="pn-jump" onClick={jump} aria-label="Jump to the latest output"><ArrowDownIcon size={14} /> Latest</button>}

@@ -1,5 +1,5 @@
 import { ProgressGlyph } from "../components/ProgressGlyph.js";
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { RefreshButton } from "../components/PageShell.js";
 import { ComposeChips } from "../components/MentionChips.js";
 import { useSuggest } from "../hooks/useSuggest.js";
@@ -7,6 +7,8 @@ import { useTransport } from "../hooks/useTransport.js";
 import { formatMention, insertMention, workspaceRelative, type Edit } from "../lib/mentions.js";
 import { PATH_DRAG_TYPE } from "../lib/dragPath.js";
 import { TodoList } from "../components/TodoPanel.js";
+import { InspectorChecklist, InspectorPlanTrace } from "../workbench/panels/InspectorParts.js";
+import { fmtClock } from "../lib/message.js";
 import { AlertIcon, CheckCircleIcon, CheckIcon, CloseIcon, ImageIcon, LockIcon, PencilIcon, PlusIcon, RefreshIcon, TasksIcon, TrashIcon, XCircleIcon } from "../components/Icons.js";
 import { ConfirmDialog } from "../components/ConfirmDialog.js";
 import { PermissionCard } from "../components/PermissionCard.js";
@@ -229,7 +231,7 @@ function TaskCard({ t, selected, pending, store, onSelect, onDelete, onError }: 
 
 const STEP_IC = { running: <ProgressGlyph />, done: <CheckIcon size={14} />, error: <XCircleIcon size={14} />, denied: <LockIcon size={14} /> } as const;
 
-function StepList({ steps, running, terminal = false }: { steps: TaskStep[]; running: boolean; terminal?: boolean }) {
+function StepList({ steps, running, terminal = false, inspector = false }: { steps: TaskStep[]; running: boolean; terminal?: boolean; inspector?: boolean }) {
   const end = useRef<HTMLLIElement>(null);
   useEffect(() => { if (running) end.current?.scrollIntoView?.({ block: "nearest" }); }, [steps.length, running]);
   if (!steps.length) return <p className="muted small">{running ? "Waiting for the first step..." : "No tool calls were recorded."}</p>;
@@ -240,6 +242,10 @@ function StepList({ steps, running, terminal = false }: { steps: TaskStep[]; run
           <span className="tstep-ic" role="img" aria-label={terminal && s.status === "running" ? "stopped" : s.status}>{terminal && s.status === "running" ? <CloseIcon size={14} /> : STEP_IC[s.status]}</span>
           <span className="tstep-main"><b className="mono">{s.name}</b>{s.summary ? <span className="muted"> {s.summary}</span> : null}{s.error ? <span className="tstep-err"> {s.error}</span> : null}</span>
           <span className="muted small tstep-ms">{s.ms !== undefined ? fmtDuration(s.ms) : terminal && s.status === "running" ? "stopped" : s.status === "running" ? "running" : ""}</span>
+          {inspector && <span className="inspector-step-meta">
+            {terminal && s.status === "running" ? "Stopped before completion" : { running: "In progress", done: "Completed", error: "Failed", denied: "Denied" }[s.status]}
+            {s.startedAt !== undefined && Math.abs(s.startedAt) <= 8.64e15 && <> · <time dateTime={new Date(s.startedAt).toISOString()}>{fmtClock(s.startedAt)}</time></>}
+          </span>}
           {s.children?.length ? <div className="tstep-kids"><AgentSteps steps={s.children} /></div> : null}
         </li>
       ))}
@@ -248,15 +254,21 @@ function StepList({ steps, running, terminal = false }: { steps: TaskStep[]; run
   );
 }
 
-export function TaskDetail({ t, store, inbox, mode, onClose }: { t: Task; store: TasksStore; inbox: TaskInbox; mode: Mode; onClose: () => void }) {
+export function TaskDetail({ t, store, inbox, mode, onClose, inspector = false }: { t: Task; store: TasksStore; inbox: TaskInbox; mode: Mode; onClose: () => void; inspector?: boolean }) {
   const d = store.detail[t.id];
   const { loadDetail } = store;
-  useEffect(() => { void loadDetail(t.id); }, [t.id, t.status, loadDetail]);
+  const [traceLoading, setTraceLoading] = useState(true);
+  const refreshTrace = useCallback(() => {
+    if (inspector) setTraceLoading(true);
+    void loadDetail(t.id).finally(() => { if (inspector) setTraceLoading(false); });
+  }, [inspector, loadDetail, t.id]);
+  useEffect(refreshTrace, [refreshTrace, t.status]);
   const out = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   useEffect(() => { const el = out.current; if (el && stick.current) el.scrollTop = el.scrollHeight; }, [d?.output]);
   const perms = inbox.perms.filter((p) => p.taskId === t.id);
-  const plans = inbox.plans.filter((p) => p.req.taskId === t.id && p.status === "pending");
+  const planHistory = inbox.plans.filter((p) => p.req.taskId === t.id);
+  const plans = planHistory.filter((p) => p.status === "pending");
   const qs = inbox.questions.filter((q) => q.req.taskId === t.id && q.status === "pending");
   const waiting = perms.length + plans.length + qs.length;
   const blurb = modeBlurb(t.mode ?? mode);
@@ -285,16 +297,24 @@ export function TaskDetail({ t, store, inbox, mode, onClose }: { t: Task; store:
       )}
       {inbox.error && <p className="inline-err" role="alert"><AlertIcon size={14} /> {inbox.error}</p>}
 
-      {blurb.auto && (active || isFinished(t.status)) && <p className="td-auto"><span className="status-chip tone-ok"><CheckIcon size={14} />auto-approved</span> <span className="muted small">{blurb.label} mode approved allowed actions without asking. {blurb.text}</span></p>}
+      {inspector && blurb.auto && (active || isFinished(t.status)) && <p className="pn-dim"><strong>{blurb.label} policy.</strong> {blurb.text}</p>}
+      {!inspector && blurb.auto && (active || isFinished(t.status)) && <p className="td-auto"><span className="status-chip tone-ok"><CheckIcon size={14} />auto-approved</span> <span className="muted small">{blurb.label} mode approved allowed actions without asking. {blurb.text}</span></p>}
       {t.images && t.images.length > 0 && <section><h4>Pictures</h4><SentImages images={t.images} /></section>}
 
       {t.prompt && <details className="td-prompt"><summary>Prompt</summary><p>{t.prompt}</p></details>}
 
-      {t.todos.length > 0 && <section><h4>Plan</h4><TodoList todos={taskTodosForDisplay(t.todos, isFinished(t.status))} /></section>}
+      {t.todos.length > 0 && <section className={inspector ? "inspector-card" : undefined} aria-label={inspector ? "Task plan progress" : undefined}>
+        <h4>{inspector ? "Task plan progress" : "Plan"}</h4>
+        {inspector ? <InspectorChecklist todos={t.todos} terminal={isFinished(t.status)} label="Background task to-do progress" />
+          : <TodoList todos={taskTodosForDisplay(t.todos, isFinished(t.status))} />}
+      </section>}
+      {inspector && <InspectorPlanTrace entries={planHistory} />}
 
       <section>
-        <h4>Steps{d?.steps.length ? ` (${d.steps.length})` : ""}</h4>
-        {!d?.loaded && !d ? <Skeleton lines={2} label="Loading task steps" /> : <StepList steps={d?.steps ?? []} running={active} terminal={isFinished(t.status)} />}
+        <h4>{inspector ? "Step trace" : "Steps"}{d?.steps.length ? ` (${d.steps.length})` : ""}</h4>
+        {!d && (!inspector || traceLoading) ? <Skeleton lines={2} label="Loading task steps" />
+          : !d ? <p className="pn-dim">Trace unavailable. <button type="button" className="btn small" onClick={refreshTrace}>Retry trace</button></p>
+          : <StepList steps={d.steps} running={active} terminal={isFinished(t.status)} inspector={inspector} />}
       </section>
 
       {(d?.output || active) && (

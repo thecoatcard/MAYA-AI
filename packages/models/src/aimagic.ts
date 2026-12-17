@@ -1,4 +1,4 @@
-import { registerSecret, type GenerateRequest, type Message, type ModelProvider, type Part, type StreamDelta } from "@coatcard/core";
+import { registerSecret, supportRequestId, type GenerateRequest, type Message, type ModelProvider, type Part, type StreamDelta } from "@coatcard/core";
 
 import { gatewayFetch, normalizeBaseUrl } from "./gateway-policy.mjs";
 export { DEFAULT_AIMAGIC_BASE_URL, normalizeBaseUrl, gatewayRequestInit, gatewayFetch } from "./gateway-policy.mjs";
@@ -46,7 +46,8 @@ export class AiMagicError extends Error {
   }
 }
 
-async function parseErrorResponse(res: Response): Promise<AiMagicError> {
+
+async function parseErrorResponse(res: Response, streamHeaderId?: string): Promise<AiMagicError> {
   let body: any = null;
   try {
     const ct = res.headers.get("content-type") ?? "";
@@ -69,7 +70,7 @@ async function parseErrorResponse(res: Response): Promise<AiMagicError> {
   const resetSec = Number(body?.reset_in_seconds);
   const retryAfterMs = Number.isFinite(resetSec) && resetSec > 0 ? resetSec * 1000 : undefined;
   const limit = Number.isFinite(Number(body?.limit)) ? Number(body.limit) : undefined;
-  const requestId = typeof body?.request_id === "string" ? body.request_id : undefined;
+  const requestId = streamHeaderId ?? (typeof body?.request_id === "string" ? body.request_id : undefined);
   return new AiMagicError(msg, { status: res.status, code, retryAfterMs, limit, requestId });
 }
 
@@ -370,10 +371,16 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
         });
       }
 
-      if (!res.ok) throw await parseErrorResponse(res);
+      req.signal?.throwIfAborted();
+      const requestId = supportRequestId(res.headers.get("x-request-id"));
+      if (!res.ok) {
+        const error = await parseErrorResponse(res, requestId);
+        req.signal?.throwIfAborted();
+        throw error;
+      }
       const reader = res.body?.getReader();
       if (!reader) {
-        throw new AiMagicError("AiMagic stream returned an empty body.", { status: 502, code: "EMPTY_STREAM" });
+        throw new AiMagicError("AiMagic stream returned an empty body.", { status: 502, code: "EMPTY_STREAM", requestId });
       }
 
       const decoder = new TextDecoder();
@@ -395,7 +402,7 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
         if (chunk?.error) {
           throw new AiMagicError(String(chunk.error), {
             status: Number(chunk.status) || 502,
-            code: String(chunk.code || "STREAM_ERROR"),
+            code: String(chunk.code || "STREAM_ERROR"), requestId,
           });
         }
         if (!started) {
@@ -445,14 +452,14 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
         // Legacy app SSE forwards Gemini frames without necessarily sending [DONE].
         // Do not return partial text or tool calls on an otherwise clean TCP EOF.
         if (!reason && !(receivedDone && started)) {
-          throw new AiMagicError("AiMagic response ended before completion. Try again.", { status: 502, code: "INCOMPLETE_STREAM" });
+          throw new AiMagicError("AiMagic response ended before completion. Try again.", { status: 502, code: "INCOMPLETE_STREAM", requestId });
         }
       } catch (error) {
         void reader.cancel().catch(() => {});
         if (req.signal?.aborted) throw req.signal.reason ?? error;
         if (error instanceof AiMagicError) throw error;
         throw new AiMagicError("Could not finish the AiMagic response. Check your internet connection.", {
-          status: 0, code: "NETWORK_ERROR",
+          status: 0, code: "NETWORK_ERROR", requestId,
         });
       } finally {
         reader.releaseLock();

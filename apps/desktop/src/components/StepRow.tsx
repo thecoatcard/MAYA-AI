@@ -25,7 +25,7 @@ function StatusMark({ status }: { status: Step["status"] }) {
 }
 
 /** One line per step: icon, title, outcome, duration, then the detail cut to one line. Output and sub-agent steps open below the line. */
-export function StepRow({ step, compact, fresh = false }: { step: Step; compact?: boolean; fresh?: boolean }) {
+export function StepRow({ step, compact, fresh = false, staticProgress = false }: { step: Step; compact?: boolean; fresh?: boolean; staticProgress?: boolean }) {
   const li = useRef<HTMLLIElement>(null);
   useEnter(li, "fadeUp", fresh);
   const thinking = step.kind === "thinking";
@@ -40,12 +40,12 @@ export function StepRow({ step, compact, fresh = false }: { step: Step; compact?
       <span className="step-icon"><Icon size={14} /></span>
       <span className="step-title">{title}</span>
       {step.status === "unreported" ? <span className="step-status">Outcome not reported</span>
-        : <span className={`step-status ${step.status}`} role="img" aria-label={STATUS_TEXT[step.status]}><StatusMark status={step.status} /></span>}
+        : <span className={`step-status ${step.status}`} role="img" aria-label={STATUS_TEXT[step.status]}>{staticProgress && step.status === "running" ? "Running" : <StatusMark status={step.status} />}</span>}
       {dur && <span className="step-dur">{dur}</span>}
       {step.status === "denied" && <span className="step-dur">denied</span>}
       {chip && <Tag tone="ok" title={chip.title}>{chip.text}</Tag>}
       {detail && <code className="step-detail mono" title={detail}>{detail.replace(/\s*\n\s*/g, " ")}</code>}
-      {((!thinking && output) || !!step.children?.length) && (
+      {!thinking && (output || !!step.children?.length) && (
         <div className="step-more">
           {!thinking && output && <TerminalOutput output={output} running={step.status === "running"} />}
           {step.children?.length ? <AgentSteps steps={step.children} /> : null}

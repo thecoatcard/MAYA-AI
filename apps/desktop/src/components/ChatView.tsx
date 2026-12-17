@@ -60,8 +60,14 @@ export function ChatView({ chat, mode, jobs, workspaceName, onManage, onNewConve
   return (
     <OutputsContext.Provider value={chat.outputs}>
       <section className="chat" aria-label="Chat" data-mode={mode.mode}>
-        <PageToolbar title={chat.title} actions={<><span className="mode" aria-label="Mode">{voiceOn ? "Voice" : "Text"}</span><Button variant="primary" size="sm" onClick={onNewConversation}><PlusIcon size={16} /> New conversation</Button></>} />
-        {empty ? <EmptyState onPick={pickStarter} hasDraft={draft.length > 0} workspaceName={workspaceName} onManage={onManage} /> : <MessageList items={shown.items} turns={shown.turns} busy={chat.busy} onRegenerate={chat.regenerate} questions={shown.questions} onAnswerQuestion={chat.answerQuestion} />}
+        <PageToolbar title={chat.title} actions={<>
+          {voiceOn && <span className="mode live-indicator" role="status" data-muted={muted}>
+            {voiceLive ? muted ? "Muted" : "Live voice" : "Connecting"}
+          </span>}
+          <Button variant="ghost" size="sm" className="chat-new" aria-label="New conversation" title="New conversation" iconLeading={<PlusIcon size={16} />} onClick={onNewConversation}>New conversation</Button>
+        </>} />
+        {empty ? <EmptyState onPick={pickStarter} hasDraft={draft.length > 0} workspaceName={workspaceName} onManage={onManage} /> : <MessageList items={shown.items} turns={shown.turns} busy={chat.busy} onRegenerate={chat.regenerate} questions={shown.questions} onAnswerQuestion={chat.answerQuestion}
+          planWaiting={!!plan} planTurnId={plan?.req.turnId} permissionWaiting={chat.perms.some((permission) => !permission.revised)} />}
         <div className="dock" ref={composerDock}>
           {recovery && <div className="dock-blocks" role="status" aria-live="polite">
             <div className="int">
@@ -82,7 +88,6 @@ export function ChatView({ chat, mode, jobs, workspaceName, onManage, onNewConve
           <Composer value={draft} onChange={setDraft} workspaceName={workspaceName} onManage={onManage}
             busy={chat.busy} waitingForAnswer={!!chat.pendingQuestion || !!plan} answering={!!chat.pendingQuestion?.req.allowFreeText} voiceOn={voiceOn} voiceLive={voiceLive} voiceMicActive={voiceMicActive} voiceStatus={voiceStatus} onToggleVoice={onToggleVoice} muted={muted} onToggleMute={onToggleMute}
             history={history} toolbar={toolbar} onCycleMode={mode.unsupported ? undefined : () => void mode.setMode(nextMode(mode.mode))}
-            imagesBlocked={voiceLive ? "Pictures are not sent in voice mode. Turn voice off to attach one." : null}
             onSend={(text, thinking, images) => chat.send(text, { thinking, voice: voiceLive, images })} onRunTask={onRunTask} onAbort={chat.abort} onNotice={chat.notice} />
         </div>
       </section>

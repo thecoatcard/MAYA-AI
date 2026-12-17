@@ -70,7 +70,7 @@ body.wb-dragging-y, body.wb-dragging-y * { cursor: row-resize !important; }
 .wb-header-search { flex: none; }
 .wb-sidebar-new { justify-content: center; }
 @media (max-width: 520px) {
-  .wb-header-search span { display: none; }
+  .wb-header-search .ui-btn__label { display: none; }
   .titlebar .tb-title { min-width: 0; overflow: hidden; }
   .titlebar .tb-title span { display: none; }
 }

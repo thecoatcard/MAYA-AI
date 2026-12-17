@@ -7,8 +7,10 @@
   gap: var(--s-1);
 }
 .composer-primary > .wave { justify-self: center; }
-.composer-primary > .ta-wrap:focus-within {
-  outline: 1px solid var(--focus-border);
-  outline-offset: 1px;
-  border-radius: var(--r-xs);
+@container composer (max-width: 320px) {
+  .composer > .composer-primary {
+    grid-template-columns: var(--control-h-sm) minmax(0, 1fr) var(--control-h-sm) var(--control-h-sm);
+  }
+  .composer-primary > .wave.on { width: var(--control-h-sm); }
+  .composer-primary > .wave .bars { transform: scaleX(.68); }
 }

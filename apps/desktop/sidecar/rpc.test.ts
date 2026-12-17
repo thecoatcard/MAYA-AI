@@ -1,9 +1,10 @@
 import { describe, it, expect, vi } from "vitest";
+import { memorySessionStore } from "./sessions.js";
 import { Rpc, parseLine, type Deps } from "./rpc.js";
 
 function setup() {
   const events: any[] = [];
-  const voice = { sendAudio: vi.fn(), sendText: vi.fn(), close: vi.fn() };
+  const voice = { endAudio: vi.fn(), sendAudio: vi.fn(), sendText: vi.fn(), close: vi.fn() };
   let vh: any;
   const deps: Deps = {
     makeAgent: (h) => ({ send: async (t) => { h.onText("echo " + t); return t; } }),
@@ -20,16 +21,91 @@ describe("Rpc", () => {
     await new Promise((r) => setTimeout(r, 0));
     expect(s.events).toContainEqual({ event: "text", data: { text: "echo hi", turnId: expect.any(String) } });
   });
+  it("runs Live requests on the same chat agent with thinking and normal approval controls", async () => {
+    const events: any[] = [];
+    let voice!: Parameters<Deps["startVoice"]>[0];
+    const makeAgent = vi.fn((h: Parameters<Deps["makeAgent"]>[0]) => ({
+      async send(text: string, opts?: { thinking?: boolean }) {
+        if (text === "hello") return "hi";
+        expect(opts?.thinking).toBe(true);
+        const answer = await h.ask({ name: "composio_execute", risk: "external" }, { action: "read mail" });
+        return answer === "allow" ? "Approved" : "Denied";
+      },
+    }));
+    const rpc = new Rpc({
+      makeAgent,
+      startVoice: async h => { voice = h; return { sendAudio() {}, sendText() {}, close() {} }; },
+    }, (event, data) => events.push({ event, data }));
+    await rpc.handle({ method: "chat.send", params: { text: "hello" } });
+    await vi.waitFor(() => expect(events.some(e => e.event === "chat.done")).toBe(true));
+    await rpc.handle({ method: "voice.start" });
+    await rpc.handle({ method: "voice.thinking", params: { enabled: true } });
+    const controller = new AbortController();
+    const work = voice.events.onChatRequest!("Check mail", controller.signal);
+    await vi.waitFor(() => expect(events.some(e => e.event === "permission.request")).toBe(true));
+    const card = events.find(e => e.event === "permission.request");
+    expect(makeAgent).toHaveBeenCalledOnce();
+    expect(events.some(e => e.event === "voice.work")).toBe(true);
+    await rpc.handle({ method: "permission.reply", params: { id: card.data.id, decision: "deny" } });
+    expect(await work).toBe("Denied");
+    await rpc.handle({ method: "voice.stop" });
+    await expect(voice.events.onChatRequest!("late", controller.signal)).rejects.toThrow("cancelled");
+  });
+
+  it("delivers a Live tool reply before disk persistence but keeps chat.done behind the save", async () => {
+    const sessions = memorySessionStore();
+    let release!: () => void;
+    const saving = new Promise<void>(resolve => { release = resolve; });
+    sessions.save = vi.fn(() => saving);
+    const events: string[] = [];
+    let voice!: Parameters<Deps["startVoice"]>[0];
+    const rpc = new Rpc({
+      sessions,
+      makeAgent: () => ({
+        history: [{ role: "user", parts: [{ type: "text", text: "query" }] }],
+        send: async () => "Result ready",
+      }),
+      startVoice: async h => { voice = h; return { sendAudio() {}, sendText() {}, close() {} }; },
+    }, name => events.push(name));
+    await rpc.handle({ method: "voice.start" });
+    const reply = await voice.events.onChatRequest!("query", new AbortController().signal);
+    expect(reply).toBe("Result ready");
+    expect(sessions.save).toHaveBeenCalledOnce();
+    expect(events).not.toContain("chat.done");
+    release();
+    await vi.waitFor(() => expect(events).toContain("chat.done"));
+    await rpc.handle({ method: "voice.stop" });
+  });
+
   it("voice lifecycle and audio base64", async () => {
     const s = setup();
     await s.rpc.handle({ id: 1, method: "voice.start" });
     await s.rpc.handle({ method: "voice.audio", params: { pcmBase64: Buffer.from([1, 2, 3]).toString("base64") } });
     expect(Array.from(s.voice.sendAudio.mock.calls[0][0])).toEqual([1, 2, 3]);
     s.vh().events.onAudio(new Uint8Array([9]));
+    await s.rpc.handle({ method: "voice.audioEnd", params: {} });
+    expect(s.voice.endAudio).toHaveBeenCalledOnce();
+    s.vh().events.onTurnComplete();
     s.vh().events.onInterrupted();
-    expect(s.events.map((e) => e.event).filter((e) => e !== "activity")).toEqual(["voice.audio", "voice.interrupted"]);
+    expect(s.events.map((e) => e.event).filter((e) => e !== "activity")).toEqual(["voice.audio", "voice.turnComplete", "voice.interrupted"]);
     await s.rpc.handle({ method: "voice.stop" });
     expect(s.voice.close).toHaveBeenCalled();
+  });
+  it("does not resurrect a session closed before startup returns", async () => {
+    const close = vi.fn();
+    const events: string[] = [];
+    const rpc = new Rpc({
+      makeAgent: () => ({ send: async () => "" }),
+      startVoice: async ({ events }) => {
+        events.onClose("disconnected");
+        events.onText("late transcript", "model");
+        return { sendAudio() {}, sendText() {}, close };
+      },
+    }, (name) => events.push(name));
+    const reply = await rpc.handle({ id: 1, method: "voice.start" });
+    expect(reply.result).toEqual({ ok: false, stopped: true });
+    expect(events).not.toContain("voice.transcript");
+    expect(close).toHaveBeenCalledOnce();
   });
   it("permission requests wait for UI reply; unknown ids error", async () => {
     const s = setup();

@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { redactSecrets } from "@coatcard/tools-fs";
 import { webStepSummary } from "@coatcard/tools-web";
-import { describeError, isPermissionMode, logDetail, type ApprovedBy, type ImagePart, type PermissionMode, type UserError } from "@coatcard/core";
+import { describeError, isPermissionMode, logDetail, normalizeTodos, type ApprovedBy, type ImagePart, type PermissionMode, type UserError } from "@coatcard/core";
 import { atomicWriteFile, KeyedQueue } from "./fsutil.js";
 
 export type TaskStatus = "queued" | "running" | "waiting-input" | "done" | "failed" | "cancelled";
@@ -264,7 +264,11 @@ export class TaskManager {
           },
           onText: (text) => this.appendOutput(task, state, text),
           onDelta: (d) => { if (d.type === "text") this.appendOutput(task, state, d.text); },
-          onTodos: (todos) => { task.todos = todos.map((t) => ({ content: String(t.content).slice(0, 300), status: t.status })).slice(0, 50); this.changed(task); },
+          onTodos: (todos) => {
+            if (this.live.get(task.id) !== state || state.cancelled) return;
+            task.todos = normalizeTodos(todos);
+            this.changed(task);
+          },
         });
         const images: ImagePart[] = this.o.loadImages && task.images?.length ? await this.o.loadImages(task) : [];
         let text = task.prompt;
@@ -381,6 +385,7 @@ function normalize(t: Task): Task {
   // Migration: tasks from older versions have no mode (manual). allow-all is never restored from disk.
   t.mode = isPermissionMode(t.mode) && t.mode !== "allow-all" ? t.mode : "manual";
   if (!Array.isArray(t.images)) delete t.images;
+  t.todos = normalizeTodos(t.todos);
   t.steps = Array.isArray(t.steps) ? t.steps.slice(-TASK_LIMITS.steps) : [];
   t.output = typeof t.output === "string" ? t.output.slice(-TASK_LIMITS.output) : "";
   return t;

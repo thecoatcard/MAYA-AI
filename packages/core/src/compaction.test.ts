@@ -114,3 +114,40 @@ describe("compaction continuation record", () => {
     expect(history).toEqual(before);
   });
 });
+
+describe("150k chat context", () => {
+  it("counts system and tools, retains a large recent suffix and avoids repeated summaries", async () => {
+    const h = Array.from({ length: 15 }, (_, i) => userText(String(i).padStart(2, "0") + "x".repeat(39998)));
+    const latest = h.at(-1);
+    const below = h.slice(1);
+    expect(await compactHistory(below, offline, { overheadTokens: 9999 })).toBe(false);
+    expect(await compactHistory(below, offline, { overheadTokens: 10000 })).toBe(true);
+    expect(await compactHistory(h, offline)).toBe(true);
+    expect(h.length).toBeGreaterThan(4);
+    expect(h.at(-1)).toBe(latest);
+    expect(await compactHistory(h, offline)).toBe(false);
+  });
+
+  it("compacts short conversations before the gateway history limit is exceeded", async () => {
+    const h = Array.from({ length: 100 }, (_, i) => [userText("q" + i), modelText("a" + i)]).flat();
+    h.push(userText("current"));
+    expect(await compactHistory(h, offline)).toBe(false);
+    h.push(modelText("answer"), userText("follow up"));
+    expect(await compactHistory(h, offline)).toBe(true);
+    expect(h.length).toBeLessThan(200);
+    expect(h.at(-1)).toEqual(userText("follow up"));
+  });
+
+  it("keeps the opening brief and recent corrections when the summary input must be bounded", async () => {
+    const h = [userText("Original objective: use stable IDs"), modelText("x".repeat(601000)),
+      modelText("Final correction: skip drafts"), userText("Proceed")];
+    let prompt = "";
+    await compactHistory(h, { generate: async req => {
+      prompt = JSON.stringify(req.messages);
+      return modelText("Use stable IDs and skip drafts");
+    } });
+    expect(prompt).toContain("Original objective");
+    expect(prompt).toContain("Final correction");
+    expect(prompt.length).toBeLessThan(301000);
+  });
+});

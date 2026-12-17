@@ -112,6 +112,7 @@ export function useChat(tp: Transport) {
       case "chat.filePilot.receipt": if (d && typeof d.id === "string" && typeof d.path === "string") setFilePilotReceipt({ id: d.id, path: d.path }); break;
       case "permission.request": if (d?.taskId) break; /* task approvals live on the Tasks page */ setPerms((p) => { const rest = p.filter((x) => !x.revised); return rest.some((x) => x.id === d.id) ? rest : [...rest, d]; }); break;
       case "permission.cancel": setPerms((p) => p.filter((x) => x.id !== d.id || x.revised)); break;
+      case "voice.work": setBusy(true); break;
       case "chat.user": {
         // The backend echoes what was typed plus what each @ mention resolved to (attached, refused, missing...).
         const mentions = Array.isArray(d?.mentions) ? d.mentions : [];
@@ -187,7 +188,7 @@ export function useChat(tp: Transport) {
   const send = useCallback((text: string, opts: { thinking?: boolean; voice?: boolean; images?: PendingImage[] } = {}) => {
     if (isRetiredDesktopCommand(text)) { notice(RETIRED_FILE_UNDO_NOTICE, "info"); return; }
     const q = pendingRef.current;
-    const pics = opts.voice ? [] : (opts.images ?? []);
+    const pics = opts.images ?? [];
     if (q && q.req.allowFreeText && !q.sending && text.trim() && !pics.length) {
       setItems((p) => [...p, { kind: "msg", id: nid(), role: "user", text, via: "text", ts: Date.now() }]);
       answerQuestion(q.req.id, { text: text.trim() });
@@ -198,7 +199,12 @@ export function useChat(tp: Transport) {
     const builtin = isDesktopCommand(text); // /mode /clear /new: handled by the sidecar, no user bubble, no model turn
     const refs: ImageRef[] = pics.map((i) => ({ name: i.name, mime: i.mime, bytes: i.bytes, localUrl: i.previewUrl, localBlob: i.blob }));
     if (!builtin) setItems((p) => [...p, { kind: "msg", id: nid(), role: "user", text, via: "text", ts: Date.now(), ...(refs.length ? { images: refs } : {}) }]);
-    if (opts.voice && !builtin) { tp.call("voice.text", { text }); return; }
+    // The desktop resolves attachments, mentions and commands. Keep ordinary
+    // typed messages in the ongoing spoken conversation.
+    if (opts.voice && !builtin && !pics.length && !/(^|\s)@|^\s*\//.test(text) && text.length <= 10000) {
+      tp.call("voice.text", { text });
+      return;
+    }
     setBusy(true);
     const params: Record<string, unknown> = { text };
     if (opts.thinking) params.thinking = true;
@@ -239,10 +245,10 @@ export function useChat(tp: Transport) {
     });
   }, []);
 
-  const reset = useCallback((messages: { role: "user" | "model"; text: string; images?: unknown; via?: "voice" }[] = [], id: string | null = null, title: string | null = null) => {
+  const reset = useCallback((messages: { role: "user" | "model"; text: string; images?: unknown; via?: "voice" }[] = [], id: string | null = null, title: string | null = null, todos: unknown = []) => {
     batcher.current?.cancel();
     setItems(messages.map((m) => { const images = normalizeImages(m.images); return { kind: "msg", id: nid(), role: m.role === "user" ? "user" : "model", text: m.role === "user" && m.via !== "voice" ? stripAttachments(String(m.text)) : String(m.text), ...(m.via === "voice" ? { via: m.via } : {}), ...(images.length ? { images } : {}) }; }));
-    setPerms([]); setFilePilotReceipt(null); resetQuestions(); resetPlans(); setOutputs({}); planNoticed.current.clear(); setTodos([]); setTurns({}); known.current.clear(); setBusy(false); setSessionId(id); setSessionTitle(title);
+    setPerms([]); setFilePilotReceipt(null); resetQuestions(); resetPlans(); setOutputs({}); planNoticed.current.clear(); setTodos(reduceTodos([], { todos })); setTurns({}); known.current.clear(); setBusy(false); setSessionId(id); setSessionTitle(title);
   }, [resetQuestions, resetPlans]);
 
   resetRef.current = reset;

@@ -5,7 +5,7 @@ import { copyText } from "../../lib/clipboard.js";
 import { notify } from "../../lib/workbench/notify.js";
 import { groupByDate } from "../../lib/sidebar/dateGroups.js";
 import { filterByQuery } from "../../lib/sidebar/match.js";
-import { ChevronDown, CopyIcon, ExternalIcon, FolderIcon, PencilIcon, PlusIcon, TrashIcon } from "../../components/Icons.js";
+import { ChevronDown, MessageIcon, CopyIcon, ExternalIcon, FolderIcon, PencilIcon, PlusIcon, TrashIcon } from "../../components/Icons.js";
 import { ConfirmDialog } from "../../components/ConfirmDialog.js";
 import { useContextMenu } from "../../components/ContextMenu.js";
 import { Popover } from "../../components/Popover.js";
@@ -98,9 +98,9 @@ export function ChatSideBar() {
             <WorkspaceMenu workspace={ws.workspace} onPick={wb.pickWorkspace} onClose={() => wb.setWorkspaceOpen(false)} />
           </Popover>
         </div>
-        <button className="ws-btn wb-sidebar-new" type="button" onClick={wb.newConversation}>New chat</button>
+        <button className="ws-btn wb-sidebar-new" type="button" onClick={wb.newConversation}><PlusIcon size={16} /> New chat</button>
         <SearchBox value={q} onChange={setQ} label="Search conversations" />
-        <div className="sb-count" role="status" aria-live="polite">{total === 0 ? "" : q.trim() ? `${filtered.length} of ${total} conversations` : `${total} conversation${total === 1 ? "" : "s"}`}</div>
+        <div className={q.trim() ? "sb-count" : "sr-only"} role="status" aria-live="polite">{total === 0 ? "" : q.trim() ? `${filtered.length} of ${total} conversations` : `${total} conversation${total === 1 ? "" : "s"}`}</div>
       </div>
       {loading ? <SkeletonRows /> : total === 0 ? <EmptyNote>No conversations yet. Start one and it will show up here.</EmptyNote>
         : filtered.length === 0 ? <EmptyNote>No conversations match &ldquo;{q}&rdquo;.</EmptyNote>
@@ -121,6 +121,7 @@ export function ChatSideBar() {
               if (editing === s.id) return <input ref={nameRef} className="row-edit" aria-label="Conversation title" value={draft} maxLength={120} onChange={(e) => setDraft(e.target.value)} onBlur={() => finishRename(s, true)} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); finishRename(s, true); } else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); finishRename(s, false); } }} />;
               return (
                 <>
+                  {!running && <MessageIcon size={14} />}
                   {running && <span className="sb-dot live" style={{ ["--tone" as string]: "var(--accent)" }} role="img" aria-label="Generating a reply" title="Generating a reply" />}
                   <span className="row-title" title={s.title}><Highlight text={s.title || "Untitled"} query={q} /></span>
                   <span className="row-meta" title={s.messageCount ? `${s.messageCount} messages` : undefined}>{timeAgo(s.updatedAt)}</span>

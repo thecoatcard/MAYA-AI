@@ -105,9 +105,8 @@ describe("tokens.css defaults", () => {
   });
   it("every built-in sets input.border explicitly (3:1 control boundary, not the decorative border.strong fallback)", () => {
     for (const t of BUILTIN_THEMES) expect(t.tokens["input.border"], t.id).toBeTruthy();
-    const dark = BUILTIN_THEMES.find((t) => t.id === "coatcard-dark")!, light = BUILTIN_THEMES.find((t) => t.id === "coatcard-light")!;
-    expect(dark.tokens["input.border"]).toBe("#9ba7c7"); // secondary text tone gives the control boundary 3:1 contrast
-    expect(light.tokens["input.border"]).toBe("#55607f");
+    // Palette changes need not preserve a particular hex. The WCAG test above
+    // independently checks the actual input border against each control surface.
   });
   it("deprecated gradient tokens stay in the schema so old user themes still validate", () => {
     for (const k of DEPRECATED_TOKENS) expect((REQUIRED_TOKENS as readonly string[]).includes(k), k).toBe(true);
