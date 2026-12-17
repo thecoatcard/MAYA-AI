@@ -65,11 +65,18 @@ export function notionTools(cfg: NotionConfig = {}): Tool[] {
   };
 
   /** Fetch every block under `id` (paginated, 100 per request) and nested children up to `depth`. */
-  async function allBlocks(id: string, budget = { left: 2000, truncated: false }, depth = 0): Promise<any[]> {
+  async function allBlocks(id: string, budget: { left: number; truncated: boolean; failures: string[] }, depth = 0): Promise<any[]> {
     const out: any[] = [];
     let cursor: string | undefined;
     do {
-      const r = await nc().blocks.children.list({ block_id: id, start_cursor: cursor, page_size: 100 });
+      let r;
+      try {
+        r = await nc().blocks.children.list({ block_id: id, start_cursor: cursor, page_size: 100 });
+      } catch (error) {
+        if (depth === 0) throw error;
+        budget.failures.push(id);
+        break;
+      }
       for (const b of r.results) {
         if (budget.left <= 0) { budget.truncated = true; return out; }
         budget.left--;
@@ -80,7 +87,7 @@ export function notionTools(cfg: NotionConfig = {}): Tool[] {
     if (depth < 4) {
       for (const b of out) {
         if (b.has_children && b.type !== "child_page" && b.type !== "child_database") {
-          try { b.children = await allBlocks(b.id, budget, depth + 1); } catch { /* unreadable child: skip */ }
+          b.children = await allBlocks(b.id, budget, depth + 1);
         }
       }
     }
@@ -132,9 +139,13 @@ export function notionTools(cfg: NotionConfig = {}): Tool[] {
       schema: z.object({ pageId: z.string() }),
       async run({ pageId }) {
         const page = await nc().pages.retrieve({ page_id: pageId });
-        const budget = { left: 2000, truncated: false };
+        const budget = { left: 2000, truncated: false, failures: [] as string[] };
         const md = blocksToMarkdown(await allBlocks(pageId, budget));
-        return untrusted(trunc(`Properties:\n${props(page)}\n\nContent:\n${md}${budget.truncated ? "\n…[page has more than 2000 blocks; rest omitted]" : ""}`));
+        const failures = [...new Set(budget.failures)];
+        const warning = failures.length
+          ? `Partial content: ${failures.length} nested branch(es) could not be read completely (block IDs: ${failures.slice(0, 10).join(", ")}${failures.length > 10 ? ", others omitted" : ""}). Retry reading this existing page (${pageId}) after checking access to the affected branches.\n\n`
+          : "";
+        return untrusted(trunc(`${warning}Properties:\n${props(page)}\n\nContent:\n${md}${budget.truncated ? "\n…[page has more than 2000 blocks; rest omitted]" : ""}`));
       },
     },
     {
@@ -189,7 +200,16 @@ export function notionTools(cfg: NotionConfig = {}): Tool[] {
           properties: { ...(a.properties ?? {}), [titleProp]: { title: richText(a.title) } },
           children: first,
         });
-        for (const batch of rest) await c.blocks.children.append({ block_id: page.id, children: batch });
+        let confirmed = first.length;
+        const total = confirmed + rest.reduce((n, batch) => n + batch.length, 0);
+        for (const batch of rest) {
+          try {
+            await c.blocks.children.append({ block_id: page.id, children: batch });
+            confirmed += batch.length;
+          } catch {
+            return `Created page ${page.id}${page.url ? ` (${page.url})` : ""}. Content incomplete or unconfirmed: ${confirmed} of ${total} block(s) confirmed; delivery of ${batch.length} block(s) in the failed append is unconfirmed; ${total - confirmed - batch.length} block(s) were not attempted. Inspect this existing page before appending only any missing content. Do not recreate it or replay the unconfirmed batch blindly.`;
+          }
+        }
         return `Created page ${page.id}${page.url ? ` (${page.url})` : ""}`;
       },
     },

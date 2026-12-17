@@ -7,8 +7,16 @@ export type Block = Record<string, any>;
 /** Split text into pieces of at most `max` chars. */
 export function chunkText(text: string, max = MAX_RICH_TEXT): string[] {
   if (text.length === 0) return [""];
+  if (!Number.isSafeInteger(max) || max < 1) throw new RangeError("Invalid rich-text chunk size");
   const out: string[] = [];
-  for (let i = 0; i < text.length; i += max) out.push(text.slice(i, i + max));
+  for (let i = 0; i < text.length;) {
+    let end = Math.min(i + max, text.length);
+    const high = text.charCodeAt(end - 1), low = text.charCodeAt(end);
+    if (high >= 0xd800 && high <= 0xdbff && low >= 0xdc00 && low <= 0xdfff) end--;
+    if (end === i) throw new RangeError("Chunk size cannot fit a Unicode code point");
+    out.push(text.slice(i, end));
+    i = end;
+  }
   return out;
 }
 

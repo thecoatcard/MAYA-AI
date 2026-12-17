@@ -23,3 +23,13 @@ describe("markdown", () => {
     expect(chunkBlocks(Array(250).fill(0)).map((c) => c.length)).toEqual([100, 100, 50]);
   });
 });
+
+it("keeps supplementary Unicode characters intact at the 2,000-unit boundary", () => {
+  const text = "x".repeat(1999) + "😀" + "tail";
+  const chunks = chunkText(text);
+  expect(chunks).toEqual(["x".repeat(1999), "😀tail"]);
+  expect(chunks.join("")).toBe(text);
+  expect(chunks.every(chunk => chunk.length <= 2000)).toBe(true);
+  expect(chunkText("😀😀", 2)).toEqual(["😀", "😀"]);
+  expect(() => chunkText("😀", 1)).toThrow(RangeError);
+});
