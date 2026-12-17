@@ -72,7 +72,7 @@ export function ragTools(opts: RagToolsOptions = {}): Tool[] {
     const stale = !ws.lastCheck || Date.now() - ws.lastCheck > staleMs;
     if (!stale && !ws.running) return undefined;
     const scoped = stale && ws.indexingScoped ? ws.running : undefined;
-    const p = scoped ? scoped.then(() => startIndex(ws, getEmbedder())) : startIndex(ws, getEmbedder());
+    const p = scoped ? scoped.then(() => startIndex(ws, getEmbedder())) : ws.running ?? startIndex(ws, getEmbedder());
     const r = await timeout(p, budget, signal);
     if (!r.done) {
       const pr = ws.progress;
@@ -87,8 +87,10 @@ export function ragTools(opts: RagToolsOptions = {}): Tool[] {
     if (r.cancelled) return "indexing was cancelled; results may be partial";
     const parts: string[] = [];
     if (first || r.filesChanged || r.filesRemoved) parts.push(`indexed ${r.filesTotal} files, ${k(r.chunks)} chunks${first ? "" : ` (${r.filesChanged} updated, ${r.filesRemoved} removed)`} in ${(r.ms / 1000).toFixed(1)}s`);
-    if (r.embedError) parts.push(`embeddings incomplete (${r.pending} chunks pending)${r.embedNotice ? ": " + r.embedNotice : ""}`);
+    if (r.embedError) parts.push(`embedding refresh unavailable (${r.pending} stored chunks without embeddings)${r.embedNotice ? ": " + r.embedNotice : ""}`);
     else if (r.pending) parts.push(`${r.pending} chunks still awaiting embeddings`);
+    if (r.partialFiles) parts.push(`chunk cap omitted the tail of ${r.partialFiles} files; use direct file search for full coverage`);
+    if (r.unmeasuredFiles) parts.push(`chunk-cap coverage unknown for ${r.unmeasuredFiles} previously indexed files`);
     return parts.length ? parts.join("; ") : undefined;
   }
 
@@ -120,6 +122,7 @@ export function ragTools(opts: RagToolsOptions = {}): Tool[] {
       let sess = id ? loadSession(ws.cwd, id) : undefined;
       if (sess && !sess.enabled) return "Codebase search is switched off for this session (rag_scope {enabled:true} turns it back on). Use grep / glob / read_file instead.";
       const idxNote = await ensure(ws, ctx.signal);
+      if (ws.closing) throw new Error("The workspace index is closing. Try again once it has closed.");
       sess = id ? loadSession(ws.cwd, id) : undefined;
       if (sess && !sess.enabled) return "Codebase search is switched off for this session (rag_scope {enabled:true} turns it back on). Use grep / glob / read_file instead.";
       const res = await hybridSearch(ws.store, getEmbedder(), {
@@ -167,6 +170,7 @@ export function ragTools(opts: RagToolsOptions = {}): Tool[] {
         `search: ${isOn() ? "on" : "off (COATCARD_RAG)"}`,
         `files: ${s.files}, chunks: ${s.chunks}, embedded: ${s.embedded} (${s.chunks ? Math.round((100 * s.embedded) / s.chunks) : 0}%)`,
         `embedder: ${e && spaceId(e) !== "none" ? `${spaceId(e)}${e.dim ? ` (${e.dim}d)` : ""}` : "none (keyword-only)"}; index vectors: ${s.model ? `${s.model} (${s.dim}d)` : "none"}`,
+        `chunk-cap coverage: ${s.partialFiles} files with omitted tails; ${s.unmeasuredFiles} previously indexed files unmeasured`,
         `indexing: ${ws.running ? `running${pr ? ` (${pr.phase} ${pr.filesDone}/${pr.filesTotal})` : ""}` : "idle"}`,
         `last updated: ${s.updatedAt ? new Date(s.updatedAt).toISOString() : "never"}`,
         `session scope: ${sess ? `${sess.id}, search ${sess.enabled ? "on" : "off"}, ${seenFiles} files already retrieved` : "none (stateless); the index is shared by all sessions of this workspace"}`,
@@ -209,7 +213,7 @@ export function ragTools(opts: RagToolsOptions = {}): Tool[] {
       const bad = guardWorkspace(cwd);
       if (bad) return bad;
       const ws = getWorkspace(cwd);
-      if (ws.running) return "Indexing is already running; see index_status.";
+      if (ws.running) return "Indexing is already running. This reindex request was not started; retry after index_status shows idle.";
       // With no running job this invocation owns the new run. Search waiters
       // intentionally do not wire their cancellation into shared refreshes.
       const p = startIndex(ws, getEmbedder(), { full: !!a.full, signal });

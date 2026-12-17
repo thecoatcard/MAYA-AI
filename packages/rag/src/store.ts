@@ -4,11 +4,14 @@ import { join } from "node:path";
 import { ftsBody, type Chunk } from "./chunk.js";
 
 const SCHEMA_VERSION = "1";
+const MAX_NOVEL_KEYWORD_SCAN = 4096;
 
-export interface FileRow { path: string; mtimeMs: number; size: number; hash: string; lang: string }
+export interface FileRow { path: string; mtimeMs: number; size: number; hash: string; lang: string; truncated?: boolean }
 export interface ChunkRow { id: number; path: string; startLine: number; endLine: number; lang: string; text: string }
 export interface NewChunk extends Chunk { hash: string; emb?: Float32Array | null }
-export interface Stats { files: number; chunks: number; embedded: number; model: string | null; dim: number | null; updatedAt: number | null }
+export interface Stats { files: number; chunks: number; embedded: number; model: string | null; dim: number | null; updatedAt: number | null; partialFiles: number; unmeasuredFiles: number }
+
+type Novel = (path: string, start: number, end: number) => boolean;
 
 const toBlob = (v: Float32Array) => new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
 
@@ -75,7 +78,7 @@ export class RagStore {
       this.db.exec("PRAGMA busy_timeout=8000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
       this.db.exec(`
       CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
-      CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, mtime REAL, size INTEGER, hash TEXT, lang TEXT);
+      CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, mtime REAL, size INTEGER, hash TEXT, lang TEXT, truncated INTEGER);
       CREATE TABLE IF NOT EXISTS chunks(id INTEGER PRIMARY KEY, path TEXT NOT NULL, start INTEGER, end_ INTEGER, lang TEXT, text TEXT, h TEXT, emb BLOB);
       CREATE INDEX IF NOT EXISTS chunks_path ON chunks(path);
       CREATE INDEX IF NOT EXISTS chunks_pending ON chunks(id) WHERE emb IS NULL;
@@ -83,7 +86,11 @@ export class RagStore {
     `);
       const v = this.getMeta("schema");
       if (v && v !== SCHEMA_VERSION) throw new Error(`unsupported RAG index schema version: ${v}`);
-      this.setMeta("schema", SCHEMA_VERSION);
+      this.tx(() => {
+        const columns = this.db.prepare("PRAGMA table_info(files)").all() as { name: string }[];
+        if (!columns.some(c => c.name === "truncated")) this.db.exec("ALTER TABLE files ADD COLUMN truncated INTEGER");
+        this.setMeta("schema", SCHEMA_VERSION);
+      });
     } catch (error) {
       this.close();
       throw error;
@@ -104,7 +111,7 @@ export class RagStore {
         }
         this.db.exec(`
           DELETE FROM fts; DELETE FROM chunks; DELETE FROM files; DELETE FROM meta;
-          INSERT INTO files(path,mtime,size,hash,lang) SELECT path,mtime,size,hash,lang FROM rag_replacement.files;
+          INSERT INTO files(path,mtime,size,hash,lang,truncated) SELECT path,mtime,size,hash,lang,truncated FROM rag_replacement.files;
           INSERT INTO chunks(id,path,start,end_,lang,text,h,emb) SELECT id,path,start,end_,lang,text,h,emb FROM rag_replacement.chunks;
           INSERT INTO fts(rowid,body,path) SELECT rowid,body,path FROM rag_replacement.fts;
           INSERT INTO meta(key,value) SELECT key,value FROM rag_replacement.meta;
@@ -157,7 +164,7 @@ export class RagStore {
 
   files(): Map<string, FileRow> {
     const m = new Map<string, FileRow>();
-    for (const r of this.db.prepare("SELECT path,mtime,size,hash,lang FROM files").all() as any[]) m.set(r.path, { path: r.path, mtimeMs: r.mtime, size: r.size, hash: r.hash, lang: r.lang });
+    for (const r of this.db.prepare("SELECT path,mtime,size,hash,lang,truncated FROM files").all() as any[]) m.set(r.path, { path: r.path, mtimeMs: r.mtime, size: r.size, hash: r.hash, lang: r.lang, truncated: r.truncated === null ? undefined : !!r.truncated });
     return m;
   }
 
@@ -184,8 +191,8 @@ export class RagStore {
   }
 
   private upsertFile(f: FileRow) {
-    this.db.prepare("INSERT INTO files(path,mtime,size,hash,lang) VALUES(?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET mtime=excluded.mtime,size=excluded.size,hash=excluded.hash,lang=excluded.lang")
-      .run(f.path, f.mtimeMs, f.size, f.hash, f.lang);
+    this.db.prepare("INSERT INTO files(path,mtime,size,hash,lang,truncated) VALUES(?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET mtime=excluded.mtime,size=excluded.size,hash=excluded.hash,lang=excluded.lang,truncated=excluded.truncated")
+      .run(f.path, f.mtimeMs, f.size, f.hash, f.lang, f.truncated === undefined ? null : Number(f.truncated));
   }
   touchFile(f: FileRow) { this.upsertFile(f); }
 
@@ -212,10 +219,10 @@ export class RagStore {
 
   stats(): Stats {
     const c = this.db.prepare("SELECT COUNT(*) n, SUM(emb IS NOT NULL) e FROM chunks").get() as any;
-    const f = this.db.prepare("SELECT COUNT(*) n FROM files").get() as any;
+    const f = this.db.prepare("SELECT COUNT(*) n, SUM(truncated=1) partial, SUM(truncated IS NULL) unmeasured FROM files").get() as any;
     const sp = this.getMeta("space");
     return {
-      files: f.n, chunks: c.n, embedded: c.e ?? 0,
+      files: f.n, chunks: c.n, embedded: c.e ?? 0, partialFiles: f.partial ?? 0, unmeasuredFiles: f.unmeasured ?? 0,
       model: sp ? sp.split("|")[0]! : null, dim: sp ? Number(sp.split("|")[1]) : null,
       updatedAt: this.getMeta("updated") ? Number(this.getMeta("updated")) : null,
     };
@@ -232,27 +239,33 @@ export class RagStore {
   }
 
   /** BM25 keyword search. Returns chunk ids best-first (bm25 is lower = better, so order by it ascending). */
-  keyword(match: string, limit: number, lang?: string, accept?: (path: string) => boolean): { id: number; path: string }[] {
-    const sql = lang
-      ? "SELECT f.rowid id, f.path path FROM fts f JOIN chunks c ON c.id=f.rowid WHERE fts MATCH ? AND c.lang=? ORDER BY bm25(fts,1.0,2.5), f.rowid LIMIT ?"
-      : "SELECT rowid id, path FROM fts WHERE fts MATCH ? ORDER BY bm25(fts,1.0,2.5), rowid LIMIT ?";
-    const rows = this.db.prepare(sql).iterate(...(lang ? [match, lang] : [match]), accept ? -1 : limit);
+  keyword(match: string, limit: number, lang?: string, accept?: (path: string) => boolean, novel?: Novel): { id: number; path: string }[] {
+    const scan = !!novel || !!accept;
+    const sql = `SELECT f.rowid id, f.path path, c.start, c.end_ FROM fts f JOIN chunks c ON c.id=f.rowid
+      WHERE fts MATCH ? ${lang ? "AND c.lang=?" : ""} ORDER BY bm25(fts,1.0,2.5), f.rowid LIMIT ?`;
+    const rows = this.db.prepare(sql).iterate(...(lang ? [match, lang] : [match]), scan ? -1 : limit);
     const hits: { id: number; path: string }[] = [];
+    const extra: { id: number; path: string }[] = [];
+    const ids = new Set<number>();
+    let examined = 0;
     for (const row of rows) {
-      const hit = row as { id: number; path: string };
-      if (accept && !accept(hit.path)) continue;
-      hits.push(hit);
-      if (hits.length >= limit) break;
+      const { id, path, start, end_ } = row as { id: number; path: string; start: number; end_: number };
+      if (accept && !accept(path)) continue;
+      if (novel && ++examined > Math.max(limit, MAX_NOVEL_KEYWORD_SCAN)) break;
+      if (hits.length < limit) { hits.push({ id, path }); ids.add(id); }
+      if (novel && extra.length < limit && novel(path, start, end_)) extra.push({ id, path });
+      if (hits.length >= limit && (!novel || extra.length >= limit)) break;
     }
-    return hits;
+    return [...hits, ...extra.filter(hit => !ids.has(hit.id))];
   }
 
   /** Brute-force cosine (vectors are unit length, so dot product) with a bounded heap. */
-  vector(q: Float32Array, limit: number, accept?: (path: string, lang: string) => boolean): { id: number; score: number }[] {
+  vector(q: Float32Array, limit: number, accept?: (path: string, lang: string) => boolean, novel?: Novel): { id: number; score: number }[] {
     const heap = new TopK<number>(limit);
+    const extra = novel ? new TopK<number>(limit) : undefined;
     const scratch = new Uint8Array(q.length * 4);
     const view = new Float32Array(scratch.buffer);
-    for (const r of this.db.prepare("SELECT id,path,lang,emb FROM chunks WHERE emb IS NOT NULL").iterate() as Iterable<any>) {
+    for (const r of this.db.prepare("SELECT id,path,start,end_,lang,emb FROM chunks WHERE emb IS NOT NULL").iterate() as Iterable<any>) {
       if (accept && !accept(r.path, r.lang)) continue;
       const b = r.emb as Uint8Array;
       if (b.byteLength !== scratch.byteLength) continue;
@@ -260,7 +273,10 @@ export class RagStore {
       let d = 0;
       for (let i = 0; i < q.length; i++) d += q[i]! * view[i]!;
       if (d > heap.min) heap.push(d, r.id);
+      if (extra && d > extra.min && novel!(r.path, r.start, r.end_)) extra.push(d, r.id);
     }
-    return heap.sorted().map((x) => ({ id: x.v, score: x.s }));
+    const overall = heap.sorted();
+    const ids = new Set(overall.map(x => x.v));
+    return [...overall, ...(extra?.sorted().filter(x => !ids.has(x.v)) ?? [])].map(x => ({ id: x.v, score: x.s }));
   }
 }

@@ -3,12 +3,21 @@ import { readdir, readFile, lstat, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { realpathSync } from "node:fs";
 import { redactSecrets } from "@coatcard/core";
-import { chunkText } from "./chunk.js";
+import { chunkCoverage } from "./chunk.js";
 import { EmbedUnavailableError, LEGACY_INDEX_NOTICE, prepareEmbedder, spaceId, validVector, type Embedder } from "./embed.js";
 import { IGNORED_DIRS, IgnoreStack, MAX_DATA_BYTES, MAX_FILE_BYTES, builtinIgnoredFile, isDataLanguage, languageOf } from "./ignore.js";
 import { RagStore, type NewChunk } from "./store.js";
 
-export interface Progress { phase: "scan" | "embed" | "done"; filesDone: number; filesTotal: number; chunks: number; embedded: number }
+export interface Progress {
+  phase: "scan" | "embed" | "done";
+  filesDone: number;
+  filesTotal: number;
+  chunks: number;
+  /** Total stored coverage, including unchanged vectors. */
+  embedded: number;
+  /** Vectors written by this run only. */
+  embeddedThisRun?: number;
+}
 
 export interface IndexOptions {
   signal?: AbortSignal;
@@ -31,6 +40,8 @@ export interface IndexResult {
   chunks: number;
   embedded: number;
   pending: number;
+  partialFiles?: number;
+  unmeasuredFiles?: number;
   /** Set when embedding stopped early (search degrades to keyword-only for the pending chunks). */
   embedError?: string;
   /** App-authored, user-facing diagnostic. */
@@ -136,7 +147,7 @@ async function indexWithMigration(cwd: string, store: RagStore, embedder: Embedd
   const t0 = Date.now();
   const unchanged = (message: string, notice = message): IndexResult => ({
     filesTotal: initial.files, filesChanged: 0, filesRemoved: 0, chunks: initial.chunks, embedded: 0,
-    pending: initial.chunks, embedError: message, embedNotice: notice || undefined, cancelled: !!o.signal?.aborted, ms: Date.now() - t0,
+    pending: initial.chunks - initial.embedded, partialFiles: initial.partialFiles, unmeasuredFiles: initial.unmeasuredFiles, embedError: message, embedNotice: notice || undefined, cancelled: !!o.signal?.aborted, ms: Date.now() - t0,
   });
   let backend: Embedder;
   try {
@@ -160,6 +171,7 @@ async function indexWithMigration(cwd: string, store: RagStore, embedder: Embedd
   try {
     const next = await indexWorkspace(cwd, staged, backend, o);
     if (next.cancelled || next.refused || next.embedError || next.indexError || next.pending || staged.getMeta("space") !== target) {
+      if (next.refused) return { ...unchanged(next.refused), embedError: undefined, embedNotice: undefined, refused: next.refused };
       return unchanged(next.embedError ?? next.indexError ?? next.refused ?? "Replacement index was not fully built.", next.embedNotice ?? "Replacement was not fully built; the existing index was preserved.");
     }
     o.signal?.throwIfAborted();
@@ -180,8 +192,11 @@ async function indexWithMigration(cwd: string, store: RagStore, embedder: Embedd
 async function indexWorkspace(cwd: string, store: RagStore, embedder: Embedder | null, o: IndexOptions, preserveUnchangedVectors = false): Promise<IndexResult> {
   const t0 = Date.now();
   const { signal } = o;
-  const prog = (phase: Progress["phase"], filesDone: number, filesTotal: number, embedded: number) =>
-    o.onProgress?.({ phase, filesDone, filesTotal, chunks: store.stats().chunks, embedded });
+  const prog = (phase: Progress["phase"], filesDone: number, filesTotal: number, embeddedThisRun: number) => {
+    if (!o.onProgress) return;
+    const stored = store.stats();
+    o.onProgress({ phase, filesDone, filesTotal, chunks: stored.chunks, embedded: stored.embedded, embeddedThisRun });
+  };
 
   const scope = scopePaths(o.roots);
   const known = store.files();
@@ -191,12 +206,12 @@ async function indexWorkspace(cwd: string, store: RagStore, embedder: Embedder |
   let tooMany = false;
   for await (const c of walk(cwd, signal, o.roots)) {
     cands.push(c);
-    if (cands.length > maxFiles && !o.allowLarge && !o.full) { tooMany = true; break; }
+    if (cands.length > maxFiles && !o.allowLarge) { tooMany = true; break; }
   }
   if (tooMany) {
     const st0 = store.stats();
     return { filesTotal: st0.files, filesChanged: 0, filesRemoved: 0, chunks: st0.chunks, embedded: 0, pending: st0.chunks - st0.embedded, cancelled: false, ms: Date.now() - t0,
-      refused: `workspace has more than ${maxFiles} indexable files; this looks like a directory that is too broad. Open a project folder instead, or call reindex with full=true to force it.` };
+      refused: `workspace has more than ${maxFiles} indexable files; this looks like a directory that is too broad. Open a narrower project folder or select narrower roots. A full rebuild does not increase this limit.` };
   }
   let changed = 0, done = 0;
   if (!signal?.aborted) {
@@ -218,13 +233,14 @@ async function indexWorkspace(cwd: string, store: RagStore, embedder: Embedder |
       const hash = sha(buf);
       const row = { path: c.rel, mtimeMs: c.mtimeMs, size: buf.length, hash, lang: c.lang };
       if ((!o.full || preserveUnchangedVectors) && prev?.hash === hash && prev.lang === c.lang) {
-        if (prev.mtimeMs !== row.mtimeMs || prev.size !== row.size) store.touchFile(row);
+        if (prev.mtimeMs !== row.mtimeMs || prev.size !== row.size) store.touchFile({ ...row, truncated: prev.truncated });
       } else {
         const text = buf.length && buf.length <= (isDataLanguage(c.lang) ? MAX_DATA_BYTES : MAX_FILE_BYTES) ? decodeText(buf) : null;
         if (text === null) seen.delete(c.rel);
         else {
-          const chunks: NewChunk[] = chunkText(redactSecrets(text)).map((k) => ({ ...k, hash: sha(k.text) }));
-          store.replaceFile(row, chunks, !!embedder && !o.full && !!prev);
+          const coverage = chunkCoverage(redactSecrets(text));
+          const chunks: NewChunk[] = coverage.chunks.map((k) => ({ ...k, hash: sha(k.text) }));
+          store.replaceFile({ ...row, truncated: coverage.truncated }, chunks, !!embedder && !o.full && !!prev);
           changed++;
         }
       }
@@ -310,7 +326,7 @@ async function indexWorkspace(cwd: string, store: RagStore, embedder: Embedder |
   prog("done", done, cands.length, embedded);
   return {
     filesTotal: st.files, filesChanged: changed, filesRemoved: removed, chunks: st.chunks, embedded,
-    pending: st.chunks - st.embedded, embedError, embedNotice, cancelled: !!signal?.aborted, ms: Date.now() - t0,
+    pending: st.chunks - st.embedded, partialFiles: st.partialFiles, unmeasuredFiles: st.unmeasuredFiles, embedError, embedNotice, cancelled: !!signal?.aborted, ms: Date.now() - t0,
   };
 }
 

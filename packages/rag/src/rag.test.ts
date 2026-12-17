@@ -40,6 +40,127 @@ const gate = () => {
   return { promise, resolve: release };
 };
 
+describe("approved retrieval quality fixes", () => {
+  it("keeps the file cap independent of full rebuild, including staged replacement", async () => {
+    w("a.ts", "first");
+    w("b.ts", "second");
+    const first = await idx(null, { full: true, maxFiles: 1 });
+    expect(first.r).toMatchObject({ refused: expect.stringContaining("does not increase"), filesTotal: 0 });
+    const embedder = fake();
+    await expect(idx(embedder, { full: true, maxFiles: 1, allowLarge: true })).resolves.toMatchObject({ r: { filesTotal: 2, pending: 0 } });
+    const saved = first.ws.store.stats();
+    const refused = (await idx(embedder, { full: true, maxFiles: 1 })).r;
+    expect(refused).toMatchObject({ refused: expect.stringContaining("does not increase"), filesTotal: 2, pending: 0 });
+    expect(first.ws.store.stats()).toEqual(saved);
+  });
+
+  it("keeps retained embedded coverage distinct from work completed and pending", async () => {
+    w("a.ts", "already covered");
+    const { ws } = await idx(fake());
+    const retained = (await idx(fake({ fail: () => true }), { full: true })).r;
+    expect(retained).toMatchObject({ chunks: 1, embedded: 0, pending: 0, embedError: expect.any(String) });
+    expect(ws.store.stats().embedded).toBe(1);
+    const progress: { phase: string; embedded: number; embeddedThisRun?: number }[] = [];
+    const lexical = (await idx(null, { onProgress: (p: typeof progress[number]) => progress.push(p) })).r;
+    expect(lexical).toMatchObject({ pending: 0, embedded: 0 });
+    expect(progress.at(-1)).toMatchObject({ phase: "done", embedded: 1, embeddedThisRun: 0 });
+  });
+
+  it("persists a real chunk-cap tail omission across reopen and clears it when the file shrinks", async () => {
+    const capped = Array.from({ length: 410 }, (_, i) => `export const value${i} = "${"a".repeat(430)}";`).join("\n");
+    w("large.ts", capped + '\nexport const sentinelTail = "uniqueTailMarker";');
+    const { ws, r } = await idx(null);
+    expect(r).toMatchObject({ chunks: 400, partialFiles: 1, unmeasuredFiles: 0 });
+    expect((await hybridSearch(ws.store, null, { query: "uniqueTailMarker" })).hits).toEqual([]);
+    await closeWorkspaces(dir);
+    const next = getWorkspace(dir);
+    expect(next.store.stats()).toMatchObject({ partialFiles: 1, unmeasuredFiles: 0 });
+    const status = ragTools({ enabled: () => true, embedderFactory: () => null }).find(t => t.name === "index_status")!;
+    expect(await status.run({}, { cwd: dir })).toContain("1 files with omitted tails");
+    w("large.ts", 'export const sentinelTail = "uniqueTailMarker";');
+    expect((await idx(null)).r.partialFiles).toBe(0);
+    expect((await hybridSearch(next.store, null, { query: "uniqueTailMarker" })).hits[0]?.path).toBe("large.ts");
+  });
+
+  it("loads older index coverage as unknown without altering stored content", async () => {
+    w("old.ts", "preservedWord");
+    const { ws } = await idx(null);
+    ws.store.db.exec("ALTER TABLE files DROP COLUMN truncated");
+    await closeWorkspaces(dir);
+    const next = getWorkspace(dir);
+    expect(next.store.stats()).toMatchObject({ files: 1, partialFiles: 0, unmeasuredFiles: 1 });
+    expect((await hybridSearch(next.store, null, { query: "preservedWord" })).hits[0]?.path).toBe("old.ts");
+  });
+
+  it("returns distinct non-overlapping pieces from different parts of one long line", async () => {
+    w("long.ts", "needle firstpiece " + "x".repeat(1382) + "needle secondpiece " + "z".repeat(1381));
+    const { ws } = await idx(null);
+    const out = await hybridSearch(ws.store, null, { query: "needle", k: 3 });
+    expect(out.hits).toHaveLength(2);
+    expect(out.hits.map(h => [h.startLine, h.endLine])).toEqual([[1, 1], [1, 1]]);
+    expect(out.hits.map(h => h.snippet).join(" ")).toContain("firstpiece");
+    expect(out.hits.map(h => h.snippet).join(" ")).toContain("secondpiece");
+  });
+
+  it("ranks an unseen match beyond the first sixty at both keyword and vector stages", async () => {
+    for (let i = 0; i < 70; i++) w(`seen/${String(i).padStart(3, "0")}.ts`, "needle");
+    w("unseen/last.ts", "needle");
+    const embedder = fake();
+    const { ws } = await idx(embedder);
+    const seen = (p: string) => p.startsWith("seen/");
+    const keyword = await hybridSearch(ws.store, null, { query: "needle", k: 1, seen });
+    expect(keyword.hits[0]).toMatchObject({ path: "unseen/last.ts", via: "keyword" });
+    const vector = await hybridSearch(ws.store, embedder, { query: "needle", k: 1, seen });
+    expect(vector.hits[0]).toMatchObject({ path: "unseen/last.ts", via: "both" });
+  });
+
+  it("labels filtered results keyword-only when no vector can contribute", async () => {
+    w("embedded/a.ts", "needle");
+    const e = fake();
+    await idx(e);
+    w("lexical/a.md", "needle");
+    const { ws } = await idx(null);
+    const out = await hybridSearch(ws.store, e, { query: "needle", pathGlob: "lexical/**" });
+    expect(out).toMatchObject({ mode: "keyword", note: expect.stringContaining("no eligible semantic candidates"), hits: [{ path: "lexical/a.md", via: "keyword" }] });
+  });
+
+  it("rejects new acquisition while indexing drains, then opens a fresh workspace", async () => {
+    w("a.ts", "needle");
+    const entered = gate(), release = gate();
+    const base = fake();
+    const slow = { ...base, async embed(...args: Parameters<Embedder["embed"]>) { entered.resolve(); await release.promise; return base.embed(...args); } };
+    const ws = getWorkspace(dir);
+    const running = startIndex(ws, slow);
+    await entered.promise;
+    const closing = closeWorkspaces(dir);
+    try {
+      expect(() => getWorkspace(dir)).toThrow("index is closing");
+      await expect(startIndex(ws, slow)).resolves.toMatchObject({ cancelled: true, refused: expect.stringContaining("closing") });
+    } finally { release.resolve(); await Promise.all([closing, running]); }
+    const fresh = getWorkspace(dir);
+    expect(fresh).not.toBe(ws);
+    expect(fresh.store.stats()).toMatchObject({ files: 1 });
+  });
+
+  it("joins only a compatible owner job, and refuses an incompatible full request truthfully", async () => {
+    w("src/a.ts", "inside");
+    w("outside.ts", "outside");
+    const ws = getWorkspace(dir);
+    const first = startIndex(ws, null, { roots: ["src"] });
+    expect(startIndex(ws, null, { roots: ["src"] })).toBe(first);
+    const observer = autoIndex(dir, { embedder: null, roots: ["src"] });
+    const declined = autoIndex(dir, { embedder: null, full: true });
+    expect(observer.done).toBe(first);
+    observer.stop();
+    declined.stop();
+    await expect(declined.done).resolves.toMatchObject({ refused: expect.stringContaining("different index request") });
+    expect(declined.status().running).toBe(false);
+    await expect(first).resolves.toMatchObject({ cancelled: false });
+    expect([...ws.store.files().keys()]).toEqual(["src/a.ts"]);
+    await expect(startIndex(ws, null, { full: true })).resolves.toMatchObject({ filesTotal: 2 });
+  });
+});
+
 describe("index and search regressions", () => {
   it("scopes file and directory roots through the normal ignore walk and cleans only that scope", async () => {
     w("src/a.ts", "export const alpha = 1;");
@@ -180,7 +301,7 @@ describe("index and search regressions", () => {
     expect(queryFailure).toContain("semantic search unavailable; keyword-only");
     expect(queryFailure).not.toContain("external-instruction");
     expect(queryFailure.match(/<\/untrusted_codebase>/g)).toHaveLength(1);
-    expect(await reindex!.run({ full: true }, ctx)).toContain("embeddings incomplete");
+    expect(await reindex!.run({ full: true }, ctx)).toContain("0 stored chunks without embeddings");
     expect(await status!.run({}, ctx)).toContain("the existing index was preserved");
     expect(await status!.run({}, ctx)).not.toContain(marker);
   });
