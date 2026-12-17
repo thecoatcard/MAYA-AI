@@ -10,9 +10,10 @@ import { SHORTCUT_GROUPS } from "./shortcuts.js";
 
 describe("settings sections", () => {
   it("lists every section once, starting with General", () => {
-    expect(SETTINGS_SECTION_IDS).toEqual(["general", "appearance", "connections", "files", "agents", "data", "privacy", "shortcuts", "updates", "about"]);
+    expect(SETTINGS_SECTION_IDS).toEqual(["general", "appearance", "voice", "connections", "files", "agents", "data", "privacy", "shortcuts", "updates", "about"]);
     expect(new Set(SETTINGS_SECTION_IDS).size).toBe(SETTINGS_SECTIONS.length);
     expect(DEFAULT_SETTINGS_SECTION).toBe("general");
+    expect(sectionLabel("voice")).toBe("Live Voice");
     expect(sectionLabel("files")).toBe("Files and working folder");
   });
   it("unknown ids fall back to the default", () => {

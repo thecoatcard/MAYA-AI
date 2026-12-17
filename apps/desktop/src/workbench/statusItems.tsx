@@ -6,7 +6,7 @@ import { useContextMenu } from "../components/ContextMenu.js";
 import { ConfirmDialog } from "../components/ConfirmDialog.js";
 import { StatusPopover } from "../components/StatusPopover.js";
 import { CountUp } from "../components/Motion.js";
-import { AlertIcon, CheckCircleIcon, CheckIcon, FolderIcon, InfoIcon, MicIcon, MicOffIcon, MoonIcon, PlugIcon, ShieldAlertIcon, SpinnerIcon, SunIcon, TasksIcon, TrashIcon, XCircleIcon } from "../components/Icons.js";
+import { AlertIcon, CheckCircleIcon, CheckIcon, FolderIcon, GearIcon, InfoIcon, MicIcon, MicOffIcon, MoonIcon, PlugIcon, ShieldAlertIcon, SpinnerIcon, SunIcon, TasksIcon, TrashIcon, XCircleIcon } from "../components/Icons.js";
 import { PanelBottomIcon, PanelRightIcon, SidebarIcon } from "./icons.js";
 import { ALLOW_ALL_POINTS, MODES, modeInfo, type Mode } from "../lib/modes.js";
 import { runningCount } from "../lib/tasks.js";
@@ -168,6 +168,7 @@ export function ModelItem() {
 
 export function VoiceItem() {
   const { voice } = useApp();
+  const wb = useWorkbench();
   const lvl = useRef<HTMLSpanElement>(null);
   const active = voice.voiceOn;
   const connecting = voice.status === "connecting";
@@ -178,11 +179,16 @@ export function VoiceItem() {
   const state = connecting ? "Connecting voice" : !active ? "Voice off" : voice.muted ? "Microphone muted" : voice.talking ? "Listening" : "Voice on";
   const action = connecting ? "Cancel the voice connection" : !active ? "Start voice" : voice.muted ? "Unmute the microphone" : "Mute the microphone";
   return (
+    <>
     <SbButton label={`${state}. ${action}`} tip={`${state}\n${action}`}
       aria-pressed={active && !connecting ? voice.muted : undefined} tone={connecting || (active && voice.muted) ? "warn" : active ? "ok" : "dim"} onClick={() => (active && !connecting ? voice.toggleMute() : void voice.toggleVoice())}>
       {active && voice.muted ? <MicOffIcon size={14} /> : <MicIcon size={14} />}
       {active && !connecting && !voice.muted ? <span className="sb-level" aria-hidden="true"><i ref={lvl} /></span> : <span className="sb-text sb-opt">{connecting ? "Connecting" : active ? "Muted" : "Voice off"}</span>}
     </SbButton>
+    <SbButton label="Open Live Voice setup" tone="dim" onClick={() => openSettingsSection(wb, "voice")}>
+      <GearIcon size={13} />
+    </SbButton>
+    </>
   );
 }
 

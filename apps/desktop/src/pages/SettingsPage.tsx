@@ -7,11 +7,11 @@ import { Select } from "../ui/index.js";
 import { UpdatesSection } from "./settings/UpdatesSection.js";
 import { GeneralSection } from "./settings/GeneralSection.js";
 import { AppearanceSection } from "./settings/AppearanceSection.js";
-import { ConnectionsSection, type ModelDraft } from "./settings/ConnectionsSection.js";
+import { ConnectionsSection, LiveVoiceSection, type ModelDraft } from "./settings/ConnectionsSection.js";
 import { AboutSection, AgentsSection, DataSection, FilesSection, PrivacySection, ShortcutsSection } from "./settings/OtherSections.js";
 
 const BODY: Record<SettingsSectionId, () => React.ReactNode> = {
-  general: () => <GeneralSection />, appearance: () => <AppearanceSection />, connections: () => <ConnectionsSection />, files: () => <FilesSection />,
+  general: () => <GeneralSection />, appearance: () => <AppearanceSection />, voice: () => <LiveVoiceSection />, connections: () => <ConnectionsSection />, files: () => <FilesSection />,
   agents: () => <AgentsSection />, data: () => <DataSection />, privacy: () => <PrivacySection />, shortcuts: () => <ShortcutsSection />, updates: () => <UpdatesSection />, about: () => <AboutSection />,
 };
 

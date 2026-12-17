@@ -7,6 +7,7 @@
 export const SETTINGS_SECTIONS = [
   { id: "general", label: "General", blurb: "Startup, notifications and motion." },
   { id: "appearance", label: "Appearance", blurb: "Theme and layout." },
+  { id: "voice", label: "Live Voice", blurb: "Check availability and enable voice on this device." },
   { id: "connections", label: "Plugin Marketplace", blurb: "Discover, connect, and manage apps powered by Composio." },
   { id: "files", label: "Files and working folder", blurb: "The folder the assistant works in." },
   { id: "agents", label: "Agents and permissions", blurb: "Default permission mode and extensions." },

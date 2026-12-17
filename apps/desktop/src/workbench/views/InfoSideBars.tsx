@@ -61,7 +61,7 @@ export function ActivitySideBar() {
 /* ---------------- Settings: the section list ---------------- */
 
 const SECTION_ICON: Record<SettingsSectionId, React.ReactNode> = {
-  general: <GearIcon size={14} />, appearance: <SunIcon size={14} />, connections: <PlugIcon size={14} />, files: <FolderIcon size={14} />, agents: <PuzzleIcon size={14} />,
+  general: <GearIcon size={14} />, appearance: <SunIcon size={14} />, voice: <MicIcon size={14} />, connections: <PlugIcon size={14} />, files: <FolderIcon size={14} />, agents: <PuzzleIcon size={14} />,
   data: <BrainIcon size={14} />, privacy: <LockIcon size={14} />, shortcuts: <ListIcon size={14} />, updates: <InfoIcon size={14} />, about: <InfoIcon size={14} />,
 };
 export const settingsSectionItems = (): SectionItem[] => SETTINGS_SECTIONS.map((s) => ({ id: s.id, label: s.label, icon: SECTION_ICON[s.id] }));
@@ -72,7 +72,7 @@ export function SettingsSideBar() {
   const { settingsSection } = useIntents();
   const [search, setSearch] = useState("");
   const groups = [
-    { label: "App", ids: ["general", "appearance", "updates", "shortcuts"] },
+    { label: "App", ids: ["general", "appearance", "voice", "updates", "shortcuts"] },
     { label: "Workspace", ids: ["connections", "files", "agents"] },
     { label: "Your data", ids: ["data", "privacy"] },
     { label: "Help", ids: ["about"] },

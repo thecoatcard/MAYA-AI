@@ -113,7 +113,6 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
     const promise = Promise.resolve().then(async () => {
       let connected = false;
       let setupNotice: string | undefined;
-      let offerSettings = false;
       try {
         if (controller.signal.aborted) return false;
         const auth = !tp.mock ? getAuthApi() : null;
@@ -122,7 +121,6 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
           if (controller.signal.aborted) return false;
           if (!prepared.ok) {
             setupNotice = prepared.error;
-            offerSettings = Boolean(prepared.reason);
             throw new Error("Live authorization unavailable");
           }
         }
@@ -143,7 +141,7 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
           stopSession();
           setStatus("unavailable");
           notify.push({ tone: "error", key: "voice-start", text: setupNotice || liveStartNotice(error, connected),
-            ...(offerSettings ? { action: { label: "Open Live Voice setup", run: () => openSettingsSection({ navigate: (page) => layoutStore.setActive(page) }, "connections") } } : {}) });
+            action: { label: "Open Live Voice setup", run: () => openSettingsSection({ navigate: (page) => layoutStore.setActive(page) }, "voice") } });
         }
         return false;
       } finally {

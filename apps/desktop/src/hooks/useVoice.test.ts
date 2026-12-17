@@ -111,5 +111,5 @@ it("offers a Settings action after failed enrollment preflight without attemptin
   expect(options).toMatchObject({text:"Synthetic device setup required.",action:{label:"Open Live Voice setup"}});
   options?.action?.run();
   expect(harness.active).toBe("settings");
-  expect(intents.get().settingsSection).toBe("connections");
+  expect(intents.get().settingsSection).toBe("voice");
 });

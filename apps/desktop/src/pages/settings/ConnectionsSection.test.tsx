@@ -1,10 +1,10 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, expect, it, vi } from "vitest";
-import { ConnectionsSection } from "./ConnectionsSection.js";
+import { ConnectionsSection, LiveVoiceSection } from "./ConnectionsSection.js";
 
 const fixture = vi.hoisted(() => ({
-  slot: 0,
+  slot: 0, bridge: true, list: true,
   state: new Map<number, unknown>(),
   logout: vi.fn(), status: vi.fn(), requestOtp: vi.fn(), verifyOtp: vi.fn(), quota: vi.fn(), sec: vi.fn(), request: vi.fn(), liveStatus: vi.fn(), liveEnroll: vi.fn(), save: vi.fn(),
   refs: new Map<number, {current: unknown}>(), refSlot: 0,
@@ -57,11 +57,11 @@ vi.mock("react/jsx-dev-runtime", async (original) => {
 vi.mock("../../hooks/useTransport.js", () => ({
   useTransport: () => ({request: fixture.request}),
   useEvent: () => {},
-  useRequest: () => ({ data: [{id:"aimagic", name:"AiMagic", configured:true, detail:"a-long-fixture-connection-detail"}], reload: fixture.reload }),
+  useRequest: () => ({ data: fixture.list ? [{id:"aimagic", name:"AiMagic", configured:true, detail:"a-long-fixture-connection-detail"}] : undefined, reload: fixture.reload }),
 }));
 vi.mock("../../lib/auth.js", async (original) => ({
   ...await original<typeof import("../../lib/auth.js")>(),
-  getAuthApi: () => ({ logout: fixture.logout, status: fixture.status, requestOtp: fixture.requestOtp, verifyOtp: fixture.verifyOtp, quota: fixture.quota, liveStatus: fixture.liveStatus, liveEnroll: fixture.liveEnroll, onSessionChanged: (fn: (s: unknown) => void) => { fixture.event = fn; return () => {fixture.event = undefined;}; } }),
+  getAuthApi: () => ({ logout: fixture.logout, status: fixture.status, requestOtp: fixture.requestOtp, verifyOtp: fixture.verifyOtp, quota: fixture.quota, liveStatus: fixture.bridge ? fixture.liveStatus : undefined, liveEnroll: fixture.bridge ? fixture.liveEnroll : undefined, onSessionChanged: (fn: (s: unknown) => void) => { fixture.event = fn; return () => {fixture.event = undefined;}; } }),
 }));
 vi.mock("../../lib/secrets.js", async (original) => ({
   ...await original<typeof import("../../lib/secrets.js")>(),
@@ -69,18 +69,19 @@ vi.mock("../../lib/secrets.js", async (original) => ({
 }));
 vi.mock("./ComposioSection.js", () => ({ ComposioSection: () => null }));
 
-const render = () => {
+const render = (view = ConnectionsSection) => {
   fixture.slot = 0; fixture.refSlot = 0; fixture.effects = []; fixture.nodes = [];
-  return renderToStaticMarkup(createElement(ConnectionsSection));
+  return renderToStaticMarkup(createElement(view));
 };
 
 const signedIn = {authenticated:true, verification:"verified", email:"fixture@example.test", baseUrl:"https://fixture.example.test", quota:null};
 const settle = async () => { for(let i=0;i<8;i++) await Promise.resolve(); };
-const mount = async () => { render(); fixture.effects.forEach(fn => fn()); await settle(); return render(); };
+const mount = async (view = ConnectionsSection) => { render(view); fixture.effects.forEach(fn => fn()); await settle(); return render(view); };
 const node = (fn: (n: {type: unknown; props: any}) => boolean) => fixture.nodes.find(fn)?.props;
 const click = (label: string) => node(n=>n.type==="button" && n.props.children===label).onClick();
 const submit = () => node(n=>n.type==="form" && !n.props["aria-label"]).onSubmit({preventDefault(){}});
 beforeEach(() => {
+  fixture.bridge = true; fixture.list = true;
   fixture.state.clear(); fixture.refs.clear(); fixture.event = undefined; fixture.reload.mockClear(); fixture.click = undefined;
   fixture.status.mockReset().mockResolvedValue({authenticated:false, verification:"signed-out", quota:null});
   fixture.sec.mockReset().mockResolvedValue({available:true, services:{}});
@@ -205,5 +206,35 @@ it("shows the hosted preflight blocker instead of enabling enrollment when the s
   await settle();
   expect(render()).toContain("AiMagic Backend is not allowing Live Voice for this account");
   expect(render()).not.toContain(">Enable Live Voice<");
+  expect(fixture.liveEnroll).not.toHaveBeenCalled();
+});
+
+it("always shows the standalone setup status even without Marketplace or connection-list data", async () => {
+  fixture.list = false;
+  let release!: (value: unknown) => void;
+  fixture.status.mockReturnValueOnce(new Promise(resolve=>{release=resolve;}));
+  expect(render(LiveVoiceSection)).toContain("Checking your AiMagic sign-in before checking Live Voice.");
+  fixture.effects.forEach(fn=>fn());
+  release({authenticated:false,verification:"signed-out",quota:null}); await settle();
+  const signedOut = render(LiveVoiceSection);
+  expect(signedOut).toContain("Sign in to AiMagic before enabling Live Voice");
+  expect(signedOut).not.toContain(">Enable Live Voice<");
+  expect(fixture.liveEnroll).not.toHaveBeenCalled();
+});
+
+it("explains a missing native bridge, rather than omitting the setting", async () => {
+  fixture.bridge=false; fixture.list=false;
+  fixture.status.mockResolvedValue(signedIn);
+  expect(await mount(LiveVoiceSection)).toContain("requires the Coatcard desktop app with its native voice bridge");
+  expect(fixture.liveEnroll).not.toHaveBeenCalled();
+});
+
+it("keeps setup visible without allowing enrollment after an offline session check", async () => {
+  fixture.list=false;
+  fixture.status.mockRejectedValue(new Error("offline fixture"));
+  const markup=await mount(LiveVoiceSection);
+  expect(markup).toContain("Your AiMagic session could not be verified");
+  expect(markup).toContain("Retry session status");
+  expect(markup).not.toContain(">Enable Live Voice<");
   expect(fixture.liveEnroll).not.toHaveBeenCalled();
 });

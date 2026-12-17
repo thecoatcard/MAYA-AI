@@ -24,7 +24,7 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
     let alive = true;
     const request = ++authGeneration.current;
     void auth.status().then((s) => { if (alive && request === authGeneration.current) setSession(s); }).catch(() => {
-      if (alive && request === authGeneration.current) setSession({ authenticated: false, email: null, role: null, plan: null, baseUrl: "https://aimagicbackend.onrender.com", quota: null });
+      if (alive && request === authGeneration.current) setSession({ authenticated: false, verification: "unverified", email: null, role: null, plan: null, baseUrl: "https://aimagicbackend.onrender.com", quota: null });
     });
     const off = auth.onSessionChanged((s) => {
       if (!alive) return;
@@ -65,6 +65,7 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
     const label = pending ? (session.authenticated ? "Account verified and saved. Local integration sync is pending." : session.verification === "signed-out" ? "Signed out on this device. Local integration sync is pending." : "Local integration sync is pending.") : "Saved sign-in could not be verified. Check your connection and retry.";
     return <main role="status" style={{ display: "grid", placeContent: "center", gap: 12, height: "100vh" }}>
       <p>{label}</p>
+      <p className="muted small">Resolve the connection to open Settings → Live Voice. No device setup can run until sign-in is verified.</p>
       {error && <p role="alert">{error}</p>}
       <button type="button" disabled={busy} onClick={() => {
         setBusy(true);
@@ -172,7 +173,7 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
           <form onSubmit={(e) => void sendOtp(e)} noValidate>
             <h1 style={{ margin: "0 0 6px", fontSize: 21, fontWeight: 600 }}>Sign in to AiMagic</h1>
             <p style={{ margin: "0 0 20px", fontSize: 13, opacity: 0.72, lineHeight: 1.5 }}>
-              Sign in with your email to use AI models, voice, and embeddings with your AiMagic quota.
+              Sign in with your email to use AI models and embeddings. After signing in, open Settings → Live Voice to check and enable voice on this device.
             </p>
             <label htmlFor="cc-auth-email" style={{ display: "block", fontSize: 12.5, fontWeight: 500, marginBottom: 6 }}>Email</label>
             <input
