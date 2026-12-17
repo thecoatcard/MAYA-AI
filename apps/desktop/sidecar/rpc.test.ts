@@ -95,6 +95,21 @@ describe("Rpc", () => {
     await s.rpc.handle({ method: "voice.stop" });
     expect(s.voice.close).toHaveBeenCalled();
   });
+  it("LIVE-10 returns a truthful end receipt, including unsupported older sessions", async () => {
+    const s = setup();
+    const end = () => s.rpc.handle({ method: "voice.audioEnd" }).then(reply => reply.result);
+    expect(await end()).toEqual({ ok: false, code: "not_sent" });
+    await s.rpc.handle({ method: "voice.start" });
+    expect(await end()).toEqual({ ok: false, code: "unsupported" });
+    s.voice.endAudio.mockReturnValueOnce({ ok: true, state: "no_audio" })
+      .mockReturnValueOnce({ ok: true, state: "queued" })
+      .mockReturnValueOnce({ ok: false, code: "delivery_unknown" });
+    expect(await end()).toEqual({ ok: true, state: "no_audio" });
+    expect(await end()).toEqual({ ok: true, state: "queued" });
+    expect(await end()).toEqual({ ok: false, code: "delivery_unknown" });
+    await s.rpc.handle({ method: "voice.stop" });
+  });
+
   it("LIVE-01/02 scopes the drain advisory and chooses graceful stop only on explicit intent", async () => {
     const s = setup();
     const graceful = vi.fn();

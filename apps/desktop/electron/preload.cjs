@@ -52,6 +52,7 @@ contextBridge.exposeInMainWorld("coatcard", {
   /** AiMagic OTP login, logout, session status & live quota tracking (tokens stay in safeStorage). */
   auth: {
     status: () => ipcRenderer.invoke("auth_status"),
+    checkBackendCompatibility: () => ipcRenderer.invoke("auth_check_backend_compatibility"),
     requestOtp: (req) => ipcRenderer.invoke("auth_request_otp", req),
     verifyOtp: (req) => ipcRenderer.invoke("auth_verify_otp", req),
     logout: () => ipcRenderer.invoke("auth_logout"),

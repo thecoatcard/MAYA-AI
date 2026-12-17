@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { assertProviderCalls, isMalformedFunctionCall, redactError, registerSecret, supportRequestId, type GenerateRequest, type Message, type ModelProvider, type StreamDelta } from "@coatcard/core";
-import { AiMagicError, aimagicModel, gatewayFetch, isAiMagicInputRejection, normalizeBaseUrl } from "./aimagic.js";
+import { AiMagicError, aimagicModel, gatewayFetch, isAiMagicInputRejection, normalizeBaseUrl, receivedAiMagicModel } from "./aimagic.js";
 
 export interface Slot {
   /** Display id, e.g. "gemini-2.5-pro#2" (never contains the key). */
@@ -255,6 +255,11 @@ function createFallbackPool(slots: Slot[], o: PoolOptions, gatewayAccount: boole
   const readyAt = (s: Slot) => (deadKeys.has(s.keyId) ? Infinity : Math.max(slotUntil.get(s.id) ?? 0, modelUntil.get(s.model) ?? 0));
 
   const record = (model: string, total: number, ttft?: number) => {
+    if (!lat.has(model) && lat.size >= 128) {
+      // Unconfigured fallback names are useful for stats, but cannot grow the pool indefinitely.
+      const oldest = lat.keys().next().value;
+      if (oldest !== undefined) lat.delete(oldest);
+    }
     const l = lat.get(model) ?? lat.set(model, { recent: [], n: 0 }).get(model)!;
     l.total = ewma(l.total, total);
     if (ttft !== undefined) { l.ttft = ewma(l.ttft, ttft); l.recent.push(ttft); if (l.recent.length > WINDOW) l.recent.shift(); }
@@ -430,7 +435,7 @@ function createFallbackPool(slots: Slot[], o: PoolOptions, gatewayAccount: boole
           if (r.ok) {
             claim(a); // non-streaming (or silent) replies win on completion
             if (winner !== a) continue; // lost the race while finishing
-            record(a.slot.model, clock() - a.t0, a.ttft !== undefined && sink ? a.ttft : undefined);
+            record(receivedAiMagicModel(r.m) ?? a.slot.model, clock() - a.t0, a.ttft !== undefined && sink ? a.ttft : undefined);
             return r.m;
           }
           if (a.cancelled) continue;

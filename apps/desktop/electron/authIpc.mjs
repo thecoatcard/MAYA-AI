@@ -189,6 +189,23 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession, n
     }
   }
 
+  ipcMain.handle("auth_check_backend_compatibility", async (e) => {
+    guard(e);
+    // User-invoked About read only: never attach the saved bearer or account details.
+    try {
+      const start = readAuthEnv();
+      const reply = await backendFetch(normalizeBaseUrl(start.baseUrl), CAPABILITY_PATH, { timeoutMs: 5000 });
+      if (!isCurrent(start) || !reply.ok) return { state: "not-reported" };
+      const contract = reply.data?.desktop;
+      const version = contract?.contractVersion;
+      if (!Number.isSafeInteger(version) || version < 1 || version > 65535) return { state: "not-reported" };
+      if (version !== 1) return { state: "incompatible", version };
+      return typeof contract.nativeLiveEnrollment === "boolean"
+        ? { state: "recognized", version, nativeLiveEnrollment: contract.nativeLiveEnrollment }
+        : { state: "not-reported" };
+    } catch { return { state: "not-reported" }; }
+  });
+
   ipcMain.handle("auth_status", async (e) => {
     guard(e);
     if (sidecarSync === "pending") await serialize(() => sidecarSync === "pending" && syncSidecar());

@@ -32,7 +32,8 @@ export function useTasks(tp: Transport) {
       if (ev === "task.update") dispatch({ type: "update", task: d?.task });
       else if (ev === "task.step") dispatch({ type: "step", taskId: String(d?.taskId ?? ""), step: d?.step });
       else if (ev === "agent.step" && d?.taskId) dispatch({ type: "agentStep", taskId: String(d.taskId), step: d });
-      else if (ev === "task.output") dispatch({ type: "output", taskId: String(d?.taskId ?? ""), text: String(d?.text ?? "") });
+      else if (ev === "task.output") dispatch({ type: "output", taskId: String(d?.taskId ?? ""), text: String(d?.text ?? ""),
+        ...(d?.replace === true ? { replace: true } : {}), revision: d?.revision });
       else if (ev === "workspace") {
         workspaceRevision.current++;
         loading.current.clear();

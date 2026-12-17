@@ -86,7 +86,7 @@ describe("AiMagic app-session Text Chat", () => {
       model: "fixture-model", finishReason: "STOP",
       parts: [
         { text: "before", thoughtSignature: "opaque-one", incidental: "not part of the contract" },
-        { functionCall: { name: "fixture_read", args: { sample: 1 }, incidental: "drop" }, thoughtSignature: "opaque-two" },
+        { functionCall: { id: "fixture-native-call", name: "fixture_read", args: { sample: 1 }, incidental: "drop" }, thoughtSignature: "opaque-two" },
         { text: "after", thoughtSignature: "opaque-three" },
         { text: "not forwarded as native history", thought: true, thoughtSignature: "opaque-hidden" },
         { arbitrary: "not a known part", thoughtSignature: "opaque-unrecognized" },
@@ -174,6 +174,17 @@ describe("AiMagic app-session Text Chat", () => {
     }
   });
 
+  it("OBS-05 retains a safe body-only receipt when an early stream response has no valid header", async () => {
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ error:"request refused", code:"FST_ERR_VALIDATION", request_id:"req-boundary-12" },
+        { status:400, headers:{"x-request-id":"private text, not an ID"} }))
+      .mockResolvedValueOnce(Response.json({ error:"request refused", code:"FST_ERR_VALIDATION", request_id:"private text, not an ID" },
+        { status:400 }));
+    const model = aimagicModel({ token, baseUrl, fetchImpl });
+    await expect(model.stream!(req, vi.fn())).rejects.toMatchObject({code:"REQUEST_INVALID", requestId:"req-boundary-12"});
+    await expect(model.stream!(req, vi.fn())).rejects.toMatchObject({code:"REQUEST_INVALID", requestId:undefined});
+  });
+
   it.each(["Bearer unsafe", "a".repeat(129)])("drops unsafe stream request ID headers", async value => {
     const fetchImpl = vi.fn<typeof fetch>(async () => new Response(null, { headers: { "x-request-id": value } }));
     const model = aimagicModel({ token, baseUrl, fetchImpl });
@@ -216,6 +227,46 @@ describe("AiMagic app-session Text Chat", () => {
       expect(first).toHaveBeenCalledOnce();
       expect(seen.mock.calls).toEqual([[{ type: "text", text: "answer" }]]);
     } finally { vi.useRealTimers(); }
+  });
+
+  it("TX04 attributes a gateway fallback to the actual model and keeps the next different request portable", async () => {
+    const wire = (text: string) => 'data: ' + JSON.stringify({candidates:[{content:{parts:[{ text, thoughtSignature:"opaque-b" }]},finishReason:"STOP"}]}) + '\n\n';
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(wire("First"), { headers: { "x-model-used": "fixture-b" } }))
+      .mockResolvedValueOnce(new Response(wire("Second"), { headers: { "x-model-used": "fixture-a" } }));
+    const pool = fallbackPool([{ id: "fixture-a", keyId: "fixture", model: "fixture-a",
+      provider: aimagicModel({ token, baseUrl, model: "fixture-a", fetchImpl }) }]);
+    const prior = await pool.stream!(req, vi.fn());
+    expect(prior.raw).toMatchObject({ model: "fixture-b" });
+    expect(pool.stats().models).toMatchObject({ "fixture-b": { samples: 1 } });
+    expect(pool.stats().models).not.toHaveProperty("fixture-a");
+    await pool.stream!({ ...req, messages: [...req.messages, prior, { role: "user", parts: [{ type:"text", text:"Follow up" }] }] }, vi.fn());
+    expect(JSON.parse(String(fetchImpl.mock.calls[1]?.[1]?.body)).history.at(-1).parts).toEqual([{text:"First"}]);
+  });
+
+  it("TX25 uses the same portable ID on an id-less provider call and its result", async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({
+      model: "fixture-model", finishReason: "STOP", parts: [{ functionCall: { name:"fixture_read" }, thoughtSignature:"opaque-idless" }],
+    })).mockResolvedValueOnce(Response.json({ text: "Done", finishReason: "STOP" }));
+    const model = aimagicModel({ token, baseUrl, model: "fixture-model", fetchImpl });
+    const reply = await model.generate(req);
+    const call = reply.parts[0];
+    if (call?.type !== "call") throw new Error("Expected fixture call");
+    await model.generate({ ...req, messages: [...req.messages, reply,
+      { role:"user", parts:[{type:"result", id:call.id, name:call.name, output:"fixture"}] }] });
+    const body = JSON.parse(String(fetchImpl.mock.calls[1]?.[1]?.body));
+    expect(body.history.at(-1).parts[0].functionCall.id).toBe(call.id);
+    expect(body.parts[0].functionResponse.id).toBe(call.id);
+    expect(JSON.stringify(body)).not.toContain("opaque-idless");
+  });
+
+  it("TX20 preserves a measured response-token alias without overriding an explicit canonical zero", async () => {
+    const stream = (meta: object) => sse(chunk("done", "STOP") + 'data: ' + JSON.stringify({usageMetadata:meta}) + '\n\n');
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(stream({ responseTokenCount: 4 }))
+      .mockResolvedValueOnce(stream({ responseTokenCount: 4, candidatesTokenCount: 0 }));
+    const model = aimagicModel({ token, baseUrl, fetchImpl });
+    await expect(model.stream!(req, vi.fn())).resolves.toMatchObject({usage:{outputTokens:4}});
+    await expect(model.stream!(req, vi.fn())).resolves.toMatchObject({usage:{outputTokens:0}});
   });
 
   it("TX05 rejects usage-only DONE without starting a second model request", async () => {

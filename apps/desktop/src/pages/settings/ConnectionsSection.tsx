@@ -186,7 +186,7 @@ function AiMagicCard({ d, modelDraft, voiceOnly = false }: { d: Data; modelDraft
       setVoicePending("");
       await refreshVoiceSetup();
     } catch {
-      if (current()) setVoiceMessage({ key: voiceScope, ok: false, text: "Could not confirm enrollment. Check setup status before trying again." });
+      if (current()) setVoiceMessage({ key: voiceScope, ok: false, text: "Could not confirm enrollment. AiMagic may have enrolled this device. Check your AiMagic devices before trying again." });
     } finally { if (current()) setVoicePending(""); }
   };
 
@@ -340,8 +340,10 @@ function AiMagicCard({ d, modelDraft, voiceOnly = false }: { d: Data; modelDraft
           {voiceScope && voiceSetup && <span role="status" className="small muted">{
             voiceSetup.reason === "sign-in" ? "Sign in to AiMagic again before enabling Live Voice."
             : voiceSetup.reason === "storage" ? "Restore your system's secure credential storage, then check Live Voice again."
+            : voiceSetup.reason === "storage-unreadable" ? "Your saved Live Voice enrollment could not be read. It was not changed. Restore access to secure credential storage and check again. If it still fails, review your device in AiMagic or contact support before replacing any saved data."
             : voiceSetup.reason === "renewal-unknown" ? "Live Voice renewal was not confirmed. Review recovery to request a new enrollment; the old renewal will not be retried."
             : voiceSetup.reason === "renewal-expired" ? "Live Voice renewal has expired. Review recovery to enroll this device again."
+            : voiceSetup.reason === "renewal-needed" ? "This device has a saved Live Voice enrollment. Start Live Voice to check and renew it; you don't need to enroll again now."
             : voiceSetup.reason === "account-denied" ? "AiMagic is not allowing Live Voice for this account. Check your account access before trying again."
             : (voiceSetup.reason === "revoked" || voiceSetup.enrollment === "revoked") ? "This device was revoked. Text Chat is still available."
             : voiceSetup.reason === "gateway-unavailable" ? "AiMagic Backend is not allowing Live Voice for this account right now. If you manage the backend, check both Live and Coatcard Live settings, gateway readiness and a Live-capable provider credential."

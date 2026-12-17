@@ -71,8 +71,8 @@ export type ConnectorToolkit = (typeof CONNECTOR_TOOLKITS)[number];
 export type ToolkitConnectionStatus = "connected" | "disconnected" | "unknown";
 
 /** Prefer the broker's account-scoped exact read; only older routers get a catalogue fallback. */
-export async function getComposioToolkitStatus(toolkit: ConnectorToolkit, signal?: AbortSignal): Promise<ToolkitConnectionStatus> {
-  if (!CONNECTOR_TOOLKITS.includes(toolkit)) return "unknown";
+export async function getComposioToolkitStatus(toolkit: string, signal?: AbortSignal): Promise<ToolkitConnectionStatus> {
+  if (typeof toolkit !== "string" || !/^[a-z][a-z0-9_-]{0,79}$/.test(toolkit)) return "unknown";
   const key = account(), token = process.env.AIMAGIC_TOKEN;
   const stillOwned = () => !signal?.aborted && key === account() && token === process.env.AIMAGIC_TOKEN;
   if (!token?.trim() || !stillOwned()) return "unknown";

@@ -15,6 +15,12 @@ const RENEWAL_EXPIRED = "Live Voice renewal has expired. Review recovery in Live
 const EXPIRED_DISCLOSURE = "The saved Live Voice renewal has expired. Continuing requests a new enrollment for this account on this device. This can sign out another Coatcard installation.";
 const SIGN_IN = "Sign in to AiMagic in Settings first.";
 const SECURE = "Secure credential storage is required to enable AiMagic Live.";
+const STORAGE_UNREADABLE = "This device's saved Live Voice enrollment could not be read. Nothing was changed. Restore access to your system's secure credential storage and check again. If it still fails, review the device in AiMagic before replacing its saved enrollment; keep the original encrypted data.";
+const RENEWAL_NEEDED = "This device has a saved Live Voice enrollment. Start Live Voice to check and renew it; a new enrollment is not needed right now.";
+const ENROLLMENT_UNCONFIRMED = "Could not confirm device enrollment. AiMagic may have enrolled this device. Check your AiMagic devices before trying again.";
+const SUPERSEDED = "Another Coatcard installation took precedence. Review your AiMagic devices before trying to enroll this device again.";
+const SERVICE_UNAVAILABLE = "The AiMagic enrollment service is temporarily unavailable. Check your AiMagic devices before trying again.";
+const REPLACE_LOCAL = "This app profile has a saved Live Voice enrollment for a different AiMagic account. Continuing replaces that account's local enrollment on this device but does not revoke it on the server. The other account may need to enroll this device again.";
 const REVOKED = "This device was revoked. Review and re-enroll to use AiMagic Live again.";
 const ROTATION_UNCONFIRMED = "Could not confirm Live Voice renewal. Open Settings → Live Voice to review device recovery. The old renewal will not be retried.";
 const TOKEN = /^[A-Za-z0-9._~-]{16,8192}$/;
@@ -82,6 +88,23 @@ export function nativeLiveController({ auth, vault, confirm, deliver, platform, 
   let revokedDevice = "";
   const deviceKey = (s, device) => JSON.stringify([s.origin, s.account, device.installationId]);
   const expiredRenewal = (device) => Number.isFinite(device.refreshExpiresAt) && device.refreshExpiresAt <= now();
+  function readDevice() {
+    try { return { ok: true, device: vault.load() }; }
+    catch { return { ok: false, reason: "storage-unreadable", error: STORAGE_UNREADABLE }; }
+  }
+  async function enrollmentFailure(res) {
+    let body;
+    try { body = await res.json(); } catch { /* No reliable response code. */ }
+    if (res.status === 409 && body?.code === "SESSION_SUPERSEDED") return { ok: false, reason: "superseded", error: SUPERSEDED };
+    if ((res.status === 403 && ["ACCOUNT_UNAVAILABLE", "ACCOUNT_BLOCKED"].includes(body?.code)) ||
+        (res.status === 401 && body?.error === "account_unavailable")) return { ok: false, reason: "account-denied", error: ACCOUNT_DENIED };
+    if (res.status === 503 && body?.code === "GATEWAY_UNAVAILABLE") return { ok: false, reason: "gateway-unavailable", error: GATEWAY_BLOCKED };
+    if (res.status === 503 && body?.code === "UNAVAILABLE") return { ok: false, reason: "check-failed", error: SERVICE_UNAVAILABLE };
+    if (res.status === 401 && ["token_expired", "invalid_token", "session_superseded"].includes(body?.error)) {
+      return { ok: false, reason: "sign-in", error: SIGN_IN };
+    }
+    return { ok: false, reason: "enrollment-unknown", error: ENROLLMENT_UNCONFIRMED };
+  }
   function serial(work) {
     const task = tail.then(work, work);
     tail = task.catch(() => {});
@@ -164,7 +187,9 @@ export function nativeLiveController({ auth, vault, confirm, deliver, platform, 
         const session = await context();
         if (!session.ok) return { available: false, enrolled: false, reason: session.reason, error: session.error };
         if (!vault.available()) return { available: false, enrolled: false, reason: "storage", error: SECURE };
-        const existing = vault.load();
+        const local = readDevice();
+        if (!local.ok) return { available: false, enrolled: false, reason: local.reason, error: local.error };
+        const existing = local.device;
         const own = existing?.account === session.account;
         const eligible = await availability(session);
         if (!eligible.ok) return { available: false, enrolled: false, enrollment: "unavailable", reason: eligible.reason, error: eligible.error };
@@ -182,7 +207,10 @@ export function nativeLiveController({ auth, vault, confirm, deliver, platform, 
         if (liveStatus === "denied") return { available: false, enrolled: false, reason: "account-denied", error: ACCOUNT_DENIED };
         if (own && expiredRenewal(existing)) return { available: false, enrolled: false, reason: "renewal-expired", canRecover: true, error: RENEWAL_EXPIRED };
         if (own && existing.rotationPending) return { available: false, enrolled: false, reason: "renewal-unknown", canRecover: true, error: ROTATION_UNCONFIRMED };
-        if (liveStatus === "unavailable" || liveStatus === "expired" || (own && existing.expiresAt <= now())) return { available: false, enrolled: false, enrollment: "unavailable", reason: "unavailable", error: UNAVAILABLE };
+        if (liveStatus === "expired" || (own && existing.expiresAt <= now())) {
+          return { available: false, enrolled: true, enrollment: "enrolled", reason: "renewal-needed", error: RENEWAL_NEEDED };
+        }
+        if (liveStatus === "unavailable") return { available: false, enrolled: false, enrollment: "unavailable", reason: "unavailable", error: UNAVAILABLE };
         return { available: true, enrolled: own, enrollment: own ? "enrolled" : "not_enrolled" };
       } catch { return { available: false, enrolled: false, reason: "unavailable", error: UNAVAILABLE }; }
     }),
@@ -191,18 +219,21 @@ export function nativeLiveController({ auth, vault, confirm, deliver, platform, 
         const session = await context();
         if (!session.ok) return session;
         if (!vault.available()) return { ok: false, reason: "storage", error: SECURE };
+        const local = readDevice();
+        if (!local.ok) return local;
         const eligible = await availability(session);
         if (!eligible.ok) return eligible;
-        const existing = vault.load();
+        const existing = local.device;
         const own = existing?.account === session.account;
         const knownRevoked = own && (existing.revocationConfirmed === true || revokedDevice === deviceKey(session, existing));
         const renewalExpired = own && expiredRenewal(existing) && !knownRevoked;
         const needsRecovery = own && (existing.rotationPending === true || renewalExpired) && !knownRevoked;
         if (own && !needsRecovery) {
-          if (!knownRevoked && existing.expiresAt <= now() + 30_000) return { ok: true };
+          if (!knownRevoked && existing.expiresAt <= now() + 30_000) return { ok: false, reason: "renewal-needed", error: RENEWAL_NEEDED };
           const existingStatus = knownRevoked ? "revoked" : await nativeStatus(session, existing);
           if (!same(session)) return { ok: false, error: SIGN_IN };
           if (existingStatus === "denied") return { ok: false, reason: "account-denied", error: ACCOUNT_DENIED };
+          if (existingStatus === "expired") return { ok: false, reason: "renewal-needed", error: RENEWAL_NEEDED };
           if (existingStatus !== "revoked") return existingStatus === "ready"
             ? { ok: true } : { ok: false, error: UNAVAILABLE };
         }
@@ -212,7 +243,8 @@ export function nativeLiveController({ auth, vault, confirm, deliver, platform, 
           if (status === "denied") return { ok: false, reason: "account-denied", error: ACCOUNT_DENIED };
           if (status === "unavailable") return { ok: false, reason: "check-failed", error: CHECK_FAILED };
         }
-        if (!(await confirm(renewalExpired ? EXPIRED_DISCLOSURE : needsRecovery ? LIVE_RECOVERY_DISCLOSURE : LIVE_DISCLOSURE))) return { ok: false, cancelled: true };
+        const disclosure = renewalExpired ? EXPIRED_DISCLOSURE : needsRecovery ? LIVE_RECOVERY_DISCLOSURE : LIVE_DISCLOSURE;
+        if (!(await confirm(existing && !own ? REPLACE_LOCAL + " " + disclosure : disclosure))) return { ok: false, cancelled: true };
         if (!same(session)) return { ok: false, error: SIGN_IN };
         try { vault.ensureWritable(); } catch { return { ok: false, error: SECURE }; }
         let res;
@@ -220,10 +252,21 @@ export function nativeLiveController({ auth, vault, confirm, deliver, platform, 
           res = await request(session.origin, "/auth/v2/installations/session", session.token,
             { product: "coatcard", purpose: "coatcard_live", platform, version });
         } catch {
-          return { ok: false, error: "Could not confirm device enrollment. Check your AiMagic devices before trying again." };
+          return { ok: false, reason: "enrollment-unknown", error: ENROLLMENT_UNCONFIRMED };
         }
-        if (!res.ok) return { ok: false, error: UNAVAILABLE };
-        const device = nativeSession(await res.json(), session.account);
+        if (!same(session)) return { ok: false, error: SIGN_IN };
+        if (!res.ok) {
+          const failure = await enrollmentFailure(res);
+          return same(session) ? failure : { ok: false, error: SIGN_IN };
+        }
+        let device;
+        try {
+          const body = await res.json();
+          if (body?.user !== undefined && emailKey(body.user?.email) !== session.account) throw new Error("Enrollment identity mismatch");
+          device = nativeSession(body, session.account);
+        } catch {
+          return { ok: false, reason: "enrollment-unknown", error: ENROLLMENT_UNCONFIRMED };
+        }
         if (!same(session)) return { ok: false, error: SIGN_IN };
         try { vault.save(device); revokedDevice = ""; } catch {
           return { ok: false, error: "AI Magic accepted enrollment, but this device could not save the credentials securely. Text Chat is still available." };
@@ -236,7 +279,9 @@ export function nativeLiveController({ auth, vault, confirm, deliver, platform, 
         const session = await context();
         if (!session.ok) return session;
         if (!vault.available()) return { ok: false, reason: "storage", error: SECURE };
-        let device = vault.load();
+        const local = readDevice();
+        if (!local.ok) return local;
+        let device = local.device;
         if (device?.account !== session.account) {
           const eligible = await availability(session);
           return eligible.ok ? { ok: false, reason: "not-enrolled", error: NEEDS_SETUP } : eligible;

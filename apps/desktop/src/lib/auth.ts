@@ -19,7 +19,7 @@ export interface AuthSession {
   offline?: boolean;
 }
 
-export type LiveSetupReason = "sign-in" | "storage" | "unavailable" | "renewal-unknown" | "renewal-expired" | "account-denied" | "revoked" | "gateway-unavailable" | "check-failed";
+export type LiveSetupReason = "sign-in" | "storage" | "storage-unreadable" | "unavailable" | "renewal-unknown" | "renewal-expired" | "renewal-needed" | "account-denied" | "revoked" | "gateway-unavailable" | "check-failed";
 
 export interface LiveSetupStatus {
   enrollment?: "not_enrolled" | "enrolled" | "revoked" | "unavailable";
@@ -31,8 +31,15 @@ export interface LiveSetupStatus {
   error?: string;
 }
 
+export type BackendCompatibility =
+  | { state: "not-reported" }
+  | { state: "incompatible"; version: number }
+  | { state: "recognized"; version: number; nativeLiveEnrollment: boolean };
+
 export interface AuthApi {
   status(): Promise<AuthSession>;
+  /** Optional additive bridge; only call in response to an explicit About check. */
+  checkBackendCompatibility?(): Promise<BackendCompatibility>;
   requestOtp(req: { email: string; baseUrl?: string }): Promise<{ ok: boolean; email?: string; message?: string; error?: string; code?: string; retryAt?: number }>;
   verifyOtp(req: { email: string; otp: string; referralCode?: string; baseUrl?: string }): Promise<{ ok: boolean; session?: AuthSession; message?: string; error?: string; code?: string }>;
   logout(): Promise<{ ok: boolean; session?: AuthSession; warning?: string; error?: string }>;

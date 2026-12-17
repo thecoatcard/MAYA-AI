@@ -238,6 +238,8 @@ export async function checkAiMagicToken(token: string, baseUrl?: string, signal?
 
 // Only replies parsed by this adapter may carry native metadata into another gateway request.
 const trustedNativeReplies = new WeakMap<object, { model: string; parts: Record<string, unknown>[] }>();
+const actualAiMagicModels = new WeakMap<Message, string>();
+export const receivedAiMagicModel = (reply: Message): string | undefined => actualAiMagicModels.get(reply);
 
 function messageToParts(m: Message, requestedModel?: string): any[] {
   const native = m.raw && typeof m.raw === "object" ? trustedNativeReplies.get(m.raw) : undefined;
@@ -320,15 +322,19 @@ function buildBackendPayload(req: GenerateRequest, model?: string): string {
   return serialized;
 }
 
-const usageOf = (u: any): Message["usage"] | undefined =>
-  u
-    ? {
-        ...(typeof u.promptTokenCount === "number" ? { inputTokens: u.promptTokenCount } : {}),
-        ...(typeof u.candidatesTokenCount === "number" ? { outputTokens: u.candidatesTokenCount } : {}),
-        ...(typeof u.thoughtsTokenCount === "number" ? { thoughtTokens: u.thoughtsTokenCount } : {}),
-        ...(typeof u.cachedContentTokenCount === "number" ? { cachedTokens: u.cachedContentTokenCount } : {}),
-      }
-    : undefined;
+const tokenCounter = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= 2_147_483_647;
+
+const usageOf = (u: any): Message["usage"] | undefined => {
+  if (!u) return undefined;
+  const output = tokenCounter(u.candidatesTokenCount) ? u.candidatesTokenCount : u.responseTokenCount;
+  return {
+    ...(tokenCounter(u.promptTokenCount) ? { inputTokens: u.promptTokenCount } : {}),
+    ...(tokenCounter(output) ? { outputTokens: output } : {}),
+    ...(tokenCounter(u.thoughtsTokenCount) ? { thoughtTokens: u.thoughtsTokenCount } : {}),
+    ...(tokenCounter(u.cachedContentTokenCount) ? { cachedTokens: u.cachedContentTokenCount } : {}),
+  };
+};
 
 const reportedModel = (value: unknown) => typeof value === "string" && /^[A-Za-z0-9._:\/-]{1,160}$/.test(value) ? value : undefined;
 const providerFinish = (value: unknown) =>
@@ -337,7 +343,7 @@ const providerFinish = (value: unknown) =>
 function partsToMessage(input: unknown[], finishReason?: string, usageMetadata?: any, model?: string): Message {
   const parts: Part[] = [];
   const native: Record<string, unknown>[] = [];
-  let n = 0, thoughts = "";
+  let n = 0, thoughts = "", portableOnly = false;
   for (const part of input) {
     if (!part || typeof part !== "object") continue;
     const p = part as Record<string, any>;
@@ -350,6 +356,8 @@ function partsToMessage(input: unknown[], finishReason?: string, usageMetadata?:
     if (Object.hasOwn(p, "functionCall")) {
       const call = p.functionCall;
       // Optional IDs and args preserve legacy no-argument tools; explicit nonobjects still fail validation.
+      // A synthetic ID is for portable call/result correlation, not for changing a signed native part.
+      if (call?.id == null) portableOnly = true;
       const id = call?.id ?? `call_${Date.now()}_${n++}`;
       const name = call?.name ?? "";
       const args = (call?.args === undefined ? {} : call.args) as Record<string, unknown>;
@@ -364,7 +372,7 @@ function partsToMessage(input: unknown[], finishReason?: string, usageMetadata?:
     }
   }
   const usage = usageOf(usageMetadata);
-  const raw = model && native.length ? { provider: "aimagic", model, parts: native } : undefined;
+  const raw = model && native.length && !portableOnly ? { provider: "aimagic", model, parts: native } : undefined;
   if (raw) trustedNativeReplies.set(raw, { model: raw.model, parts: structuredClone(native) });
   return {
     role: "model",
@@ -422,6 +430,8 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
       const reply = partsToMessage(rawParts, invalidCallsField ? MALFORMED_FUNCTION_CALL : providerFinish(data.finishReason),
         data.usageMetadata, hasNative ? reportedModel(data.model) : undefined);
       assertProviderCalls(reply, requestId ?? data.request_id);
+      const actual = reportedModel(data.model);
+      if (actual) actualAiMagicModels.set(reply, actual);
       req.onFirstChunk?.();
       return reply;
     },
@@ -601,6 +611,7 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
       const result = partsToMessage(acc, reason, undefined, servedModel);
       const reply = Object.keys(usage).length ? { ...result, usage } : result;
       assertProviderCalls(reply, requestId);
+      if (servedModel) actualAiMagicModels.set(reply, servedModel);
       return reply;
     },
   };

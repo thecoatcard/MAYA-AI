@@ -24,7 +24,7 @@ import { ActivityLog, summarizeArgs } from "./activity.js";
 import { listArtifacts } from "./artifacts.js";
 import { deleteArtifact, previewArtifact, renameArtifact, revealArtifact } from "./artifactOps.js";
 import { CONNECTION_IDS, TEST_TIMEOUT_MS, connectionStatus, testConnection, type Probes } from "./connections.js";
-import { COMPOSIO_MANUAL_STATUS_MS, CONNECTOR_TOOLKITS, composioRequest, connectorIntent, reviewedComposioActions, setComposioReadTrust,
+import { COMPOSIO_MANUAL_STATUS_MS, composioRequest, connectorIntent, reviewedComposioActions, setComposioReadTrust,
   type ConnectorToolkit, type ToolkitConnectionStatus } from "./composio.js";
 import { SECRETS_UNAVAILABLE, SecretsApplier } from "./secrets.js";
 import { settingsFromEnv } from "./env.js";
@@ -69,7 +69,8 @@ export interface VoiceEventsLike {
   onClose(reason: string, code?: import("../shared/liveAvailability.js").LiveCloseCause): void;
 }
 type VoiceTextReceipt = { ok: true } | { ok: false; code: "too_large" | "unavailable" };
-export interface VoiceSessionLike { sendAudio(p: Uint8Array): boolean | void; endAudio?(): void; sendText(t: string): VoiceTextReceipt | void; close(): void; closeGracefully?(): void }
+export type VoiceAudioEndReceipt = { ok: true; state: "queued" | "no_audio" } | { ok: false; code: "not_sent" | "delivery_unknown" | "unsupported" };
+export interface VoiceSessionLike { sendAudio(p: Uint8Array): boolean | void; endAudio?(): VoiceAudioEndReceipt | void; sendText(t: string): VoiceTextReceipt | void; close(): void; closeGracefully?(): void }
 export type DeltaLike = { type: "text"; text: string } | { type: "thought"; text: string } | { type: "reset" };
 export interface TextAgentLike {
   send(text: string, opts?: { thinking?: boolean; images?: ImagePart[] }): Promise<string>;
@@ -148,7 +149,7 @@ export interface Deps {
   sessions?: SessionStore;
   env?: NodeJS.ProcessEnv;
   probes?: Probes;
-  composioStatus?: (toolkit: ConnectorToolkit, signal: AbortSignal) => Promise<ToolkitConnectionStatus>;
+  composioStatus?: (toolkit: string, signal: AbortSignal) => Promise<ToolkitConnectionStatus>;
   /** Codebase indexing (@coatcard/rag). Absent = rag.status reports "disabled". */
   rag?: RagApi;
   /** Persistent per-user memory (default: <COATCARD_USER_DATA | ~/.coatcard-desktop>/memory.json). */
@@ -235,7 +236,7 @@ const schemas = {
   "memory.set": z.object({ content: z.string().max(MEMORY_MAX_BYTES), expectedPath: z.string().min(1).max(LIMITS.path).optional() }),
   "connections.status": empty,
   "composio.toolkits": z.object({ search: z.string().max(100).optional(), cursor: z.string().max(300).optional() }).strict(),
-  "composio.toolkit-status": z.object({ toolkit: z.enum(CONNECTOR_TOOLKITS) }).strict(),
+  "composio.toolkit-status": z.object({ toolkit: z.string().regex(/^[a-z][a-z0-9_-]{0,79}$/) }).strict(),
   "composio.connect": z.object({ toolkit: z.string().regex(/^[a-z][a-z0-9_-]{0,79}$/i) }).strict(),
   "composio.disconnect": z.object({ toolkit: z.string().regex(/^[a-z][a-z0-9_-]{0,79}$/i) }).strict(),
   "composio.reviewed": empty,
@@ -797,7 +798,7 @@ export class Rpc {
       email === this.env.AIMAGIC_EMAIL && origin === this.env.AIMAGIC_BASE_URL;
   }
 
-  private async toolkitStatus(toolkit: ConnectorToolkit, ms: number, outside?: AbortSignal): Promise<ToolkitConnectionStatus> {
+  private async toolkitStatus(toolkit: string, ms: number, outside?: AbortSignal): Promise<ToolkitConnectionStatus> {
     const lookup = this.deps.composioStatus;
     if (!lookup || !this.env.AIMAGIC_TOKEN?.trim() || outside?.aborted) return "unknown";
     const current = this.connectorScope();
@@ -1332,8 +1333,8 @@ export class Rpc {
         return { ok: true };
       }
       case "voice.audioEnd":
-        this.voice?.endAudio?.();
-        return { ok: !!this.voice };
+        if (!this.voice) return { ok: false, code: "not_sent" };
+        return this.voice.endAudio?.() ?? { ok: false, code: "unsupported" };
       case "voice.text":
         if (!this.voice) return { ok: false, code: "unavailable" };
         {

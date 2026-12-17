@@ -46,6 +46,10 @@ jobs:
           packages/tools-office/src/xlsxStructure.test.ts packages/tools-web/src/html.test.ts packages/mcp/src/units.test.ts
           -t 'finds an exact identifier|separates GitHub total|decodes RFC2047|preserves mixed nested list|extracts sheets|parses direct and uddg|merges user'
 
+      - name: Desktop Backend compatibility contract (offline fixtures only)
+        if: runner.os == 'Windows' && github.event_name == 'pull_request'
+        run: pnpm exec vitest run apps/desktop/scripts/backend-contract.test.ts
+
       - name: Disposable packaged Windows product smoke (no install or publication)
         if: runner.os == 'Windows' && github.event_name == 'pull_request'
         run: pnpm --filter @coatcard/desktop package:win --product-only

@@ -252,3 +252,17 @@ it("offers explicit recovery for unknown renewal without labeling it revoked or 
   expect(fixture.liveEnroll).toHaveBeenCalledOnce();
   expect(render(LiveVoiceSection)).not.toContain("This device is enrolled for AiMagic Live");
 });
+
+it.each([
+  ["storage-unreadable", false, "saved Live Voice enrollment could not be read"],
+  ["renewal-needed", true, "Start Live Voice to check and renew it"],
+] as const)("explains %s without a registration button or automatic enrollment", async (reason,enrolled,copy) => {
+  fixture.status.mockResolvedValue(signedIn);
+  fixture.liveStatus.mockResolvedValue({available:false,enrolled,reason});
+  await mount(LiveVoiceSection);
+  click("Check Live Voice setup"); await settle();
+  const markup = render(LiveVoiceSection);
+  expect(markup).toContain(copy);
+  expect(markup).not.toContain(">Enable Live Voice<");
+  expect(fixture.liveEnroll).not.toHaveBeenCalled();
+});

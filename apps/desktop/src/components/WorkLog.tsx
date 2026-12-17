@@ -54,7 +54,7 @@ export function WorkLog({ turn, waiting = false, streaming = false, announce = t
     ? [elapsed === undefined ? "" : fmtDuration(elapsed), n > 0 ? plural(n, "step") : ""].filter(Boolean).join(" · ")
     : activity;
   const show = hasTrace && open;
-  const stats = terminal && turn.stats ? [
+  const stats = terminal && turn.stats && (hasTrace || turn.stats.turns > 0) ? [
     plural(turn.stats.turns, "turn"),
     turnTokenDetail(turn),
   ].filter(Boolean).join(" · ") : "";
@@ -71,6 +71,7 @@ export function WorkLog({ turn, waiting = false, streaming = false, announce = t
       {show && <ul className="steps" aria-label="Recorded steps">{turn.steps.map((step) => <StepRow key={step.id} step={step} staticProgress />)}</ul>}
       {show && stats && <p className="wl-stats muted">{stats}</p>}
     </div>}
+    {!hasTrace && stats && <p className="wl-stats muted" aria-label="Model activity">{stats}</p>}
     {announce && <span className="sr-only" role="status" aria-live="polite">{label}</span>}
   </div>;
 }

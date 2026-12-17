@@ -16,7 +16,7 @@ import { SHORTCUT_GROUPS } from "../../lib/settings/shortcuts.js";
 import { Input } from "../../ui/index.js";
 import { Group, Row } from "./ui.js";
 import { WorkspaceIndex } from "./WorkspaceIndex.js";
-import { getAuthApi } from "../../lib/auth.js";
+import { getAuthApi, type BackendCompatibility } from "../../lib/auth.js";
 import { deleteReviewedConversations, reviewConversations, type ConversationReview } from "./conversationReview.js";
 
 /* ---------------- Files and working folder ---------------- */
@@ -318,17 +318,47 @@ export function ShortcutsSection() {
 export function AboutSection() {
   const wb = useWorkbench();
   const v = typeof window !== "undefined" ? window.coatcard?.versions : undefined;
+  const auth = getAuthApi();
+  const supported = typeof auth?.checkBackendCompatibility === "function";
+  const [compatibility, setCompatibility] = useState<BackendCompatibility>({ state: "not-reported" });
+  const [checking, setChecking] = useState(false);
+  const pending = useRef(false);
+  const generation = useRef(0);
+  useLayoutEffect(() => () => { generation.current++; pending.current = false; }, []);
+  const check = async () => {
+    if (!auth?.checkBackendCompatibility || pending.current) return;
+    const current = ++generation.current;
+    pending.current = true;
+    setChecking(true);
+    setCompatibility({ state: "not-reported" });
+    try {
+      const result = await auth.checkBackendCompatibility();
+      if (generation.current === current) setCompatibility(result);
+    } catch { /* Unavailable or older backends are not evidence of an incompatible version. */ }
+    finally {
+      if (generation.current === current) {
+        pending.current = false;
+        setChecking(false);
+      }
+    }
+  };
+  const contract = checking ? "Checking…" : compatibility.state === "recognized"
+    ? `Version ${compatibility.version} (recognized by this app)`
+    : compatibility.state === "incompatible" ? `Version ${compatibility.version} (not compatible with this app)` : "Not reported";
   return (
     <>
       <Group title={APP_NAME}>
-        <p>{APP_NAME} is a local, voice-first assistant. Everything runs on this computer; there are no accounts.</p>
+        <p>{APP_NAME} is a voice-first assistant. Workspace files are local; AiMagic features use the connected backend.</p>
         <dl className="set-about" aria-label="Versions">
-          <div><dt>Version</dt><dd>{APP_VERSION}</dd></div>
+          <div><dt>Installed app version</dt><dd>{APP_VERSION}</dd></div>
+          <div><dt>AiMagic Backend contract</dt><dd role="status">{contract}</dd></div>
+          {compatibility.state === "recognized" && <div><dt>Live enrollment contract</dt><dd>{compatibility.nativeLiveEnrollment ? "Implemented" : "Not implemented"} (does not check account availability)</dd></div>}
           <div><dt>Electron</dt><dd>{v?.electron ?? "not running in the desktop app"}</dd></div>
           <div><dt>Chromium</dt><dd>{v?.chrome ?? (typeof navigator !== "undefined" ? /Chrome\/([\d.]+)/.exec(navigator.userAgent)?.[1] ?? "unknown" : "unknown")}</dd></div>
           <div><dt>Node.js</dt><dd>{v?.node ?? "not available here"}</dd></div>
           {v?.platform && <div><dt>Platform</dt><dd>{v.platform}</dd></div>}
         </dl>
+        {supported && <button type="button" className="btn small" disabled={checking} onClick={() => void check()}>Check backend compatibility</button>}
       </Group>
       <Group title="Learn more">
         <div className="set-links">

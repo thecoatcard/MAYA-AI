@@ -21,7 +21,7 @@ interface Authorization { slug: string; expires: number; automatic: boolean }
 const EMPTY: Result = { items: [], cursor: null, pages: 0, attempted: null, pending: false, error: "" };
 export const MARKETPLACE_SYNC_MS = 120_000;
 const MAX_QUERIES = 8;
-const EXACT_WATCH_TOOLKITS = new Set(["gmail", "github", "notion"]);
+const CHAT_TOOLKITS = new Set(["gmail", "github", "notion"]);
 const WATCH_TIMEOUT_MS = 5 * 60_000;
 const WATCH_INTERVAL_MS = 15_000;
 
@@ -143,7 +143,7 @@ export function createMarketplace(tp: Pick<Transport, "request">, now = Date.now
     const request = Promise.resolve().then(async () => {
       if (!current()) return;
       let connected = false;
-      if (waiting.automatic) {
+      if (waiting.automatic && (!manual || CHAT_TOOLKITS.has(waiting.slug))) {
         const result = await tp.request<{ status?: string }>("composio.toolkit-status", { toolkit: waiting.slug }, 10_000);
         connected = result?.status === "connected";
       } else {
@@ -190,7 +190,7 @@ export function createMarketplace(tp: Pick<Transport, "request">, now = Date.now
     more() { return update(query, "more"); },
     refreshReviewed,
     startAuthorization(slug: string) {
-      authorization = { slug, expires: now() + WATCH_TIMEOUT_MS, automatic: EXACT_WATCH_TOOLKITS.has(slug) };
+      authorization = { slug, expires: now() + WATCH_TIMEOUT_MS, automatic: /^[a-z][a-z0-9_-]{0,79}$/.test(slug) };
       authorizationCheck = null;
       authorizationNotice = "";
       nextAuthorizationCheck = 0;

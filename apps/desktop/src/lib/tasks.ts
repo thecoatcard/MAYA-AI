@@ -12,12 +12,13 @@ export interface Task {
   id: string; title: string; prompt?: string; status: TaskStatus;
   createdAt?: number; startedAt?: number; finishedAt?: number;
   todos: Todo[]; result?: string; preflight?: "images" | "mentions"; error?: UiError; waitingForUser?: boolean; stepCount?: number; outputLength?: number;
+  outputRevision?: number;
   /** This task's own permission mode (older backends do not send it). */
   mode?: Mode;
   /** Pictures sent with the prompt (references; fetch with attachments.get). */
   images?: ImageRef[];
 }
-export interface TaskDetail { steps: TaskStep[]; output: string; loaded: boolean }
+export interface TaskDetail { steps: TaskStep[]; output: string; loaded: boolean; outputRevision?: number; outputReplaced?: boolean }
 export interface TasksState { tasks: Task[]; detail: Record<string, TaskDetail>; loaded: boolean; available: boolean }
 export const EMPTY_TASKS: TasksState = { tasks: [], detail: {}, loaded: false, available: true };
 
@@ -50,6 +51,7 @@ export function normalizeTask(d: any): Task | null {
     waitingForUser: d.waitingForUser === true || status === "waiting-input",
     stepCount: typeof d.stepCount === "number" ? d.stepCount : Array.isArray(d.steps) ? d.steps.length : undefined,
     outputLength: typeof d.outputLength === "number" ? d.outputLength : typeof d.output === "string" ? d.output.length : undefined,
+    outputRevision: outputRevision(d.outputRevision),
     mode: isMode(d.mode) ? d.mode : undefined,
     images: Array.isArray(d.images) ? d.images.flatMap((x: any) => (x && typeof x.id === "string" ? [{ id: x.id, name: String(x.name ?? "image"), mime: String(x.mime ?? "image/png"), bytes: Number(x.bytes) || 0 }] : [])) : undefined,
   };
@@ -75,7 +77,7 @@ export type TasksAction =
   | { type: "update"; task: unknown }
   | { type: "detail"; id: string; task: any }
   | { type: "step"; taskId: string; step: unknown }
-  | { type: "output"; taskId: string; text: string }
+  | { type: "output"; taskId: string; text: string; replace?: boolean; revision?: unknown }
   | { type: "agentStep"; taskId: string; step: unknown }
   | { type: "remove"; id: string };
 
@@ -117,6 +119,8 @@ const staleTaskRun = (previous: Task | undefined, incoming: Task) => {
     (incoming.startedAt === undefined || previous.startedAt === undefined || incoming.startedAt <= previous.startedAt);
 };
 
+const outputRevision = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+
 export function reduceTasks(s: TasksState, a: TasksAction): TasksState {
   switch (a.type) {
     case "list": {
@@ -134,15 +138,21 @@ export function reduceTasks(s: TasksState, a: TasksAction): TasksState {
       if (staleTaskRun(prev, t)) return s;
       // A re-run resets the log: drop the stale detail so the new run starts clean.
       const reran = !!prev && isFinished(prev.status) && t.status === "running" && t.startedAt !== prev.startedAt;
-      const detail = reran ? { ...s.detail, [t.id]: { steps: [], output: "", loaded: true } } : s.detail;
+      const detail = reran ? { ...s.detail, [t.id]: { steps: [], output: "", loaded: true, outputRevision: t.outputRevision } } : s.detail;
       return { ...s, tasks: upsert(s.tasks, t), detail };
     }
     case "detail": {
       const t = normalizeTask(a.task);
       if (!t || t.id !== a.id || staleTaskRun(s.tasks.find((task) => task.id === a.id), t)) return s;
       const steps = (Array.isArray(a.task?.steps) ? a.task.steps : []).map(normalizeStep).filter((x: TaskStep | null): x is TaskStep => !!x).slice(-MAX_STEPS);
-      const output = clipOutput(typeof a.task?.output === "string" ? a.task.output : "");
-      return { ...s, tasks: upsert(s.tasks, t), detail: { ...s.detail, [a.id]: { steps, output, loaded: true } } };
+      const current = s.detail[a.id];
+      const revision = outputRevision(a.task?.outputRevision);
+      const keepLive = current?.outputRevision !== undefined && (current.loaded || current.outputReplaced) &&
+        (revision === undefined || current.outputRevision > revision);
+      const output = keepLive ? current.output : clipOutput(typeof a.task?.output === "string" ? a.task.output : "");
+      return { ...s, tasks: upsert(s.tasks, t), detail: { ...s.detail, [a.id]: {
+        steps, output, loaded: true, outputRevision: keepLive ? current.outputRevision : revision,
+      } } };
     }
     case "step": {
       const st = normalizeStep(a.step);
@@ -162,9 +172,14 @@ export function reduceTasks(s: TasksState, a: TasksAction): TasksState {
       return { ...s, detail: { ...s.detail, [a.taskId]: { ...d, steps: d.steps.map((x, k) => (k === pi ? { ...x, children: kids } : x)) } } };
     }
     case "output": {
-      if (!a.text) return s;
+      if (!a.text && !a.replace) return s;
       const d = s.detail[a.taskId] ?? { steps: [], output: "", loaded: false };
-      return { ...s, detail: { ...s.detail, [a.taskId]: { ...d, output: clipOutput(d.output + a.text) } } };
+      const revision = outputRevision(a.revision);
+      if (revision !== undefined && d.outputRevision !== undefined && revision <= d.outputRevision) return s;
+      return { ...s, detail: { ...s.detail, [a.taskId]: { ...d,
+        output: clipOutput(a.replace ? a.text : d.output + a.text), outputRevision: revision ?? d.outputRevision,
+        outputReplaced: a.replace || d.outputReplaced,
+      } } };
     }
     case "remove": {
       const { [a.id]: _gone, ...detail } = s.detail;

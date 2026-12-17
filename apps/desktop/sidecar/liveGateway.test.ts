@@ -149,6 +149,30 @@ describe("Coatcard native Live client", () => {
     expect(JSON.stringify(f.events.onClose.mock.calls)).not.toContain("untrusted diagnostic fixture");
   });
 
+  it("LIVE-10 distinguishes empty from locally queued audio-end without duplicating the marker", async () => {
+    const f = await openedTextFixture();
+    expect(f.session.endAudio?.()).toEqual({ ok: true, state: "no_audio" });
+    expect(f.ws.send).toHaveBeenCalledOnce(); // hello only
+    expect(f.session.sendAudio(new Uint8Array(2))).toBe(true);
+    expect(f.session.endAudio?.()).toEqual({ ok: true, state: "queued" });
+    expect(f.session.endAudio?.()).toEqual({ ok: true, state: "no_audio" });
+    expect(f.ws.send.mock.calls.filter(([frame]) => frame === '{"type":"audio_end"}')).toHaveLength(1);
+    f.session.close();
+  });
+
+  it.each(["not_sent", "delivery_unknown"] as const)("LIVE-10 does not retry failed end marker: %s", async code => {
+    const f = await openedTextFixture();
+    expect(f.session.sendAudio(new Uint8Array(2))).toBe(true);
+    if (code === "not_sent") f.ws.readyState = 2;
+    else f.ws.send.mockImplementationOnce(() => { throw new Error("synthetic send failed"); });
+    expect(f.session.endAudio?.()).toEqual({ ok: false, code });
+    f.ws.readyState = 1;
+    expect(f.session.endAudio?.()).toEqual({ ok: false, code });
+    expect(f.session.sendAudio(new Uint8Array(2))).toBe(false);
+    expect(f.ws.send.mock.calls.filter(([frame]) => frame === '{"type":"audio_end"}')).toHaveLength(code === "not_sent" ? 0 : 1);
+    f.session.close();
+  });
+
   it("LIVE-03: unknown terminal frames stay generic rather than becoming clean playback completion", async () => {
     const f = await openedTextFixture();
     f.frame({ type: "closing", code: "unknown-future", message: "untrusted diagnostic fixture" });

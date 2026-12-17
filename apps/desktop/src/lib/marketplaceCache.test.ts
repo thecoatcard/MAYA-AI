@@ -172,11 +172,12 @@ describe("Marketplace cache", () => {
     expect(request).toHaveBeenCalledTimes(2);
   });
 
-  it("CA06 offers a manual unique exact catalogue check for other toolkits without polling", async () => {
+  it("CA06 watches a generic initiating toolkit and can manually verify complete exact catalogue evidence", async () => {
     const { store, request } = setup();
     store.startAuthorization("slack");
+    request.mockResolvedValueOnce({ status: "unknown" });
     await store.pollAuthorization();
-    expect(request).not.toHaveBeenCalled();
+    expect(request).toHaveBeenCalledExactlyOnceWith("composio.toolkit-status", { toolkit: "slack" }, 10_000);
     request.mockResolvedValueOnce(page([slack], "next")).mockResolvedValueOnce(page([slack]));
     await store.pollAuthorization(true);
     expect(store.getSnapshot().authorizationNotice).toMatch(/not confirmed/);

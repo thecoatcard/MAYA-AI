@@ -36,6 +36,8 @@ export interface Task {
   steps: TaskStep[];
   /** Streamed assistant text (capped, keeps the tail) */
   output: string;
+  /** Monotone text revision, including a reset/restore. Older records may omit it. */
+  outputRevision?: number;
 }
 /** What task.update / tasks.list carry: the task without the bulky log. */
 export type TaskSummary = Omit<Task, "steps" | "output"> & { stepCount: number; outputLength: number };
@@ -190,7 +192,7 @@ export class TaskManager {
     if (this.live.has(id) || ACTIVE.has(task.status)) throw new Error("task is already running");
     this.guardCap();
     if (task.status !== "queued") { // re-run: fresh log
-      task.steps = []; task.output = ""; task.todos = []; delete task.result; delete task.preflight; delete task.error; delete task.finishedAt;
+      task.steps = []; task.output = ""; task.outputRevision = (task.outputRevision ?? 0) + 1; task.todos = []; delete task.result; delete task.preflight; delete task.error; delete task.finishedAt;
     }
     task.status = "running";
     task.startedAt = new Date().toISOString();
@@ -262,7 +264,7 @@ export class TaskManager {
     if (!p) throw new Error("prompt is empty");
     return {
       id: randomUUID(), title: oneLine(title?.trim() || p, title ? TASK_LIMITS.title : 60), prompt: p.slice(0, TASK_LIMITS.prompt), status, mode: mode && isPermissionMode(mode) ? mode : this.o.defaultMode?.() ?? "manual",
-      createdAt: new Date().toISOString(), todos: [], steps: [], output: "",
+      createdAt: new Date().toISOString(), todos: [], steps: [], output: "", outputRevision: 0,
     };
   }
   private add(task: Task) {
@@ -280,6 +282,7 @@ export class TaskManager {
     this.changed(task);
     this.o.activity?.("task", `Task started: ${task.title}`, "running");
     const cwd = this.cwd;
+    let confirmedOutput = task.output;
     const stepOf = (callId: string) => task.steps.find((s) => s.id === callId);
     (async () => {
       try {
@@ -289,6 +292,8 @@ export class TaskManager {
           onTool: (name, _args, status) => { if (current()) this.o.activity?.("task", `${task.title.slice(0, 30)}: ${name}`, status); },
           onToolStart: (name, args, callId) => {
             if (!current()) return;
+            // Agent got an accepted reply before dispatching a tool. Usage alone is not that boundary.
+            confirmedOutput = task.output;
             const step: TaskStep = { id: callId, name, summary: summarizeStepArgs(args, name), status: "running", startedAt: new Date().toISOString() };
             task.steps.push(step);
             if (task.steps.length > TASK_LIMITS.steps) task.steps.splice(0, task.steps.length - TASK_LIMITS.steps);
@@ -309,9 +314,20 @@ export class TaskManager {
             this.o.emitEvent?.("task.step", { taskId: task.id, step: { ...step } });
             this.persistSoon();
           },
-          onText: (text) => this.appendOutput(task, state, text),
+          onText: (text) => {
+            if (!current()) return;
+            this.appendOutput(task, state, text);
+            confirmedOutput = task.output;
+          },
           onUsage: () => { if (this.admitted.has(state)) hasModelReply = true; },
-          onDelta: (d) => { if (d.type === "text") this.appendOutput(task, state, d.text); },
+          onDelta: (d) => {
+            if (!current()) return;
+            if (d.type === "text") this.appendOutput(task, state, d.text);
+            else if (d.type === "reset" && task.output !== confirmedOutput) {
+              task.output = confirmedOutput;
+              this.reportOutput(task, confirmedOutput, true);
+            }
+          },
           onTodos: (todos) => {
             if (!current()) return;
             task.todos = normalizeTodos(todos);
@@ -372,8 +388,14 @@ export class TaskManager {
     if (this.live.get(task.id) !== state || state.cancelled || !text) return;
     const t = redactSecrets(text);
     task.output = (task.output + t).slice(-TASK_LIMITS.output);
-    this.o.emitEvent?.("task.output", { taskId: task.id, text: t });
-    this.persistSoon();
+    this.reportOutput(task, t);
+  }
+
+  private reportOutput(task: Task, text: string, replace = false) {
+    const revision = task.outputRevision = (task.outputRevision ?? 0) + 1;
+    this.o.emitEvent?.("task.output", { taskId: task.id, text, revision, ...(replace ? { replace: true } : {}) });
+    if (replace) void this.persist();
+    else this.persistSoon();
   }
 
   /** Flag a running task as waiting for (or no longer waiting for) input (approval, question, plan review). */
@@ -463,5 +485,6 @@ function normalize(t: Task): Task {
   t.todos = normalizeTodos(t.todos);
   t.steps = Array.isArray(t.steps) ? t.steps.slice(-TASK_LIMITS.steps) : [];
   t.output = typeof t.output === "string" ? t.output.slice(-TASK_LIMITS.output) : "";
+  if (!Number.isSafeInteger(t.outputRevision) || t.outputRevision! < 0) t.outputRevision = 0;
   return t;
 }

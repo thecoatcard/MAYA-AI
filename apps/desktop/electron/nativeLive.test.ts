@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -33,6 +33,76 @@ function setup(existing: SavedDevice | null = null, clock = () => now) {
 }
 
 describe("explicit Coatcard Live enrollment", () => {
+  it("reports unreadable local data without modifying the original encrypted bytes or trying enrollment", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "coatcard-live-unreadable-"));
+    try {
+      const file = join(dir, "voice.vault");
+      const original = Buffer.from("synthetic unreadable ciphertext").toString("base64");
+      await writeFile(file, original);
+      const decryptString = vi.fn(() => { throw Error("fixture key unavailable"); });
+      const vault = nativeLiveVault({file, safeStorage: {isEncryptionAvailable: () => true, decryptString}});
+      const s = setup();
+      const live = nativeLiveController({ auth:s.auth, vault, confirm:s.confirm, deliver:s.deliver, fetch:s.fetch, platform:"windows", version:"fixture" });
+      s.fetch.mockImplementation(async () => response({ email }));
+      expect(await live.status()).toMatchObject({ reason:"storage-unreadable", enrolled:false });
+      expect(await live.enroll()).toMatchObject({ reason:"storage-unreadable", ok:false });
+      expect(await live.prepare()).toMatchObject({ reason:"storage-unreadable", ok:false });
+      expect(await readFile(file,"utf8")).toBe(original);
+      expect(s.fetch.mock.calls.map(([url]) => url)).toEqual(Array(3).fill(origin + "/auth/me"));
+      expect(s.confirm).not.toHaveBeenCalled();
+    } finally { await rm(dir,{recursive:true, force:true}); }
+  });
+
+  it("requires informed consent before replacing account A locally for B and never silently enrolls when A returns", async () => {
+    const b = "second@example.test";
+    const s = setup(saved);
+    let current = b;
+    s.auth.mockImplementation(() => ({ AIMAGIC_BASE_URL:origin, AIMAGIC_TOKEN: current === b ? "second-legacy-fixture-token" : token }));
+    s.fetch.mockImplementation(async (url, init) => String(url).endsWith("/auth/me") ? response({ email:current })
+      : init?.method === "POST" ? response({ ...registration, installation_id:"second-fixture-device", user:{email:b} })
+      : response({ available:true }));
+    s.confirm.mockResolvedValueOnce(false);
+    expect(await s.live.enroll()).toEqual({ ok:false, cancelled:true });
+    expect(s.confirm.mock.calls[0][0]).toMatch(/different AiMagic account.*replaces.*does not revoke/);
+    expect(s.confirm.mock.calls[0][0]).not.toContain(email);
+    expect(s.vault.load()).toEqual(saved);
+    expect(await s.live.enroll()).toEqual({ok:true});
+    expect(s.vault.load()).toMatchObject({account:b,installationId:"second-fixture-device"});
+    current = email;
+    expect(await s.live.status()).toMatchObject({ enrolled:false, available:true });
+    expect(s.fetch.mock.calls.filter(([, init]) => init?.method==="POST")).toHaveLength(1);
+    expect(s.vault.clear).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    () => new Response('{"installation_id":', { status: 200 }),
+    () => response({ product:"coatcard" }, 201),
+    () => response({ ...registration, user:{email:"second@example.test"} }, 201),
+  ])("preserves the old enrollment on an ambiguous accepted receipt", async (receipt) => {
+    const previous = { ...saved, account: "second@example.test" };
+    const s = setup(previous);
+    s.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({ available: true }))
+      .mockResolvedValueOnce(receipt());
+    expect(await s.live.enroll()).toMatchObject({ ok:false, reason:"enrollment-unknown", error:expect.stringContaining("Check your AiMagic devices") });
+    expect(s.vault.load()).toEqual(previous);
+    expect(s.vault.save).not.toHaveBeenCalled();
+    expect(s.fetch.mock.calls.filter(([, init]) => init?.method==="POST")).toHaveLength(1);
+  });
+
+  it.each([
+    [409, "SESSION_SUPERSEDED", "superseded", "Another Coatcard installation"],
+    [403, "ACCOUNT_UNAVAILABLE", "account-denied", "Check your account access"],
+    [503, "GATEWAY_UNAVAILABLE", "gateway-unavailable", "Check Live Voice setup"],
+    [503, "UNAVAILABLE", "check-failed", "enrollment service is temporarily unavailable"],
+    [500, "UNEXPECTED", "enrollment-unknown", "Check your AiMagic devices"],
+  ])("gives bounded enrollment recovery for %s %s without another POST", async (status, code, reason, copy) => {
+    const s = setup();
+    s.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({ available: true }))
+      .mockResolvedValueOnce(response({code,error:"raw service details not displayed"},status));
+    expect(await s.live.enroll()).toMatchObject({ok:false,reason,error:expect.stringContaining(copy)});
+    expect(s.vault.save).not.toHaveBeenCalled();
+    expect(s.fetch).toHaveBeenCalledTimes(3);
+  });
   it("stores the authoritative renewal expiration and never posts expired material after restart", async () => {
     const s = setup();
     const refreshExpiry = now + 1_800_000;
@@ -107,13 +177,13 @@ describe("explicit Coatcard Live enrollment", () => {
   it.each([
     [200, { product: "coatcard", capabilities: { live: true } }, "enrolled", true],
     [401, { error: "installation_revoked", code: "UNAUTHORIZED" }, "revoked", false],
-    [401, { error: "token_expired", code: "UNAUTHORIZED" }, "unavailable", false],
+    [401, { error: "token_expired", code: "UNAUTHORIZED" }, "enrolled", true],
     [503, { error: "unavailable" }, "unavailable", false],
   ] as const)("checks saved native enrollment remotely without rotation or writes (%s)", async (status, body, enrollment, enrolled) => {
     const s = setup(saved);
     s.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({ available: true }))
       .mockResolvedValueOnce(response(body, status));
-    expect(await s.live.status()).toMatchObject({ available: enrolled, enrolled, enrollment });
+    expect(await s.live.status()).toMatchObject({ available: status === 200, enrolled, enrollment });
     expect(s.fetch.mock.calls.map(([url]) => url)).toEqual([
       origin + "/auth/me", origin + "/auth/v2/coatcard/live/availability", origin + "/v1/ai/status",
     ]);
@@ -130,10 +200,13 @@ describe("explicit Coatcard Live enrollment", () => {
     expect(await off.live.status()).toMatchObject({ enrolled: false, enrollment: "unavailable" });
     expect(off.fetch).toHaveBeenCalledTimes(2);
 
-    const expired = setup({ ...saved, expiresAt: now });
+    const expired = setup({ ...saved, expiresAt: now, refreshExpiresAt:now + 60_000 });
     expired.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({ available: true }));
-    expect(await expired.live.status()).toMatchObject({ enrolled: false, enrollment: "unavailable" });
+    expect(await expired.live.status()).toMatchObject({ available:false, enrolled:true, enrollment:"enrolled", reason:"renewal-needed" });
     expect(expired.fetch).toHaveBeenCalledTimes(2);
+    expired.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({ available: true }));
+    expect(await expired.live.enroll()).toMatchObject({ ok:false, reason:"renewal-needed" });
+    expect(expired.confirm).not.toHaveBeenCalled();
   });
   it("fails closed on absent deployment preflight without consent, enrollment or stored writes", async () => {
     const s = setup();

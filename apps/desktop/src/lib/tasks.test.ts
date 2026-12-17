@@ -31,6 +31,17 @@ describe("normalize", () => {
 });
 
 describe("reduceTasks", () => {
+  it("applies authoritative task output reset and cannot reintroduce stale snapshot or duplicate replacement", () => {
+    let s = withTask();
+    s = reduceTasks(s, { type: "output", taskId: "a", text: "discarded", revision: 1 });
+    s = reduceTasks(s, { type: "output", taskId: "a", text: "", replace: true, revision: 2 });
+    s = reduceTasks(s, { type: "detail", id: "a", task: t({ output: "discarded", outputRevision: 1 }) });
+    expect(s.detail.a.output).toBe("");
+    const text = { type: "output" as const, taskId: "a", text: "replacement", revision: 3 };
+    s = reduceTasks(s, text);
+    s = reduceTasks(s, text);
+    expect(s.detail.a.output).toBe("replacement");
+  });
   it("list marks loaded; non-array only marks loaded", () => {
     expect(reduceTasks(EMPTY_TASKS, { type: "list", tasks: null }).loaded).toBe(true);
     expect(withTask().tasks).toHaveLength(1);

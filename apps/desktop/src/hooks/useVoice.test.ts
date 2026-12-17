@@ -45,11 +45,12 @@ function fixture() {
   harness.active = "chat";
   harness.modal = false;
   harness.prepare.mockReset();
+  vi.mocked(notify.push).mockClear();
   const handlers = new Map<string, (e: any) => void>();
   vi.stubGlobal("window", { addEventListener: (name: string, fn: (e: any) => void) => handlers.set(name, fn) });
   vi.stubGlobal("document", { querySelector: () => harness.modal ? {} : null });
   let event!: (name: string, payload?: unknown) => void;
-  const tp = { request: vi.fn(async (_method?: string, _payload?: unknown, _deadline?: number) => ({ ok: true })), call: vi.fn(), onEvent: (fn: typeof event) => { event = fn; } };
+  const tp = { request: vi.fn(async (_method?: string, _payload?: unknown, _deadline?: number) => ({ ok: true } as { ok: boolean; state?: string; code?: string })), call: vi.fn(), onEvent: (fn: typeof event) => { event = fn; } };
   const render = () => { harness.i = 0; return useVoice(tp as any, () => {}); };
   const key = (target: unknown = null) => {
     const preventDefault = vi.fn();
@@ -136,10 +137,58 @@ it("LIVE-11 flags a missing PTT tail and sends one end without starting another 
   f.space("keyup");
   f.space("keydown");
   f.space("keyup");
-  expect(f.tp.call).not.toHaveBeenCalledWith("voice.audioEnd", {});
+  expect(f.tp.request.mock.calls.filter(([method]) => method === "voice.audioEnd")).toHaveLength(0);
+  f.tp.request.mockResolvedValueOnce({ ok: true, state: "queued" });
   finish("incomplete");
-  await vi.waitFor(() => expect(f.tp.call.mock.calls.filter(([method]) => method === "voice.audioEnd")).toHaveLength(1));
+  await vi.waitFor(() => expect(f.tp.request.mock.calls.filter(([method]) => method === "voice.audioEnd")).toHaveLength(1));
   expect(vi.mocked(notify.push)).toHaveBeenCalledWith(expect.objectContaining({ key: "voice-mic-tail", tone: "warn" }));
+});
+
+async function activePtt() {
+  const f = fixture();
+  harness.prepare.mockResolvedValue({ ok: true });
+  f.render();
+  await f.render().pushToTalk(true);
+  f.space("keydown");
+  harness.audio.muted = false;
+  harness.audio.setOpen = vi.fn(async (open: boolean) => { harness.audio.muted = !open; });
+  return f;
+}
+
+it.each(["no_audio", "queued"] as const)("LIVE-10 leaves the active connection healthy on %s", async state => {
+  const f = await activePtt();
+  f.tp.request.mockResolvedValueOnce({ ok: true, state });
+  f.space("keyup");
+  await vi.waitFor(() => expect(f.tp.request).toHaveBeenCalledWith("voice.audioEnd", {}, 1_500));
+  expect(f.render().live).toBe(true);
+  expect(f.tp.call).not.toHaveBeenCalled();
+  expect(notify.push).not.toHaveBeenCalled();
+});
+
+it("LIVE-10 stops once when older/unsupported or uncertain receipt cannot finish the turn", async () => {
+  const f = await activePtt();
+  f.tp.request.mockResolvedValueOnce({ ok: true }); // old optimistic sidecar reply is not evidence
+  f.space("keyup");
+  await vi.waitFor(() => expect(f.render().live).toBe(false));
+  expect(f.tp.call).toHaveBeenCalledExactlyOnceWith("voice.stop", { graceful: false });
+  expect(notify.push).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ key: "voice-audio-end" }));
+  expect(f.tp.request.mock.calls.filter(([method]) => method === "voice.audioEnd")).toHaveLength(1);
+});
+
+it("LIVE-10 close-first and later request rejection yield one notice and no replay", async () => {
+  const f = await activePtt();
+  let reject!: (error: Error) => void;
+  f.tp.request.mockImplementationOnce(() => new Promise((_, no) => { reject = no; }));
+  f.space("keyup");
+  await vi.waitFor(() => expect(f.tp.request).toHaveBeenCalledWith("voice.audioEnd", {}, 1_500));
+  f.event("voice.closed", { code: "upstream_failed" });
+  expect(notify.push).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ key: "voice-audio-end" }));
+  await f.render().toggleVoice();
+  reject(new Error("late fixture transport loss"));
+  await Promise.resolve(); await Promise.resolve();
+  expect(f.render().live).toBe(true);
+  expect(f.tp.call).not.toHaveBeenCalled();
+  expect(notify.push).toHaveBeenCalledOnce();
 });
 
 it("LIVE-13 closes the connected gateway when microphone permission times out", async () => {

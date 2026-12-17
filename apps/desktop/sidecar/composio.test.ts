@@ -74,6 +74,16 @@ describe("Composio sidecar", () => {
   });
 
 
+  it("CA06 uses the read-only exact status for a generic catalogue toolkit", async () => {
+    vi.stubEnv("AIMAGIC_TOKEN", "fixture-account-token");
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ toolkit: "slack", connectionState: "connected" }));
+    vi.stubGlobal("fetch", fetcher);
+    await expect(getComposioToolkitStatus("slack")).resolves.toBe("connected");
+    await expect(getComposioToolkitStatus("invalid toolkit")).resolves.toBe("unknown");
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(String(fetcher.mock.calls[0]?.[0])).toMatch(/toolkit-status\?toolkit=slack$/);
+  });
+
   it("strips legacy direct settings from only the supplied process env", () => {
     const fixture = { GMAIL_APP_PASSWORD: "legacy-one", GITHUB_TOKEN: "legacy-two", GH_TOKEN: "legacy-three", NOTION_TOKEN: "legacy-four",
       COATCARD_MAIL_PROVIDER: "gmail", AIMAGIC_TOKEN: "current-identity", COATCARD_MODELS: "existing-model", KEEP: "unchanged" };

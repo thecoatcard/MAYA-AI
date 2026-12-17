@@ -1,13 +1,26 @@
 import { expect, it } from "vitest";
 import { TurnTracker, type TurnOutcome } from "../../sidecar/turn.js";
 import { reduceTurns } from "../hooks/useTurns.js";
-import { turnTokenDetail } from "./WorkLog.js";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { WorkLog, turnTokenDetail } from "./WorkLog.js";
 
 function fixture() {
   let state: ReturnType<typeof reduceTurns> = {};
   const tracker = new TurnTracker("fixture", (event, payload) => { state = reduceTurns(state, event, payload); });
   return { tracker, get: () => state.fixture! };
 }
+
+it("shows measured model activity without requiring or inventing a tool trace", () => {
+  const f = fixture();
+  f.tracker.usage({ outputTokens: 20 }, 500);
+  f.tracker.end();
+  expect(f.get().steps).toEqual([]);
+  const html = renderToStaticMarkup(createElement(WorkLog, { turn: f.get() }));
+  expect(html).toContain('aria-label="Model activity"');
+  expect(html).toContain("40.0 reported tok/s");
+  expect(html).not.toContain("Recorded steps");
+});
 
 it("shows only provider-reported throughput across matching positive model windows", () => {
   const f = fixture();

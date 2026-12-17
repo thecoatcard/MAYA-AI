@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { registerSecret } from "@coatcard/core";
 import { gatewayFetch, normalizeBaseUrl } from "@coatcard/models/gateway-policy";
-import type { VoiceEventsLike, VoiceSessionLike } from "./rpc.js";
+import type { VoiceAudioEndReceipt, VoiceEventsLike, VoiceSessionLike } from "./rpc.js";
 import { voiceDisconnectNotice, type LiveCloseCause } from "../shared/liveAvailability.js";
 
 const CONNECT_PATH = "/v1/ai/live/connect";
@@ -143,6 +143,7 @@ export async function startCoatcardLive(o: LiveGatewayOptions): Promise<VoiceSes
     }
     let helloSent = false, ready = false, closed = false, hasAudio = false, warnedDraining = false, limitAnnounced = false;
     let closing: ReturnType<typeof setTimeout> | undefined;
+    let audioEndFailure: Extract<VoiceAudioEndReceipt, { ok: false }> | undefined;
     let turnText = "", turnTextTruncated = false, hasOutputTranscript = false;
     function resetTurnText() {
       turnText = "";
@@ -176,19 +177,23 @@ export async function startCoatcardLive(o: LiveGatewayOptions): Promise<VoiceSes
     }
     function abortStart() { finish(CLOSED, startSignal.reason); }
     function abortActive() { finish(CLOSED, o.signal.reason); }
-    function send(value: string | Uint8Array): boolean {
-      if (closed || closing || socket.readyState !== 1) return false;
+    function queueFrame(value: string | Uint8Array, closeOnFailure = true): "queued" | "not_sent" | "delivery_unknown" {
+      if (closed || closing || socket.readyState !== 1) return "not_sent";
       const bytes = typeof value === "string" ? Buffer.byteLength(value) : value.byteLength;
       if (bytes > maxMessage || socket.bufferedAmount > maxMessage - bytes) {
-        const message = "AiMagic Live connection could not keep up. Start voice again to reconnect.";
-        finish(message, new Error(message), "backpressure"); return false;
+        if (closeOnFailure) {
+          const message = "AiMagic Live connection could not keep up. Start voice again to reconnect.";
+          finish(message, new Error(message), "backpressure");
+        }
+        return "not_sent";
       }
-      try { socket.send(typeof value === "string" ? value : Uint8Array.from(value)); return true; }
-      catch { finish(CLOSED); return false; }
+      try { socket.send(typeof value === "string" ? value : Uint8Array.from(value)); return "queued"; }
+      catch { if (closeOnFailure) finish(CLOSED); return "delivery_unknown"; }
     }
+    const send = (value: string | Uint8Array) => queueFrame(value) === "queued";
     const connection: VoiceSessionLike = {
       sendAudio(pcm) {
-        if (!ready || pcm.byteLength < 2 || pcm.byteLength % 2) return false;
+        if (!ready || audioEndFailure || pcm.byteLength < 2 || pcm.byteLength % 2) return false;
         for (let off = 0; off < pcm.byteLength; off += packetBytes) {
           if (!send(pcm.subarray(off, off + packetBytes))) return false;
           hasAudio = true;
@@ -196,14 +201,18 @@ export async function startCoatcardLive(o: LiveGatewayOptions): Promise<VoiceSes
         return true;
       },
       endAudio() {
-        if (!hasAudio || closed) return;
+        if (audioEndFailure) return audioEndFailure;
+        if (!ready || closed || closing) return { ok: false, code: "not_sent" };
+        if (!hasAudio) return { ok: true, state: "no_audio" };
+        const state = queueFrame(JSON.stringify({ type: "audio_end" }), false);
+        if (state !== "queued") return (audioEndFailure = { ok: false, code: state });
         hasAudio = false;
-        send(JSON.stringify({ type: "audio_end" }));
+        return { ok: true, state };
       },
       sendText(text) {
         const frame = JSON.stringify({ type: "text", text });
         if (Buffer.byteLength(frame) > maxMessage) return { ok: false, code: "too_large" };
-        if (!ready || !send(frame)) return { ok: false, code: "unavailable" };
+        if (!ready || audioEndFailure || !send(frame)) return { ok: false, code: "unavailable" };
         return { ok: true };
       },
       close() { finish("closed"); },

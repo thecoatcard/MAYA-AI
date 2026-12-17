@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { Transport } from "../transport.js";
+import { RpcError, type Transport } from "../transport.js";
 import { AudioEngine } from "../audio/engine.js";
 import { micOpen } from "../audio/gate.js";
 import { emitLevel, simulatedLevel } from "../audio/levels.js";
@@ -8,6 +8,12 @@ import { notify } from "../lib/workbench/notify.js";
 import { liveAuthorizationNotice, liveStartNotice, voiceDisconnectNotice } from "../../shared/liveAvailability.js";
 import { openSettingsSection } from "../workbench/settingsNav.js";
 import { getAuthApi } from "../lib/auth.js";
+
+function voiceEndProblem(code: unknown) {
+  if (code === "not_sent") return "Live Voice could not send the end of this turn. Check the transcript before repeating it.";
+  if (code === "unsupported") return "This Live Voice connection could not confirm the end of this turn. Check the transcript and restart Voice.";
+  return "Live Voice could not confirm the end of this turn. Check the transcript before repeating it.";
+}
 
 const isTextInput = (t: EventTarget | null) => {
   const el = t as HTMLElement | null;
@@ -47,7 +53,9 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
   const attempt = useRef<AbortController | null>(null);
   const talkRequested = useRef(false);
   const pttRequested = useRef(false);
-  const pttEnding = useRef<{ owner: number } | null>(null);
+  const pttEnding = useRef<{ owner: number; dispatching: boolean } | null>(null);
+  const desiredMicOpen = useRef(false);
+  desiredMicOpen.current = live && micOpen({ talking, userMuted: muted, handsFree, pttHeld });
   const onT = useRef(onTranscript);
   onT.current = onTranscript;
   const sim = useRef({ talking: false, muted: false, speakUntil: 0 });
@@ -74,14 +82,6 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
     audio.onPlaybackFailure = error => reportPlayback(error, sessionEpoch.current);
     return () => { audio.onPlaybackDrained = undefined; audio.onPlaybackFailure = undefined; };
   }, [audio, reportPlayback]);
-
-  // One place decides whether mic audio flows.
-  useEffect(() => {
-    const open = live && micOpen({ talking, userMuted: muted, handsFree, pttHeld });
-    const wasOpen = !audio.muted;
-    void audio.setOpen(open);
-    if (wasOpen && !open && live && !tp.mock) tp.call("voice.audioEnd", {});
-  }, [audio, tp, live, talking, muted, handsFree, pttHeld]);
 
   useEffect(() => tp.onEvent((ev, d) => {
     if (!tp.mock && !liveRef.current && (!attempt.current || attempt.current.signal.aborted)) {
@@ -121,6 +121,9 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
       const completed = ev === "voice.closed" && d?.code === "completed";
       const sessionLimit = ev === "voice.closed" && d?.code === "session_limit";
       const drain = !tp.mock && liveRef.current && (completed || sessionLimit);
+      const ending = pttEnding.current;
+      const endWasUnconfirmed = ending?.owner === sessionEpoch.current && ending.dispatching && !completed && !sessionLimit;
+      pttEnding.current = null;
       clearTimeout(deadlineWarning.current);
       sessionEpoch.current++;
       setCaption(null);
@@ -133,13 +136,16 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
       setStatus(completed ? "idle" : "disconnected");
       if (!tp.mock && !completed) notify.push(sessionLimit
         ? { tone: "info", key: "voice-disconnected", text: "This Live Voice session reached its limit. Start Voice again to continue." }
-        : { tone: "error", key: "voice-disconnected", text: voiceDisconnectNotice(d?.error?.kind, d?.code) });
+        : endWasUnconfirmed
+          ? { tone: "error", key: "voice-audio-end", text: voiceEndProblem("delivery_unknown") }
+          : { tone: "error", key: "voice-disconnected", text: voiceDisconnectNotice(d?.error?.kind, d?.code) });
     }
   }), [tp, audio, reportPlayback]);
 
   const endSession = useCallback((graceful: boolean) => {
     clearTimeout(deadlineWarning.current);
     sessionEpoch.current++;
+    pttEnding.current = null;
     setCaption(null);
     attempt.current?.abort();
     starting.current = null;
@@ -151,6 +157,42 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
   }, [tp, audio]);
 
   const stopSession = useCallback(() => endSession(true), [endSession]);
+
+  const finishAudio = useCallback((flushTail: boolean) => {
+    const owner = sessionEpoch.current;
+    if (pttEnding.current?.owner === owner) return;
+    const ending: NonNullable<typeof pttEnding.current> = { owner, dispatching: false };
+    pttEnding.current = ending;
+    const current = () => liveRef.current && sessionEpoch.current === owner && pttEnding.current === ending;
+    const fail = (code: unknown) => {
+      if (!current()) return;
+      endSession(false);
+      setStatus("unavailable");
+      notify.push({ tone: "error", key: "voice-audio-end", text: voiceEndProblem(code) });
+    };
+    void (async () => {
+      const tail = await audio.setOpen(false, flushTail);
+      if (!current() || tp.mock || tail === "cancelled") return;
+      if (tail === "incomplete") notify.push({ tone: "warn", key: "voice-mic-tail", text: "The end of this voice turn may be missing. Check the transcript before repeating anything." });
+      ending.dispatching = true;
+      const receipt = await tp.request<{ ok?: boolean; state?: string; code?: string }>("voice.audioEnd", {}, 1_500);
+      if (receipt?.ok !== true || (receipt.state !== "queued" && receipt.state !== "no_audio")) fail(receipt?.code);
+    })().catch(error => fail(error instanceof RpcError ? error.code : "delivery_unknown")).finally(() => {
+      if (!current()) return;
+      pttEnding.current = null;
+      // An explicitly unmuted hands-free session may reopen only after the end marker settles.
+      // A PTT press ignored during this boundary never restarts on its own.
+      if (handsFreeRef.current && desiredMicOpen.current) void audio.setOpen(true);
+    });
+  }, [audio, tp, endSession]);
+
+  // One place decides whether mic audio flows between explicit PTT releases.
+  useEffect(() => {
+    const open = desiredMicOpen.current;
+    if (pttEnding.current?.owner === sessionEpoch.current) return;
+    if (!open && !audio.muted && live && !tp.mock) finishAudio(false);
+    else void audio.setOpen(open);
+  }, [audio, tp, live, talking, muted, handsFree, pttHeld, finishAudio]);
 
   const ensureVoice = useCallback(() => {
     if (liveRef.current) return Promise.resolve(true);
@@ -269,14 +311,7 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
       pttRequested.current = false; setPttHeld(false);
       if (!handsFreeRef.current && starting.current) endSession(false);
       else {
-        if (!audio.muted && liveRef.current) {
-          const ending = pttEnding.current = { owner: sessionEpoch.current };
-          void audio.setOpen(false, intentional).then((receipt) => {
-            if (pttEnding.current !== ending || ending.owner !== sessionEpoch.current || !liveRef.current || tp.mock || receipt === "cancelled") return;
-            if (receipt === "incomplete") notify.push({ tone: "warn", key: "voice-mic-tail", text: "The end of this voice turn may be missing. Check the transcript before repeating anything." });
-            tp.call("voice.audioEnd", {});
-          }).finally(() => { if (pttEnding.current === ending) pttEnding.current = null; });
-        }
+        if (!audio.muted && liveRef.current) finishAudio(intentional);
         void open(false);
       }
     };
@@ -284,7 +319,7 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
     const blur = () => release(false);
     window.addEventListener("blur", blur);
     return () => { window.removeEventListener("keydown", down); window.removeEventListener("keyup", up); window.removeEventListener("blur", blur); };
-  }, [audio, open, endSession, tp]);
+  }, [audio, open, endSession, finishAudio]);
 
   // Mock mode has no real audio: simulate mic and playback levels so the voice visuals can be exercised.
   useEffect(() => {

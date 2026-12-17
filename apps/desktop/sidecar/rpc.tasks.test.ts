@@ -97,6 +97,34 @@ describe("background task admission ownership", () => {
   });
 });
 
+it("retracts only discarded stream text from the task log and its saved copy", async () => {
+  const s = await setup(h => ({ send: async () => {
+    h.onDelta({ type: "text", text: "Accepted outline. " });
+    h.onToolStart("read_file", { path: "fixture.txt" }, "accepted");
+    h.onToolEnd("read_file", { path: "fixture.txt" }, { ok: true, ms: 10 }, "accepted");
+    h.onDelta({ type: "text", text: "Discarded stream draft. ".repeat(1000) });
+    h.onUsage(); // a discarded reply may still report billing; not a text commit
+    h.onDelta({ type: "reset" });
+    h.onDelta({ type: "reset" });
+    h.onDelta({ type: "text", text: "Replacement text." });
+    return "Replacement text.";
+  } }));
+  try {
+    const { id } = await s.ok("tasks.create", { prompt: "Write an outline" });
+    await s.ok("tasks.start", { id });
+    await until(() => s.rpc.tasks.runningCount() === 0);
+    const final = "Accepted outline. Replacement text.";
+    expect(await s.ok("tasks.get", { id })).toMatchObject({ output: final, outputRevision: 4 });
+    const output = s.of("task.output");
+    expect(output.filter(e => e.replace)).toEqual([{ taskId: id, text: "Accepted outline. ", replace: true, revision: 3 }]);
+    expect(output.at(-1)).toEqual({ taskId: id, text: "Replacement text.", revision: 4 });
+    await until(async () => { try {
+      const stored = JSON.parse(await readFile(join(s.cwd, ".coatcard", "tasks.json"), "utf8")).tasks[0];
+      return stored.status === "done" && stored.output === final && stored.outputRevision === 4;
+    } catch { return false; } });
+  } finally { await s.rpc.shutdown(); }
+});
+
 describe("background provider task failures", () => {
   it.each([
     { status: 429, code: "DAILY_LIMIT_EXCEEDED", retryAfterMs: 240_000, title: "Daily quota reached", kind: "models_quota", hint: "~4 min" },
