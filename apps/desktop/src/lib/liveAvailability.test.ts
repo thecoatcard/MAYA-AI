@@ -7,6 +7,10 @@ describe("Live Voice release gate", () => {
   });
   it("does not expose raw connection details or mislabel microphone errors", () => {
     expect(liveStartNotice(new Error("private network detail"), false)).not.toContain("private network detail");
-    expect(liveStartNotice(null, true)).toMatch(/microphone permissions/);
+    expect(liveStartNotice(null, true)).toMatch(/audio processing/);
+    expect(liveStartNotice({ name: "NotAllowedError" }, true)).toMatch(/permission was denied/);
+    expect(liveStartNotice({ name: "NotFoundError" }, true)).toMatch(/No supported microphone/);
+    expect(liveStartNotice({ name: "NotReadableError" }, true)).toMatch(/Close other apps/);
+    expect(liveStartNotice({ name: "TimeoutError" }, true)).toMatch(/too long/);
   });
 });

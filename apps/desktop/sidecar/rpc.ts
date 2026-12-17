@@ -18,7 +18,8 @@ import { WorkspaceRunLedger } from "./workspace-run-ledger.js";
 import { guardedWorkerStatus } from "./guarded-workers.js";
 import type { AgentOptions } from "@coatcard/core";
 import { RagManager, type RagApi } from "./rag.js";
-import { redactSecrets, jobOutput, killJob, listJobsFor, onJobEvent, shutdownJobs } from "@coatcard/tools-fs";
+import { redactSecrets, jobOutput, killJob, listJobsFor, onJobEvent, shutdownJobs, stripAttachments } from "@coatcard/tools-fs";
+import { splitAttachments } from "../shared/inlineAttachments.js";
 import { ActivityLog, summarizeArgs } from "./activity.js";
 import { listArtifacts } from "./artifacts.js";
 import { deleteArtifact, previewArtifact, renameArtifact, revealArtifact } from "./artifactOps.js";
@@ -26,7 +27,7 @@ import { CONNECTION_IDS, TEST_TIMEOUT_MS, connectionStatus, testConnection, type
 import { composioRequest, reviewedComposioActions, setComposioReadTrust } from "./composio.js";
 import { SECRETS_UNAVAILABLE, SecretsApplier } from "./secrets.js";
 import { settingsFromEnv } from "./env.js";
-import { memoryGet, memorySet, MEMORY_MAX_BYTES } from "./memory.js";
+import { memoryGet, memorySet, MEMORY_FILE, MEMORY_MAX_BYTES } from "./memory.js";
 import { autoTitle, memorySessionStore, type SessionStore } from "./sessions.js";
 import { TaskManager, TASK_LIMITS, type TaskAgentHandlers as TaskManagerHandlers, type TaskAgentLike, type TaskTodo } from "./tasks.js";
 import { TurnTracker, VoiceSteps } from "./turn.js";
@@ -57,11 +58,15 @@ export interface VoiceEventsLike {
   onChatRequest?(request: string, signal: AbortSignal): Promise<string>;
   onTurnComplete?(): void;
   onInterrupted(): void;
+  onCaption?(text: string, role: "user" | "model"): void;
+  onTurnComplete?(): void;
   onToolStatus?(name: string, status: "run" | "denied" | "error" | "done"): void;
   onReconnect?(i: { from: string; to: string; reason: string }): void;
-  onClose(reason: string): void;
+  onAuthExpiring?(info: { expiresAt: string; graceMs: number }): void;
+  onClose(reason: string, code?: "draining" | "backpressure"): void;
 }
-export interface VoiceSessionLike { endAudio?(): void; sendAudio(p: Uint8Array): void; sendText(t: string): void; close(): void }
+type VoiceTextReceipt = { ok: true } | { ok: false; code: "too_large" | "unavailable" };
+export interface VoiceSessionLike { sendAudio(p: Uint8Array): boolean | void; endAudio?(): void; sendText(t: string): VoiceTextReceipt | void; close(): void }
 export type DeltaLike = { type: "text"; text: string } | { type: "thought"; text: string } | { type: "reset" };
 export interface TextAgentLike {
   send(text: string, opts?: { thinking?: boolean; images?: ImagePart[] }): Promise<string>;
@@ -186,7 +191,7 @@ const imagesInput = z.array(imageInput).max(IMAGE_LIMITS.count);
 const modeEnum = z.enum(PERMISSION_MODES as unknown as [PermissionMode, ...PermissionMode[]]);
 const taskScope = (id: string) => `task-${id}`;
 const schemas = {
-  "chat.send": z.object({ text: z.string().max(LIMITS.chatText), thinking: z.boolean().optional(), images: imagesInput.optional() }).refine((v) => v.text.length >= 1 || (v.images?.length ?? 0) > 0, { message: "text must not be empty" }),
+  "chat.send": z.object({ text: z.string().max(LIMITS.chatText), thinking: z.boolean().optional(), images: imagesInput.optional(), submissionId: z.string().regex(/^[a-z0-9-]{1,64}$/i).optional() }).refine((v) => v.text.length >= 1 || (v.images?.length ?? 0) > 0, { message: "text must not be empty" }),
   "chat.abort": empty,
   "workspace.get": empty,
   "workspace.set": z.object({ path: z.string().min(1).max(LIMITS.path) }),
@@ -222,7 +227,7 @@ const schemas = {
   "memory.update": z.object({ id: z.string().min(1).max(40), text: z.string().min(1).max(2000).optional(), tags: z.array(z.string().max(30)).max(5).optional() }),
   "memory.delete": z.object({ id: z.string().min(1).max(40) }),
   "memory.get": empty,
-  "memory.set": z.object({ content: z.string().max(MEMORY_MAX_BYTES) }),
+  "memory.set": z.object({ content: z.string().max(MEMORY_MAX_BYTES), expectedPath: z.string().min(1).max(LIMITS.path).optional() }),
   "connections.status": empty,
   "composio.toolkits": z.object({ search: z.string().max(100).optional(), cursor: z.string().max(300).optional() }).strict(),
   "composio.connect": z.object({ toolkit: z.string().regex(/^[a-z][a-z0-9_-]{0,79}$/i) }).strict(),
@@ -307,6 +312,8 @@ export class Rpc {
   private instagramDraft?: AbortController;
   private chatQueue: Promise<unknown> = Promise.resolve();
   private voiceTranscript: Message[] = [];
+  private voiceUtterance = 0;
+  private voiceEpochs = new WeakMap<Message, number>();
   private voiceSaveTimer?: ReturnType<typeof setTimeout>;
   private chatsInFlight = 0;
   private thinkingOn = false;
@@ -716,9 +723,12 @@ export class Rpc {
   }
 
   private recordVoiceTranscript(role: Message["role"], text: string, spoken = true) {
-    if (!text || (!this.sid && !text.trim())) return;
+    if (!text.trim()) return;
     this.sid ??= this.newId();
-    this.voiceTranscript.push({ role, ...(spoken ? { via: "voice" } : {}), parts: [{ type: "text", text }] });
+    const addition = { createdAt: Date.now() };
+    const message: Message = { ...addition, role, ...(spoken ? { via: "voice" as const } : {}), parts: [{ type: "text", text }] };
+    if (spoken) this.voiceEpochs.set(message, this.voiceUtterance);
+    this.voiceTranscript.push(message);
     this.voiceSaveTimer ??= setTimeout(() => { void this.flushVoiceTranscript(); }, 250);
   }
 
@@ -735,8 +745,12 @@ export class Rpc {
         for (const message of batch) {
           const last = history.at(-1);
           const previous = last?.parts[0], next = message.parts[0];
-          if (message.via === "voice" && last?.via === "voice" && last.role === message.role && previous?.type === "text" && next?.type === "text") {
-            last.parts = [{ type: "text", text: previous.text + next.text }];
+          if (message.via === "voice" && last?.via === "voice" && last.role === message.role && this.voiceEpochs.get(last) === this.voiceEpochs.get(message) &&
+            previous?.type === "text" && next?.type === "text") {
+            const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
+            const joined = /\s$/u.test(previous.text) || /^[\s\p{P}]/u.test(next.text) ||
+              (cjk.test(previous.text.at(-1) ?? "") && cjk.test(next.text[0] ?? "")) ? "" : " ";
+            last.parts = [{ type: "text", text: previous.text + joined + next.text }];
           } else if (next?.type === "text" && next.text.trim()) history.push(message);
         }
         await this.autosave(agent, sid, cwd, true);
@@ -855,7 +869,7 @@ export class Rpc {
             assertCurrent();
           }
         }
-        this.emit("chat.user", { text: prep.display, mentions: prep.mentions, ...(imageParts.length ? { images: imageRefs({ role: "user", parts: imageParts }) } : {}) });
+        this.emit("chat.user", { text: prep.display, mentions: prep.mentions, ...(p.submissionId ? { submissionId: p.submissionId } : {}), ...(imageParts.length ? { images: imageRefs({ role: "user", parts: imageParts }) } : {}) });
         for (const w of prep.warnings) this.emit("notice", { level: "warn", message: redactSecrets(w).slice(0, 300) });
         void this.queueChat((prep.send ?? p.text) || "See the attached image.", p.thinking === true, imageParts);
         return { ok: true };
@@ -924,8 +938,16 @@ export class Rpc {
         this.sTitle = s.renamed ? s.title : s.title.trim().slice(0, 60);
         this.emitSession();
         const messages = s.history
-          .map((m) => { const images = imageRefs(m); return { role: m.role, text: m.parts.filter((x) => x.type === "text").map((x) => (x as { text: string }).text).join(""), ...(m.via === "voice" ? { via: m.via } : {}), ...(images.length ? { images } : {}) }; })
-          .filter((m) => m.text.trim() || m.images);
+          .map((m) => {
+            const images = imageRefs(m);
+            const raw = m.parts.filter((part) => part.type === "text").map((part) => (part as { text: string }).text).join("");
+            const fromUser = m.role === "user" && m.via !== "voice";
+            const display = fromUser ? splitAttachments(raw) : { files: [], body: raw };
+            return { role: m.role, text: fromUser ? stripAttachments(display.body) : display.body, ...(display.files.length ? { attachmentNames: display.files } : {}),
+              ...(typeof m.createdAt === "number" && Number.isFinite(m.createdAt) && m.createdAt > 0 ? { createdAt: m.createdAt } : {}),
+              ...(m.via === "voice" ? { via: m.via } : {}), ...(images.length ? { images } : {}) };
+          })
+          .filter((m) => m.text.trim() || m.images || m.attachmentNames);
         return { id: s.id, title: this.sTitle, messages, todos };
       }
       case "sessions.delete": {
@@ -1054,6 +1076,9 @@ export class Rpc {
       case "memory.get":
         return memoryGet(cwd);
       case "memory.set": {
+        if (p.expectedPath !== undefined && p.expectedPath !== join(cwd, MEMORY_FILE)) {
+          throw new Error("The working folder changed. Reopen those project notes before saving.");
+        }
         const r = await memorySet(cwd, p.content);
         this.activity.push("session", "Memory (COATCARD.md) updated", "ok");
         return r;
@@ -1130,6 +1155,7 @@ export class Rpc {
         const start = new AbortController();
         this.voiceStarting = start;
         const gen = ++this.voiceGen;
+        this.voiceUtterance++;
         const current = this.workspacePilotCurrent(cwd);
         const vsteps = (this.voiceSteps = new VoiceSteps(this.emit));
         const pilotTools = voiceFilePilotEnabled(this.env) ? createVoiceFilePilot({
@@ -1161,8 +1187,9 @@ export class Rpc {
                 const result = await this.queueChat(request, this.voiceThinking, [], { gen, signal });
                 return redactSecrets(result || "No result was returned.").slice(0, 8000);
               },
-              onTurnComplete: () => { if (gen === this.voiceGen) this.emit("voice.turnComplete", {}); },
-              onInterrupted: () => { if (gen === this.voiceGen) this.emit("voice.interrupted", {}); },
+              onCaption: (text, role) => { if (gen === this.voiceGen) this.emit("voice.caption", { text: text.slice(0, 500), role }); },
+              onTurnComplete: () => { if (gen === this.voiceGen) { this.voiceUtterance++; this.emit("voice.turnComplete", {}); } },
+              onInterrupted: () => { if (gen === this.voiceGen) { this.voiceUtterance++; this.emit("voice.interrupted", {}); } },
               onToolStatus: (name, status) => {
                 if (gen !== this.voiceGen) return;
                 vsteps.status(name, status);
@@ -1174,7 +1201,8 @@ export class Rpc {
                 this.emit("voice.reconnect", i);
                 this.activity.push("voice", "Voice reconnected", "reconnect");
               },
-              onClose: (reason) => {
+              onAuthExpiring: (info) => { if (gen === this.voiceGen && this.voice) this.emit("voice.authExpiring", info); },
+              onClose: (reason, code) => {
                 if (gen !== this.voiceGen) return; // stale session
                 this.voiceGen++; // invalidate callbacks and a start resolving after close
                 this.voice = undefined;
@@ -1182,7 +1210,7 @@ export class Rpc {
                 this.denyPending("voice");
                 const r = shortDetail(reason, 300);
                 const ue = describeError(reason);
-                this.emit("voice.closed", { reason: r, ...(ue.kind !== "unknown" && ue.kind !== "cancelled" ? { error: { ...ue, detail: undefined } } : {}) });
+                this.emit("voice.closed", { reason: r, ...(code ? { code } : {}), ...(ue.kind !== "unknown" && ue.kind !== "cancelled" ? { error: { ...ue, detail: undefined } } : {}) });
                 this.activity.push("voice", "Voice closed", "closed");
               },
             },
@@ -1202,17 +1230,26 @@ export class Rpc {
       case "voice.thinking":
         this.voiceThinking = p.enabled;
         return { ok: true };
+      case "voice.audio": {
+        const pcm = Buffer.from(p.pcmBase64, "base64");
+        if (pcm.byteLength < 2 || pcm.byteLength % 2 || pcm.toString("base64") !== p.pcmBase64) {
+          return { ok: false, code: "invalid_pcm" };
+        }
+        if (!this.voice || this.voice.sendAudio(pcm) === false) return { ok: false, code: "unavailable" };
+        return { ok: true };
+      }
       case "voice.audioEnd":
         this.voice?.endAudio?.();
         return { ok: !!this.voice };
-      case "voice.audio":
-        this.voice?.sendAudio(new Uint8Array(Buffer.from(p.pcmBase64, "base64")));
-        return { ok: !!this.voice };
       case "voice.text":
-        if (!this.voice) throw new Error("voice not started");
-        this.voice.sendText(p.text);
-        this.recordVoiceTranscript("user", p.text, false);
-        return { ok: true };
+        if (!this.voice) return { ok: false, code: "unavailable" };
+        {
+          const receipt = this.voice.sendText(p.text);
+          if (receipt && !receipt.ok) return receipt;
+          this.voiceUtterance++;
+          this.recordVoiceTranscript("user", p.text, false);
+          return { ok: true };
+        }
       case "voice.stop": {
         const v = this.voice;
         this.voice = undefined;

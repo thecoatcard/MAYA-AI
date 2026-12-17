@@ -11,6 +11,15 @@ describe("describeError", () => {
     expect(u.hint).toMatch(/~40 min.*AiMagic/);
     expect(JSON.stringify(u)).not.toMatch(/#1/);
   });
+  it("does not turn missing or unknown model failure evidence into quota advice", () => {
+    for (const cause of ["unknown", undefined]) {
+      const error = Object.assign(new Error(), { code: "MODELS_UNAVAILABLE", summary: { cause, slots: 0, counts: {} } });
+      const u = describeError(error);
+      expect(u.kind).toBe("models_unavailable");
+      expect(u.title).toBe("No AI model is ready");
+      expect(JSON.stringify(u)).not.toMatch(/quota|upgrade/);
+    }
+  });
   it("overloaded", () => expect(describeError(mu("overload", 20_000))).toMatchObject({ kind: "models_overloaded", retryable: true }));
   it("all keys rejected", () => expect(describeError(mu("auth"))).toMatchObject({ kind: "models_auth", retryable: false }));
   it("network", () => expect(describeError(new Error("getaddrinfo ENOTFOUND generativelanguage.googleapis.com")).kind).toBe("network"));

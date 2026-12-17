@@ -7,14 +7,14 @@ export interface ConnectionStatus {
   id: ConnectionId; name: string; configured: boolean; detail: string;
   /** Where the credential comes from: stored by the app ("app") or the environment/.env ("env"). Absent when not configured. */
   source?: Source;
-  /** First 2 / last 2 characters ('ab***yz') or '••••'; never the value. gemini: the first key; gmail: the app password. */
+  /** First 2 / last 2 characters ('ab***yz') or 'ï¿½ï¿½ï¿½ï¿½'; never the value. gemini: the first key; gmail: the app password. */
   masked?: string;
   /** gemini: one entry per key (index = position, usable with connections.test {service:"gemini", index}). */
   keys?: { index: number; masked: string; source: Source }[];
   /** gmail: the mailbox address (not a secret). */
   user?: string;
 }
-export interface TestResult { ok: boolean; message: string; /** Same text as `message`; the field the Settings UI reads. */ detail?: string }
+export interface TestResult { ok: boolean; message: string; /** Same text as `message`; the field the Settings UI reads. */ detail?: string; code?: "TIMEOUT" | "NOT_CONFIGURED" | "UNAVAILABLE" | "FAILED" }
 /** Options of a user-initiated test (gemini: which key). */
 export interface TestOptions { index?: number }
 /** Resolves the source of an env name ("app" = stored by the desktop app). */
@@ -55,9 +55,9 @@ export function connectionStatus(env: NodeJS.ProcessEnv = process.env, sourceOf:
 
 export async function testConnection(id: ConnectionId, probes: Probes, env: NodeJS.ProcessEnv = process.env, timeoutMs = TEST_TIMEOUT_MS, opts: TestOptions = {}): Promise<TestResult> {
   const st = connectionStatus(env).find((s) => s.id === id)!;
-  if (!st.configured) return { ok: false, message: `${st.name} is not configured (${st.detail}).` };
+  if (!st.configured) return { ok: false, code: "NOT_CONFIGURED", message: `${st.name} is not configured (${st.detail}).` };
   const probe = probes[id];
-  if (!probe) return { ok: false, message: `No test available for ${st.name}.` };
+  if (!probe) return { ok: false, code: "UNAVAILABLE", message: `No test available for ${st.name}.` };
   // Mail servers echo app passwords with or without the spaces Google displays: mask both forms.
   const pw = env.GMAIL_APP_PASSWORD?.replace(/\s+/g, "");
   const red = pw ? { ...env, GMAIL_APP_PASSWORD_COMPACT: pw } : env;
@@ -71,7 +71,7 @@ export async function testConnection(id: ConnectionId, probes: Probes, env: Node
     return { ok: true, message: redactSecrets(String(msg), red).slice(0, 300) };
   } catch (e) {
     const raw = e instanceof Error ? e.message : String(e);
-    return { ok: false, message: redactSecrets(raw, red).replace(/\s+/g, " ").slice(0, 300) };
+    return { ok: false, code: ctrl.signal.aborted ? "TIMEOUT" : "FAILED", message: redactSecrets(raw, red).replace(/\s+/g, " ").slice(0, 300) };
   } finally {
     if (timer) clearTimeout(timer);
   }

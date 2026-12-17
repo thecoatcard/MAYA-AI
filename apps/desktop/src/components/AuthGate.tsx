@@ -60,14 +60,32 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
     );
   }
 
+  if (session.sidecarSync === "pending" || session.verification === "unverified" || session.offline) {
+    const pending = session.sidecarSync === "pending";
+    const label = pending ? (session.authenticated ? "Account verified and saved. Local integration sync is pending." : session.verification === "signed-out" ? "Signed out on this device. Local integration sync is pending." : "Local integration sync is pending.") : "Saved sign-in could not be verified. Check your connection and retry.";
+    return <main role="status" style={{ display: "grid", placeContent: "center", gap: 12, height: "100vh" }}>
+      <p>{label}</p>
+      {error && <p role="alert">{error}</p>}
+      <button type="button" disabled={busy} onClick={() => {
+        setBusy(true);
+        const request = ++authGeneration.current;
+        void auth.status().then(s => { if (request === authGeneration.current) setSession(s); }).catch(() => setError("Could not check the session. Try again.")).finally(() => setBusy(false));
+      }}>{busy ? "Checking…" : "Retry connection"}</button>
+      {!pending && <button type="button" disabled={busy} onClick={() => {
+        setBusy(true);
+        const request = ++authGeneration.current;
+        void auth.logout().then(result => { if (request === authGeneration.current) { if (result.session) setSession(result.session); else setError(result.error || "Could not sign out."); } }).catch(() => setError("Could not sign out. Try again.")).finally(() => setBusy(false));
+      }}>Sign out on this device</button>}
+    </main>;
+  }
   if (session.authenticated) {
     const scope = JSON.stringify([session.baseUrl, session.email?.trim().toLowerCase() ?? null]);
-    return <MarketplaceIdentity.Provider value={scope}>{children}</MarketplaceIdentity.Provider>;
+    return <MarketplaceIdentity.Provider key={scope} value={scope}>{children}</MarketplaceIdentity.Provider>;
   }
 
   const sendOtp = async (e?: FormEvent) => {
     e?.preventDefault();
-    if (busy) return;
+    if (busy || cooldown > 0) return;
     const trimmed = email.trim();
     if (!EMAIL_RE.test(trimmed)) {
       setError("Enter a valid email address.");
@@ -78,13 +96,14 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
     try {
       const res = await auth.requestOtp({ email: trimmed });
       if (!res.ok) {
+        if (res.retryAt) setCooldown(Math.max(0, Math.ceil((res.retryAt - Date.now()) / 1000)));
         setError(res.error || "Could not send verification code.");
         return;
       }
       setEmail(res.email || trimmed);
       setStep("code");
       setCooldown(RESEND_SECONDS);
-    } finally {
+    } catch { setError("Could not confirm code delivery. Check your inbox before trying again."); } finally {
       setBusy(false);
     }
   };
@@ -108,12 +127,15 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
       });
       if (request !== authGeneration.current) return;
       if (!res.ok) {
-        if (res.session?.offline) setSession(res.session);
+        if (res.session) setSession(res.session);
         setError(res.error || "Invalid verification code.");
         setOtp("");
         return;
       }
-      if (res.session) setSession(res.session);
+      if (res.session) {
+        setSession(res.session);
+        if (res.session.verification === "denied") { setStep("email"); setOtp(""); setError("AiMagic denied access for this account."); }
+      }
     } finally {
       setBusy(false);
     }
@@ -221,13 +243,13 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
           </form>
         )}
 
-        {error && (
+        {(error || session.verification === "denied") && (
           <p role="alert" style={{
             margin: "14px 0 0", padding: "8px 10px", borderRadius: 8,
             background: "color-mix(in srgb, var(--bad) 12%, transparent)", border: "1px solid color-mix(in srgb, var(--bad) 30%, transparent)",
             color: "var(--bad)", fontSize: 12.5,
           }}>
-            {error}
+            {error || "AiMagic denied access for the saved account."}
           </p>
         )}
       </main>

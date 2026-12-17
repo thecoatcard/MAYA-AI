@@ -5,7 +5,7 @@ import type { ApprovedBy, Permissions } from "./permissions.js";
 import { TOOL_DENIED_MESSAGE, ToolExecutor, type ToolExecution } from "./tool-executor.js";
 import { repairHistory } from "./repair.js";
 import { redactSecrets } from "./redact.js";
-import { compactHistory, type CompactionOptions } from "./compaction.js";
+import { compactHistory, CONTEXT_TOKENS, estimateTokens, historyEntryCount, MAX_HISTORY_MESSAGES, type CompactionOptions } from "./compaction.js";
 import { isSmallTalk, looksComplex, truncateOutput } from "./prompt.js";
 import { forModel, type ImagePart } from "./images.js";
 
@@ -96,6 +96,7 @@ export class Agent {
   private revised = new Map<string, string>();
   private specCache?: { src: ToolSpec[]; plan: boolean; specs: ToolSpec[]; tokens: number };
   private approved = new Map<string, ApprovedBy>();
+  private acceptedTodo = new WeakSet<Part>();
   constructor(private o: AgentOptions) {}
 
   /** Whether this session has been tainted by untrusted content (delegates to permissions). */
@@ -113,15 +114,13 @@ export class Agent {
     const ctrl = (this.ctrl = new AbortController());
     const signal = this.o.ctx.signal ? AbortSignal.any([this.o.ctx.signal, ctrl.signal]) : ctrl.signal;
     const ctx: ToolContext = { ...this.o.ctx, signal };
-    const check = () => {
-      if (signal.aborted) throw new Error("Aborted");
-    };
+    const check = () => signal.throwIfAborted();
     // A previous turn may have died mid-flight (or the session was resumed): make the history valid first.
     repairHistory(this.history);
     this.revisions = 0;
     // Attached images are untrusted content.
     if (opts.images?.length) this.o.permissions.markTainted("image");
-    this.history.push({ role: "user", parts: [{ type: "text", text }, ...(opts.images ?? [])] });
+    this.history.push({ role: "user", parts: [{ type: "text", text }, ...(opts.images ?? [])], createdAt: Date.now() });
     try {
       return await this.loop(ctx, signal, check, opts.thinking, text);
     } finally {
@@ -149,8 +148,9 @@ export class Agent {
     while (start > 0 && !(h[start].role === "user" && h[start].parts.some((p) => p.type === "text"))) start--;
     // Only the most recent images are re-sent (older ones become a text placeholder); the framing note marks them as untrusted.
     return forModel(h.map((m, i) => {
-      if (i >= start || m.raw === undefined) return m;
-      const { raw: _raw, ...rest } = m;
+      const { createdAt: _createdAt, ...providerMessage } = m;
+      if (i >= start || m.raw === undefined) return providerMessage;
+      const { raw: _raw, ...rest } = providerMessage;
       return rest;
     }));
   }
@@ -169,13 +169,29 @@ export class Agent {
       remind = false;
       const all = this.allSpecs();
       const fast = step === 0 && this.o.fastPath !== false && isSmallTalk(userText, this.history.slice(0, -1));
+      const overheadTokens = Math.ceil(system.length / 4) + (fast ? 0 : all.tokens);
+      const compaction = this.o.compaction || {};
+      // A low compaction trigger is not necessarily the context limit. Reject rather than truncating a turn.
+      const sendLimit = Math.max(CONTEXT_TOKENS, compaction.thresholdTokens ?? 0);
+      const ensureFits = (messages: Message[]) => {
+        if (historyEntryCount(messages) > MAX_HISTORY_MESSAGES || estimateTokens(messages) + overheadTokens > sendLimit) {
+          throw Object.assign(new Error("This conversation is too large to send. Shorten the latest message or start a new conversation."), { code: "CONTEXT_TOO_LARGE" });
+        }
+      };
+      if (step === 0) ensureFits(forModel(this.history.slice(-1)));
       if (this.o.compaction !== false) {
-        await compactHistory(this.history, model, {
-          overheadTokens: Math.ceil(system.length / 4) + (fast ? 0 : all.tokens),
-          ...this.o.compaction,
-          tainted: this.tainted || this.o.compaction?.tainted,
-        }, signal);
+        await compactHistory(this.history, {
+          generate: async request => {
+            const started = Date.now();
+            const reply = await model.generate(request);
+            this.o.onUsage?.(reply.usage ?? {}, { ms: Date.now() - started });
+            return reply;
+          },
+        }, { overheadTokens, ...compaction, tainted: this.tainted || compaction.tainted }, signal);
       }
+      check();
+      const messages = this.requestMessages();
+      ensureFits(messages);
       const asked = thinkingOpt ?? (typeof this.o.thinking === "function" ? this.o.thinking() : this.o.thinking);
       // HIGH only when asked for or clearly complex; everything else gets the cheap budget.
       const auto = this.o.autoThinking !== false;
@@ -185,7 +201,7 @@ export class Agent {
       const t0 = Date.now();
       const req = {
         system,
-        messages: this.requestMessages(),
+        messages,
         tools: fast ? [] : all.specs,
         signal,
         ...(th !== undefined ? { thinking: th } : {}),
@@ -194,20 +210,25 @@ export class Agent {
       let thoughtAcc = "";
       const onDelta = (d: StreamDelta) => {
         if (d.type === "thought") { thoughtAcc += d.text; this.o.onThought?.(thoughtAcc, false); return; }
-        if (d.type === "reset") thoughtAcc = "";
+        if (d.type === "reset") {
+          thoughtAcc = "";
+          this.o.onThought?.("", false);
+        }
         this.o.onDelta!(d);
       };
       const reply = streaming ? await model.stream!(req, onDelta) : await model.generate(req);
       const modelMs = Date.now() - t0;
-      const ttftMs = tFirst ?? modelMs;
+      const ttftMs = tFirst;
+      if (signal.aborted) this.reportUsage(reply, modelMs, ttftMs);
       check();
 
       // An empty reply (no parts, or only thoughts) must never enter history: the API rejects empty content.
       if (reply.parts.length === 0) {
+        this.reportUsage(reply, modelMs, ttftMs);
         if (++empties <= 1) { step--; continue; } // one free retry
         throw new Error(`Model returned an empty reply${reply.finishReason ? ` (${reply.finishReason})` : ""}.`);
       }
-      this.history.push(reply);
+      this.history.push({ ...reply, createdAt: Date.now() });
 
       let out = reply.parts.filter((p) => p.type === "text").map((p) => (p as any).text).join("");
       const calls = reply.parts.filter((p): p is Call => p.type === "call");
@@ -236,8 +257,8 @@ export class Agent {
           try {
             await this.runBatch(calls.slice(i, j), ctx, limit, signal, out);
           } finally {
-            // Even on abort: keep the contiguous prefix of finished results, in call order (repairHistory answers the rest).
-            for (const p of out) { if (!p) break; results.push(p); }
+            // Preserve every completed result, even beyond a gap. repairHistory fills only unanswered IDs.
+            for (const p of out) if (p) results.push(p);
           }
           check();
           i = j;
@@ -248,9 +269,8 @@ export class Agent {
       }
       // Revision rounds are the user steering, not the model looping: they do not use up maxSteps (bounded by MAX_REVISIONS).
       if (this.revisions > revisionsBefore && this.revisions <= MAX_REVISIONS) step--;
-      // Keep host guidance separate from arbitrary tool output or checklist labels. Only a capped, fixed
-      // reminder is appended to the next request; the stable prefix and stored history are unchanged.
-      if (results.some((p) => p.type === "result" && p.name === "todo_write" && !p.isError)) { sinceTodo = 0; sinceNudge = Infinity; } else { sinceTodo++; sinceNudge++; }
+      // Keep host guidance separate from arbitrary tool output or checklist labels.
+      if (results.some((p) => this.acceptedTodo.has(p))) { sinceTodo = 0; sinceNudge = Infinity; } else { sinceTodo++; sinceNudge++; }
       if (this.todos.some((t) => t.status !== "completed") && sinceTodo >= TODO_NUDGE_AFTER && sinceNudge >= TODO_NUDGE_AFTER && nudges < TODO_NUDGE_MAX && this.o.permissions.modes?.get() !== "plan") {
         remind = true; nudges++; sinceNudge = 0;
       }
@@ -275,9 +295,13 @@ export class Agent {
     await Promise.all(Array.from({ length: Math.min(limit, batch.length) }, worker));
   }
 
-  private replyDone(reply: Message, modelMs: number, ttftMs: number) {
+  private replyDone(reply: Message, modelMs: number, ttftMs?: number) {
     if (reply.thoughts) this.o.onThought?.(reply.thoughts, true);
-    this.o.onUsage?.(reply.usage ?? {}, { ms: modelMs, ttftMs });
+    this.reportUsage(reply, modelMs, ttftMs);
+  }
+
+  private reportUsage(reply: Message, modelMs: number, ttftMs?: number) {
+    this.o.onUsage?.(reply.usage ?? {}, { ms: modelMs, ...(ttftMs === undefined ? {} : { ttftMs }) });
   }
 
   /** Oversized output is kept head+tail in history; repeating the exact same call returns (a much larger slice of) the full text. */
@@ -324,7 +348,9 @@ export class Agent {
       this.todos = normalizeTodos(p.data.todos);
       this.o.onTool?.(c.name, { todos: this.todos }, "run", c.id);
       this.o.onTodos?.(this.todos);
-      return { type: "result", id: c.id, name: c.name, output: `Todos updated (${this.todos.length}).` };
+      const result: Part = { type: "result", id: c.id, name: c.name, output: `Todos updated (${this.todos.length}).` };
+      this.acceptedTodo.add(result);
+      return result;
     }
     const pilot = this.o.executeTool
       ? await this.o.executeTool(c, ctx, () => this.o.onTool?.(c.name, c.args, "run", c.id)) : undefined;
@@ -350,7 +376,9 @@ export class Agent {
     const edited = outcome.editedFields
       ? `\n[Approved with the user's edits; final ${outcome.editedFields.join(", ")}.]` : "";
     try {
-      return { type: "result", id: c.id, name: c.name, output: this.clip(c, outcome.output) + edited };
+      const result: Part = { type: "result", id: c.id, name: c.name, output: this.clip(c, outcome.output) + edited };
+      if (c.name === "todo_write") this.acceptedTodo.add(result);
+      return result;
     } catch (e) {
       return fail(redactSecrets(e instanceof Error ? e.message : String(e)), "error");
     }

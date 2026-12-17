@@ -13,7 +13,7 @@ describe("notion richer rendering", () => {
       { type: "paragraph", paragraph: { rich_text: [rt("bold", { bold: true }), rt(" and "), rt("it", { italic: true }), rt(" "), rt("link", {}, "https://x.y")] } },
       { type: "callout", callout: { icon: { emoji: "💡" }, rich_text: [rt("tip")] } },
       { type: "toggle", has_children: true, toggle: { rich_text: [rt("more")] }, children: [{ type: "paragraph", paragraph: { rich_text: [rt("hidden")] } }] },
-      { type: "table", table: {}, children: [
+      { type: "table", table: { has_column_header: true }, children: [
         { type: "table_row", table_row: { cells: [[rt("A")], [rt("B")]] } },
         { type: "table_row", table_row: { cells: [[rt("1")], [rt("2")]] } },
       ] },
@@ -58,6 +58,40 @@ describe("notion tools hardening", () => {
     expect(out).toContain("nested-child");
   });
 
+  it("CX06: reports nested read limits and broken cursor before presenting available content", async () => {
+    const list = vi.fn(async ({ block_id }: { block_id: string }) => {
+      const depth = Number(block_id.slice(1));
+      return { results: [{ id: `b${depth + 1}`, type: "paragraph", has_children: true,
+        paragraph: { rich_text: [rt(`level-${depth}`)] } }], has_more: depth === 2, next_cursor: null };
+    });
+    const client = { pages: { retrieve: async () => ({ properties: {} }) }, blocks: { children: { list } } };
+    const out = await by(notionTools({ client }), "notion_get_page").run({ pageId: "b0" }, ctx);
+    expect(out).toContain("were not read beyond the configured nesting depth");
+    expect(out).toContain("branch(es) could not be read completely");
+    expect(out).toContain("level-4");
+    expect(list).toHaveBeenCalledTimes(5);
+  });
+  it("CX08: asks for an explicit data source instead of silently querying the first", async () => {
+    const query = vi.fn();
+    const retrieve = vi.fn().mockResolvedValue({ data_sources: [{ id: "source-a" }, { id: "source-b" }] });
+    const client = { databases: { retrieve, query }, dataSources: { query } };
+    const t = by(notionTools({ client }), "notion_query_database");
+    await expect(t.run({ databaseId: "db" }, ctx)).rejects.toThrow(/Select one.*source-a, source-b/);
+    expect(query).not.toHaveBeenCalled();
+  });
+  it("CX10: stops an unconfirmed append, distinguishes durable and unattempted blocks, never retries", async () => {
+    const append = vi.fn().mockResolvedValueOnce({}).mockRejectedValueOnce(new Error("fixture receipt lost"));
+    const client = { blocks: { children: { append } } };
+    const t = by(notionTools({ client }), "notion_append_blocks");
+    const out = await t.run({ pageId: "p", markdown: Array.from({ length: 230 }, (_, i) => `- row ${i}`).join("\n") }, ctx);
+    expect(out).toContain("100 of 230 block(s) confirmed");
+    expect(out).toContain("delivery of 100 block(s) in the failed append is unconfirmed");
+    expect(out).toContain("30 block(s) were not attempted");
+    expect(out).not.toContain("fixture receipt");
+    expect(append).toHaveBeenCalledTimes(2);
+    await expect(t.run({ pageId: "p", markdown: "- first\n  - next\n    - too deep" }, ctx)).rejects.toThrow(/Nothing was written/);
+    expect(append).toHaveBeenCalledTimes(2);
+  });
   it("query_database accepts a data source id and passes sorts and cursor", async () => {
     const query = vi.fn(async (_a: any) => ({ results: [{ id: "r1", properties: { Name: { type: "title", title: [rt("Row")] }, N: { type: "formula", formula: { type: "number", number: 3 } } } }], has_more: true, next_cursor: "nx" }));
     const client = {

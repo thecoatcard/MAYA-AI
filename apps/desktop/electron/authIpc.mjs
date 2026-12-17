@@ -29,8 +29,25 @@ async function backendFetch(baseUrl, path, { method = "GET", token, body, timeou
   });
   let data = null;
   try { data = await res.json(); } catch { data = null; }
-  return { status: res.status, ok: res.ok, data };
+  return { status: res.status, ok: res.ok, data, retryAt: res.status === 429 ? safeRetryAt(res.headers.get("Retry-After")) : undefined };
 }
+
+function safeRetryAt(value) {
+  if (!value) return undefined;
+  const now = Date.now();
+  const trimmed = value.trim();
+  const at = /^\d+$/.test(trimmed) ? now + Number(trimmed) * 1000 : /^[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(trimmed) ? Date.parse(trimmed) : NaN;
+  return Number.isFinite(at) && at > now && at - now <= 86_400_000 ? at : undefined;
+}
+
+const counter = z.number().int().nonnegative();
+const quotaSchema = z.object({
+  plan: z.string().trim().min(1),
+  used_today: counter,
+  limit: counter.nullable(),
+  remaining: counter.nullable(),
+  reset_in_seconds: counter.nullable(),
+}).passthrough();
 
 function friendlyError(status, data, fallback) {
   if (typeof data?.error === "string" && data.error.trim()) return data.error.trim();
@@ -60,6 +77,12 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession, p
   };
   let clearedEnvironmentToken;
   let revision = 0;
+  let sidecarSync = "ready";
+  async function syncSidecar() {
+    sidecarSync = "pending";
+    try { await apply(); sidecarSync = "ready"; } catch { /* Retry only this local sync from status. */ }
+    return sidecarSync;
+  }
   const readAuthEnv = () => {
     const env = store.env();
     const fallback = packaged ? "" : (process.env.AIMAGIC_TOKEN || "").trim();
@@ -73,7 +96,7 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession, p
   };
 
   const signedOut = (baseUrl, options = {}) => ({
-    authenticated: false, email: null, role: null, plan: null, baseUrl, quota: null, ...options,
+    authenticated: false, verification: "signed-out", email: null, role: null, plan: null, baseUrl, quota: null, sidecarSync, ...options,
   });
 
   function isCurrent(start) {
@@ -89,9 +112,12 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession, p
       await store.set("aimagic", expired ? { token: null } : { token: null, email: null });
       if (!packaged) clearedEnvironmentToken = (process.env.AIMAGIC_TOKEN || "").trim();
       revision++;
-      await apply();
-      const state = signedOut(start.baseUrl, expired ? { expired: true, email } : {});
-      notifySession?.(state);
+      const extra = expired ? { expired: true, email } : {};
+      const sync = syncSidecar();
+      notifySession?.(signedOut(start.baseUrl, extra));
+      await sync;
+      const state = signedOut(start.baseUrl, extra);
+      if (sidecarSync === "ready") notifySession?.(state);
       return state;
     });
   }
@@ -99,14 +125,16 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession, p
   async function fetchSessionState(retryStale = true) {
     const start = readAuthEnv();
     const { token, email, baseUrl } = start;
-    const refreshCurrent = () => retryStale
-      ? fetchSessionState(false)
-      : signedOut(readAuthEnv().baseUrl, { offline: true });
+    const refreshCurrent = () => {
+      if (retryStale) return fetchSessionState(false);
+      const current = readAuthEnv();
+      return signedOut(current.baseUrl, current.token ? { verification: "unverified", email: current.email || null, offline: true } : {});
+    };
     try { normalizeBaseUrl(baseUrl); } catch {
-      return { authenticated: false, email: email || null, role: null, plan: null, baseUrl: DEFAULT_AIMAGIC_BASE_URL, quota: null, offline: true };
+      return signedOut(DEFAULT_AIMAGIC_BASE_URL, { verification: token ? "unverified" : "signed-out", email: email || null, offline: true });
     }
     if (!token) {
-      return { authenticated: false, email: email || null, role: null, plan: null, baseUrl, quota: null };
+      return signedOut(baseUrl);
     }
     try {
       const [meResult, quotaResult] = await Promise.allSettled([
@@ -120,12 +148,14 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession, p
         const state = await clearSession(start, true, email || null);
         return state || refreshCurrent();
       }
+      if (meRes?.status === 403 || quotaRes?.status === 403) return signedOut(baseUrl, { verification: "denied", email: email || null });
       const user = meRes?.ok ? meRes.data : null;
       const verifiedEmail = emailSchema.safeParse({ email: user?.email });
-      if (!verifiedEmail.success) return signedOut(baseUrl, { email: email || null, offline: true });
-      const quota = quotaRes?.ok && quotaRes.data && typeof quotaRes.data === "object" ? quotaRes.data : null;
+      if (!verifiedEmail.success) return signedOut(baseUrl, { verification: "unverified", email: email || null, offline: true });
+      const parsedQuota = quotaSchema.safeParse(quotaRes?.ok ? quotaRes.data : null);
+      const quota = parsedQuota.success ? parsedQuota.data : null;
       return {
-        authenticated: true,
+        authenticated: true, verification: "verified", sidecarSync,
         email: verifiedEmail.data.email,
         role: user?.role || null,
         plan: quota?.plan || user?.plan || null,
@@ -133,12 +163,13 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession, p
         quota,
       };
     } catch {
-      return isCurrent(start) ? signedOut(baseUrl, { email: email || null, offline: true }) : refreshCurrent();
+      return isCurrent(start) ? signedOut(baseUrl, { verification: "unverified", email: email || null, offline: true }) : refreshCurrent();
     }
   }
 
   ipcMain.handle("auth_status", async (e) => {
     guard(e);
+    if (sidecarSync === "pending") await serialize(() => sidecarSync === "pending" && syncSidecar());
     return fetchSessionState();
   });
 
@@ -147,13 +178,15 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession, p
     const parsed = emailSchema.safeParse(req);
     if (!parsed.success) return { ok: false, error: "Enter a valid email address." };
     try {
-      const baseUrl = normalizeBaseUrl(parsed.data.baseUrl || readAuthEnv().baseUrl);
+      const baseUrl = normalizeBaseUrl(packaged ? DEFAULT_AIMAGIC_BASE_URL : parsed.data.baseUrl || readAuthEnv().baseUrl);
+      if (store.status().available !== true) return { ok: false, error: "Secure storage is unavailable. Restore it before requesting a code.", code: "STORAGE_UNAVAILABLE" };
       const res = await backendFetch(baseUrl, "/auth/login", {
         method: "POST",
         body: { email: parsed.data.email },
       });
-      if (!res.ok) return { ok: false, error: friendlyError(res.status, res.data, "Could not send verification code."), code: res.data?.code };
-      return { ok: true, email: parsed.data.email, message: res.data?.message || "Code sent to your email." };
+      if (!res.ok) return { ok: false, error: friendlyError(res.status, res.data, "Could not send verification code."), code: res.data?.code, ...(res.retryAt ? { retryAt: res.retryAt } : {}) };
+      if (typeof res.data?.message !== "string" || !res.data.message.trim()) return { ok: false, error: "AiMagic did not confirm delivery. Check your inbox before requesting another code.", code: "OTP_DELIVERY_UNCONFIRMED" };
+      return { ok: true, email: parsed.data.email, message: res.data.message };
     } catch (err) {
       return { ok: false, error: err instanceof AiMagicOriginError ? err.message : "Could not reach AiMagic backend. Check your internet connection." };
     }
@@ -165,7 +198,8 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession, p
     if (!parsed.success) return { ok: false, error: "Enter a valid email and 6-digit code." };
     const start = readAuthEnv();
     try {
-      const baseUrl = normalizeBaseUrl(parsed.data.baseUrl || readAuthEnv().baseUrl);
+      const baseUrl = normalizeBaseUrl(packaged ? DEFAULT_AIMAGIC_BASE_URL : parsed.data.baseUrl || readAuthEnv().baseUrl);
+      if (store.status().available !== true) return { ok: false, error: "Secure storage is unavailable. Restore it before verifying the code.", code: "STORAGE_UNAVAILABLE" };
       const body = { email: parsed.data.email, otp: parsed.data.otp };
       if (parsed.data.referralCode) body.referralCode = parsed.data.referralCode;
       const res = await backendFetch(baseUrl, "/auth/verify", { method: "POST", body });
@@ -181,18 +215,19 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession, p
         });
         revision++;
         const written = readAuthEnv();
-        await apply();
+        await syncSidecar();
         return written;
       });
       if (!written || !isCurrent(written)) return changedSession();
       const session = await fetchSessionState();
       if (!session.expired && !isCurrent(written)) return changedSession();
+      if (session.expired) return { ok: false, session, error: "Your session could not be verified. Please sign in again.", code: "UNAUTHORIZED" };
       if (!session.authenticated) {
-        if (session.offline) return { ok: false, error: "AiMagic could not verify your session. Retry the session check.", code: "SESSION_UNAVAILABLE", session };
-        return { ok: false, error: "Your session could not be verified. Please sign in again.", code: "UNAUTHORIZED" };
+        return { ok: false, session, error: session.verification === "denied" ? "AiMagic denied access for this account." : "Sign-in was saved but could not be verified. Retry the session check.", code: session.verification === "denied" ? "UNAUTHORIZED" : "SESSION_UNAVAILABLE" };
       }
       notifySession?.(session);
-      return { ok: true, session, message: res.data.message || "Signed in successfully." };
+      const message = session.sidecarSync === "pending" ? "Account verified and saved. The local integration is unavailable; retry its connection." : res.data.message || "Signed in successfully.";
+      return { ok: true, session, message };
     } catch (err) {
       return { ok: false, error: err instanceof AiMagicOriginError || err?.name === "SecretError" ? err.message : "Could not complete sign-in. Try again." };
     }
@@ -214,6 +249,7 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession, p
     try {
       const session = await clearSession(start, false);
       if (!session) return { ok: false, error: "The session changed during sign-out. Try again if you still want to sign out." };
+      if (session.sidecarSync === "pending") warning = [warning, "Signed out on this device; local integration sync is pending."].filter(Boolean).join(" ");
       return { ok: true, session, ...(warning ? { warning } : {}) };
     } catch {
       return { ok: false, error: "Could not finish signing out on this device. Try again." };
@@ -234,7 +270,9 @@ export function registerAuthIpc({ ipcMain, guard, store, apply, notifySession, p
         return { ok: false, error: "Your session has expired. Please sign in again.", code: "UNAUTHORIZED" };
       }
       if (!res.ok) return { ok: false, error: friendlyError(res.status, res.data, "Could not load quota.") };
-      return { ok: true, quota: res.data };
+      const parsedQuota = quotaSchema.safeParse(res.data);
+      if (!parsedQuota.success) return { ok: false, error: "AiMagic returned unusable quota data. Try refreshing again.", code: "QUOTA_UNAVAILABLE" };
+      return { ok: true, quota: parsedQuota.data };
     } catch {
       return isCurrent(start) ? { ok: false, error: "Could not reach AiMagic backend." } : changedSession();
     }

@@ -1,5 +1,6 @@
 // Node sidecar: newline-delimited JSON-RPC over stdio. Owns all secrets.
 import { createInterface } from "node:readline";
+import { createShutdown } from "./shutdown.js";
 import { existsSync } from "node:fs";
 import { Agent, registerSecret, MemoryStore, Permissions, RuleStore, SkillManager, AgentManager, desktopMemoryDir, buildSystemPrompt, cachedProjectContext, loadProjectInstructions, modeNote, type ModeController } from "@coatcard/core";
 import { geminiPoolFromEnv, prewarm } from "@coatcard/models";
@@ -65,7 +66,11 @@ const deps: Deps = {
   sessions: diskSessionStore,
   probes: realProbes(() => workspace.cwd),
   makeAgent({ ask, askUser, showPreview, cwd, modes, reviewPlan, executeTool, onText, onDelta, onTool, onToolStart, onToolEnd, onThought, onUsage, onTodos, onOutput, thinking, onAgentStep }) {
-    const model = geminiPoolFromEnv();
+    // Loading saved history instantiates an agent even though it does not generate.
+    // The isolated product smoke never constructs a network-capable model.
+    const model = process.env.COATCARD_SMOKE_OFFLINE === "1" && process.env.COATCARD_SMOKE_PRODUCT_ONLY === "1"
+      ? { async generate() { throw new Error("Generation is disabled in offline product smoke."); } }
+      : geminiPoolFromEnv();
     const guardedWorker = guardedWorkersEnabled(process.env) ? nativeGuardedWorker(workspace, cwd) : undefined;
     const permissions = new Permissions(ask as any, ["read"], { modes, rules: new RuleStore(cwd), cwd });
     const base = systemFor(cwd, modes, executeTool ? "" : TRACKING_HINT);
@@ -126,7 +131,9 @@ const out = (o: unknown) => {
 };
 const rpc = new Rpc(deps, (event, data) => out({ event, data }));
 const rl = createInterface({ input: process.stdin });
+let shuttingDown = false;
 rl.on("line", async (line) => {
+  if (shuttingDown) return;
   const m = parseLine(line);
   if (!m) return out({ event: "error", data: { message: "bad json" } });
   if (m.method === "voice.identity") {
@@ -157,10 +164,18 @@ rl.on("line", async (line) => {
   }
   out(reply);
 });
-rl.on("close", () => {
-  // Give session writes and databases a moment to close cleanly before exiting.
-  void rpc.shutdown().then(() => process.exit(0));
-  setTimeout(() => process.exit(0), 1500).unref();
+const exitSidecar = createShutdown({
+  cleanup: async () => {
+    const results = await rpc.shutdown();
+    if (results.some(result => result.status === "rejected")) throw new Error("Sidecar cleanup failed");
+  },
+  exit: code => process.exit(code),
 });
-process.on("uncaughtException", (e) => { const u = userError(e); out({ event: "error", data: { message: `${u.title}: ${u.message}`, error: u } }); });
+function beginShutdown(fatal = false) {
+  shuttingDown = true;
+  rl.pause();
+  exitSidecar(fatal);
+}
+rl.on("close", () => beginShutdown());
+process.on("uncaughtException", () => beginShutdown(true));
 process.on("unhandledRejection", (e) => { const u = userError(e); out({ event: "error", data: { message: `${u.title}: ${u.message}`, error: u } }); });

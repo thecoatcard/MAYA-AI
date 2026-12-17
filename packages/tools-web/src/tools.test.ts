@@ -55,6 +55,17 @@ describe("web_search", () => {
     await expect(tools({ hop: async () => { throw new Error("ECONNRESET 10.0.0.1 secret"); } }).web_search.run({ query: "x" }, ctx)).rejects.toThrow("The search failed.");
     await expect(tools({ hop: html("") }).web_search.run({ query: "  " }, ctx)).rejects.toThrow(/empty/);
   });
+  it("CX29: retains the native fallback note for an empty news search", async () => {
+    const t = tools({ hop: html("<html></html>") });
+    const news = await t.web_search.run({ query: "fixture", kind: "news" }, ctx);
+    expect(news).toContain("native DuckDuckGo");
+    expect(news).toContain("0 result(s)");
+    expect(news).toContain("no dedicated news vertical");
+    expect(news).toContain("No results");
+    const text = await t.web_search.run({ query: "fixture", kind: "text" }, ctx);
+    expect(text).toContain("No results");
+    expect(text).not.toContain("no dedicated news vertical");
+  });
   it("hostile query never reaches a shell: ddgs gets it as JSON stdin", async () => {
     const calls: Array<{ file: string; args: string[]; input?: string }> = [];
     const exec: ExecFn = async (file, args, o) => { calls.push({ file, args, input: o.input }); return args.some((a) => a.includes("ddgs-ok")) ? { code: 0, stdout: "ddgs-ok 9", stderr: "" } : { code: 0, stdout: JSON.stringify([{ title: "T", href: "https://a.com/", body: "b" }]), stderr: "" }; };

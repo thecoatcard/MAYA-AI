@@ -35,12 +35,12 @@ export class SpawnGate {
   constructor(private max: number, private maxQueued: number) {}
   get active() { return this.running; }
   async acquire(signal?: AbortSignal): Promise<void> {
-    if (signal?.aborted) throw new Error("Aborted");
+    signal?.throwIfAborted();
     if (this.running < this.max) { this.running++; return; }
     if (this.waiters.length >= this.maxQueued) throw new Error(`Too many agents: ${this.max} are running and ${this.maxQueued} are already waiting. Wait for one to finish.`);
     await new Promise<void>((resolve, reject) => {
       const w = { go: () => { signal?.removeEventListener("abort", onAbort); resolve(); } };
-      const onAbort = () => { const i = this.waiters.indexOf(w); if (i >= 0) this.waiters.splice(i, 1); reject(new Error("Aborted")); };
+      const onAbort = () => { const i = this.waiters.indexOf(w); if (i >= 0) this.waiters.splice(i, 1); reject(signal!.reason); };
       this.waiters.push(w);
       signal?.addEventListener("abort", onAbort, { once: true });
     });
@@ -50,6 +50,22 @@ export class SpawnGate {
     if (next) next.go(); // the slot is handed over, running stays the same
     else this.running = Math.max(0, this.running - 1);
   }
+}
+
+const timeoutFor = (signal: AbortSignal | undefined, timeoutMs: number) =>
+  AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(timeoutMs)]);
+
+/** Abandon the caller's wait on abort even if a provider fails to honor the signal. */
+function waitForChild<T>(signal: AbortSignal, operation: () => Promise<T>): Promise<T> {
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    Promise.resolve().then(() => {
+      signal.throwIfAborted();
+      return operation();
+    }).then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
 }
 
 const AGENT_FRAME = (a: AgentDetail) =>
@@ -100,9 +116,11 @@ export function makeSpawnAgentTool(d: SpawnAgentDeps): Tool {
     const skillLines = def.skills?.length && d.skills
       ? def.skills.map((n) => d.skills!.get(cwd, n)).filter((s) => s && s.status === "enabled").map((s) => `- ${s!.name}: ${advertisedDescription(s!)}`)
       : [];
-    const signal = AbortSignal.any([...(ctx.signal ? [ctx.signal] : []), AbortSignal.timeout(timeoutMs)]);
+    const signal = timeoutFor(ctx.signal, timeoutMs);
+    const model = def.model === "inherit" ? d.model : d.resolveModel?.(def.model);
+    if (!model) throw new Error("The custom agent's configured model is unavailable. Choose another model or set it to inherit.");
     const child = new Agent({
-      model: (def.model !== "inherit" ? d.resolveModel?.(def.model) : undefined) ?? d.model,
+      model,
       tools: reg,
       permissions,
       get system() {
@@ -117,14 +135,14 @@ export function makeSpawnAgentTool(d: SpawnAgentDeps): Tool {
       maxSteps: Math.min(def.maxSteps ?? d.maxSteps ?? AGENT_LIMITS.defaultSteps, AGENT_LIMITS.maxSteps),
       onTool: (tool, args, status) => { try { d.onStep?.({ agent: def.name, tool, args, status }); } catch { /* host callback must not break the child */ } },
     });
-    const prompt = `${context?.trim() ? `Context from the delegating assistant:\n${context.trim().slice(0, 8000)}\n\n` : ""}Task:\n${task}`;
+    const prompt = `${context?.trim() ? `Context from the delegating assistant:\n${context.trim()}\n\n` : ""}Task:\n${task}`;
     try {
       const out = (await child.send(prompt)) || lastText(child.history) || "(sub-agent returned no text)";
       // Propagate taint back from child to parent permissions.
       if (permissions.tainted && !d.permissions.tainted) d.permissions.restoreTainted(true, permissions.getTaintReasons?.() ?? []);
       return frameAgentResult(def.name, out);
     } catch (e) {
-      if (ctx.signal?.aborted) throw e;
+      if (ctx.signal?.aborted) throw ctx.signal.reason;
       // Propagate taint back even on partial/limit results.
       if (permissions.tainted) d.permissions.restoreTainted(true, permissions.getTaintReasons?.() ?? []);
       const msg = (e as Error)?.message ?? "";
@@ -153,17 +171,30 @@ export function makeSpawnAgentTool(d: SpawnAgentDeps): Tool {
       }
       await gate.acquire(ctx.signal);
       try {
+        ctx.signal?.throwIfAborted();
         if (def) return await runCustom(def, task, context, ctx);
         const names = (tools ?? d.registry.list().map((t) => t.name)).filter((n: string) => n !== "spawn_agent" && n !== "exit_plan_mode");
+        const signal = timeoutFor(ctx.signal, timeoutMs);
         const child = new Agent({
           model: d.model,
           tools: d.registry.subset(names),
           permissions: d.permissions,
           system: d.system ?? "You are a focused sub-agent. Complete the task and reply with a concise final report.",
-          ctx: { cwd: d.cwd, signal: ctx.signal, ask: ctx.ask, markUntrusted: (reason: string) => { d.permissions.markTainted(reason); } },
+          ctx: { cwd: ctx.cwd ?? d.cwd, signal, ask: ctx.ask, markUntrusted: (reason: string) => { d.permissions.markTainted(reason); } },
           maxSteps: d.maxSteps ?? 15,
         });
-        const out = await child.send(context?.trim() ? `${context.trim()}\n\n${task}` : task) || "(sub-agent returned no text)";
+        let out: string;
+        try {
+          out = await waitForChild(signal, () => child.send(context?.trim() ? `${context.trim()}\n\n${task}` : task));
+        } catch (error) {
+          if (ctx.signal?.aborted) throw ctx.signal.reason;
+          if (signal.aborted) {
+            const partial = lastText(child.history);
+            return frameAgentResult("sub-agent", `[partial: time limit]${partial ? `\n${partial}` : ""}`);
+          }
+          throw error;
+        }
+        out ||= "(sub-agent returned no text)";
         // Propagate taint back from child to parent permissions.
         if (child.tainted && !d.permissions.tainted) d.permissions.restoreTainted(true, child.taintReasons);
         return frameAgentResult("sub-agent", out);

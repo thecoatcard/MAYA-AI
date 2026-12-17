@@ -1,5 +1,6 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
+import { DesktopStartup } from "./components/DesktopStartup.js";
 import { App } from "./App.js";
 import { ErrorBoundary } from "./components/ErrorBoundary.js";
 import { layoutStore } from "./lib/layout/store.js";
@@ -36,7 +37,7 @@ if (prefsStore.get().startPage === "chat") layoutStore.setActive("chat");
 const strict = /[?&]strict=1\b/.test(location.search);
 // `?ui=1` (dev server only; the branch is dead code in production builds): the primitives showcase, in its own lazy chunk.
 const showcase = import.meta.env.DEV && /[?&]ui=1/.test(location.search);
-const tree = <ErrorBoundary scope="root" name="App"><App /></ErrorBoundary>;
+const tree = <ErrorBoundary scope="root" name="App"><><DesktopStartup /><App /></></ErrorBoundary>;
 const root = createRoot(document.getElementById("root")!);
 if (showcase) void import("./ui/showcase/Showcase.js").then((m) => root.render(<m.Showcase />));
 else root.render(strict ? <StrictMode>{tree}</StrictMode> : tree);

@@ -187,10 +187,11 @@ describe("streaming partials", () => {
     expect(html(fence, false)).toContain("tok-k");
     expect(html(fence + "\n```", true)).toContain("tok-k");
   });
-  it("keeps code and table scroll regions focusable and named", () => {
+  it("keeps code named and focusable; tables wait for layout before adding a Tab stop", () => {
     const out = html("```ts\nconst value = 42\n```\n\n| Score | Region |\n|---:|---|\n| 1 | Earth |");
     expect(out).toContain('aria-label="TypeScript code" tabindex="0"');
-    expect(out).toContain('tabindex="0" role="region" aria-label="Scrollable table"');
+    expect(out).toContain('<div class="md-table-wrap"><table');
+    expect(out).not.toContain('aria-label="Scrollable table');
   });
   it("holds back an incomplete trailing table row", () => {
     const base = "| a | b |\n|---|---|\n| 1 | 2 |\n";

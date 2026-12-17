@@ -34,11 +34,12 @@ export interface AutoIndexHandle {
   stop(): void;
 }
 
-/** Start incremental background indexing of `cwd` (e.g. when a workspace opens). Safe to call repeatedly: joins a running pass. */
+/** Start background indexing of `cwd`. Compatible calls can observe one pass; only its owner can stop it. */
 export function autoIndex(cwd: string, o: AutoIndexOptions = {}): AutoIndexHandle {
+  const emptyStats: Stats = { files: 0, chunks: 0, embedded: 0, model: null, dim: null, updatedAt: null, partialFiles: 0, unmeasuredFiles: 0 };
   const unavailable = (msg: string, failed = false): AutoIndexHandle => {
     const empty: IndexResult = { filesTotal: 0, filesChanged: 0, filesRemoved: 0, chunks: 0, embedded: 0, pending: 0, cancelled: false, ms: 0, ...(failed ? { indexError: msg } : { refused: msg }) };
-    return { status: () => ({ running: false, stats: { files: 0, chunks: 0, embedded: 0, model: null, dim: null, updatedAt: null }, last: empty, error: msg }), done: Promise.resolve(empty), stop() {} };
+    return { status: () => ({ running: false, stats: emptyStats, last: empty, error: msg }), done: Promise.resolve(empty), stop() {} };
   };
   if (/^(off|0|false|no)$/i.test(process.env.COATCARD_RAG ?? "on")) return unavailable("disabled (COATCARD_RAG=off)");
   const bad = guardWorkspace(cwd);
@@ -50,10 +51,22 @@ export function autoIndex(cwd: string, o: AutoIndexOptions = {}): AutoIndexHandl
   }
   const embedder = o.embedder === undefined ? embedderFromEnv() : o.embedder;
   const extra: Omit<IndexOptions, "signal"> = { onProgress: o.onProgress, roots: o.roots, full: o.full };
+  const previous = ws.running;
   const done = startIndex(ws, embedder, { ...extra, signal: o.signal });
-  const ctl = ws.ctl;
+  const ctl = !previous && ws.running === done ? ws.ctl : undefined;
+  let result: IndexResult | undefined;
+  void done.then(value => { result = value; });
   return {
-    status: () => ({ running: !!ws.running, progress: ws.progress, stats: ws.store.stats(), last: ws.last, error: ws.lastError }),
+    status: () => {
+      const running = !ws.closing && ws.running === done;
+      return {
+        running,
+        progress: running ? ws.progress : undefined,
+        stats: ws.closing ? emptyStats : ws.store.stats(),
+        last: result,
+        error: result?.indexError ?? result?.refused,
+      };
+    },
     done,
     stop: () => ctl?.abort(),
   };

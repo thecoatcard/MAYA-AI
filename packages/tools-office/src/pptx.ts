@@ -12,9 +12,18 @@ const BODY_TOP = 1.45, BODY_BOTTOM = 5.2;
 
 const chartSchema = z.object({
   type: z.enum(["bar", "line", "pie", "doughnut"]).default("bar"),
-  labels: z.array(z.string()).describe("Category labels (x axis / pie slices)."),
-  series: z.array(z.object({ name: z.string(), values: z.array(z.number()) })).min(1).describe("One or more data series; values align with labels. Pie/doughnut use the first series."),
+  labels: z.array(z.string()).min(1).describe("Category labels (x axis / pie slices)."),
+  series: z.array(z.object({ name: z.string(), values: z.array(z.number().finite()) })).min(1).describe("One finite value per category label, in order. Pie/doughnut require exactly one series."),
   title: z.string().optional(),
+}).superRefine((chart, ctx) => {
+  if ((chart.type === "pie" || chart.type === "doughnut") && chart.series.length !== 1) {
+    ctx.addIssue({ code: "custom", path: ["series"], message: "Pie and doughnut charts require exactly one data series." });
+  }
+  chart.series.forEach(({ values }, i) => {
+    if (values.length !== chart.labels.length) {
+      ctx.addIssue({ code: "custom", path: ["series", i, "values"], message: `Expected one value per category label (${chart.labels.length}); received ${values.length}.` });
+    }
+  });
 });
 
 const columnSchema = z.object({
@@ -44,7 +53,8 @@ const themeSchema = z.object({
 });
 
 type Slide = z.infer<typeof slideSchema>;
-interface Item { text: string; bullet: boolean; level: number }
+type Inline = ReturnType<typeof parseInlineMd>[number];
+interface Item { text: string; bullet: boolean; level: number; inline?: Inline[] }
 
 const hex = (v: string | undefined, d: string) => (v && /^#?[0-9a-fA-F]{6}$/.test(v) ? v.replace("#", "").toUpperCase() : d);
 
@@ -60,13 +70,16 @@ function toItems(bullets: string[] | undefined, text: string | undefined): Item[
   return out;
 }
 
+function charsPerLine(it: Item, widthIn: number, size: number): number {
+  const w = widthIn - 0.3 - (it.bullet ? 0.3 : 0) - it.level * 0.4;
+  return Math.max(8, Math.floor((w * 72) / (size * 0.5)));
+}
+
 /** Rough height (inches) of items at a font size in a box of the given width. */
 function heightOf(items: Item[], widthIn: number, size: number): number {
   let lines = 0;
   for (const it of items) {
-    const w = widthIn - 0.3 - (it.bullet ? 0.3 : 0) - it.level * 0.4;
-    const cpl = Math.max(8, Math.floor((w * 72) / (size * 0.5)));
-    lines += Math.max(1, Math.ceil(it.text.length / cpl));
+    lines += Math.max(1, Math.ceil(it.text.length / charsPerLine(it, widthIn, size)));
   }
   return (lines * size * 1.2) / 72 + (items.length * size * 0.45) / 72 + 0.1;
 }
@@ -77,11 +90,45 @@ function fitSize(items: Item[], w: number, h: number, max: number, min: number):
   return null;
 }
 
+/** Split an oversized paragraph at words when possible; retain styled text across pages. */
+function splitOversized(it: Item, w: number, h: number, min: number): Item[] {
+  if (heightOf([it], w, min) <= h) return [it];
+  const inline = parseInlineMd(it.text);
+  const value = inline.map((part) => part.text).join("");
+  const lines = Math.max(1, Math.floor((h - 0.1 - min * 0.45 / 72) * 72 / (min * 1.2)));
+  const cap = charsPerLine(it, w, min) * lines;
+  const result: Item[] = [];
+  let start = 0, part = 0, offset = 0;
+  while (start < value.length) {
+    let end = Math.min(start + cap, value.length);
+    if (end < value.length) {
+      const window = value.slice(start, end);
+      const boundary = window.search(/\s\S*$/u);
+      if (boundary >= cap / 2) end = start + boundary + 1;
+      // Do not split the UTF-16 representation of a single character.
+      if (/^[\uDC00-\uDFFF]$/.test(value[end]!)) end -= 1;
+    }
+    const styled: Inline[] = [];
+    while (part < inline.length && offset < end) {
+      const seg = inline[part]!;
+      const next = offset + seg.text.length;
+      const text = seg.text.slice(Math.max(start - offset, 0), end - offset);
+      if (text) styled.push({ ...seg, text });
+      if (next > end) break;
+      offset = next;
+      part++;
+    }
+    result.push({ ...it, text: value.slice(start, end), inline: styled });
+    start = end;
+  }
+  return result.length ? result : [it];
+}
+
 /** Split items into chunks that each fit at `min` size. */
 function paginate(items: Item[], w: number, h: number, min: number): Item[][] {
   const chunks: Item[][] = [];
   let cur: Item[] = [];
-  for (const it of items) {
+  for (const it of items.flatMap((item) => splitOversized(item, w, h, min))) {
     if (cur.length && heightOf([...cur, it], w, min) > h) { chunks.push(cur); cur = []; }
     cur.push(it);
   }
@@ -92,7 +139,7 @@ function paginate(items: Item[], w: number, h: number, min: number): Item[][] {
 function runsFor(items: Item[], size: number, font: string, color: string) {
   const runs: any[] = [];
   for (const it of items) {
-    const segs = parseInlineMd(it.text);
+    const segs = it.inline ?? parseInlineMd(it.text);
     if (!segs.length) segs.push({ text: "" });
     segs.forEach((sg, i) => {
       const o: any = { fontSize: size, fontFace: sg.code ? "Consolas" : font, color, bold: sg.bold, italic: sg.italic };
@@ -112,7 +159,7 @@ export const createPptx: Tool = {
   description:
     "Create a PowerPoint (.pptx, 16:9) deck with a consistent theme, slide numbers and speaker notes. Plan the story first: one title slide (layout 'title' with subtitle), optional 'section' dividers, then content slides with 3-6 short bullets each. " +
     "Each slide: title plus any of bullets, text, table (first row = header), chart {type bar|line|pie|doughnut, labels, series[{name,values}]}, imagePath, columns (2 columns, layout 'two-column'), notes. " +
-    "Overflowing text is auto-shrunk and then continued on extra slides, so nothing is clipped. Optional deck-level: title (metadata), author, theme {primary, accent, font}, slideNumbers (default true).",
+    "Body text can continue on extra slides; image and chart on the same input slide are placed on separate slides. Title/divider body content continues after the title/divider. Optional deck-level: title (metadata), author, theme {primary, accent, font}, slideNumbers (default true).",
   risk: "write",
   schema: z.object({
     path: z.string().describe("Output .pptx path inside the working directory."),
@@ -122,7 +169,14 @@ export const createPptx: Tool = {
     slideNumbers: z.boolean().optional(),
     slides: z.array(slideSchema).min(1),
   }),
-  async run({ path, title, author, theme, slideNumbers, slides }, { cwd }) {
+  async run({ path, title, author, theme, slideNumbers, slides: inputSlides }, { cwd }) {
+    // Direct tool callers must also fail before any theme or output file access.
+    const slides = (inputSlides as Slide[]).map((slide, index): Slide => {
+      if (slide.chart === undefined) return slide;
+      const parsed = chartSchema.safeParse(slide.chart);
+      if (!parsed.success) throw new Error(`Slide ${index + 1} chart: ${parsed.error.issues.map((issue) => issue.message).join(" ")}`);
+      return { ...slide, chart: parsed.data };
+    });
     const abs = inside(cwd, path);
     const docTheme = await resolveDocTheme(cwd);
     const primary = hex(theme?.primary, stripHexHash(docTheme.colors.primary));
@@ -201,7 +255,7 @@ export const createPptx: Tool = {
     const addChart = (slide: any, c: NonNullable<Slide["chart"]>, x: number, y: number, w: number, h: number) => {
       const type = { bar: pptx.charts.BAR, line: pptx.charts.LINE, pie: pptx.charts.PIE, doughnut: pptx.charts.DOUGHNUT }[c.type];
       const pieLike = c.type === "pie" || c.type === "doughnut";
-      const series = (pieLike ? c.series.slice(0, 1) : c.series).map((s) => ({ name: s.name, labels: c.labels, values: c.labels.map((_, i) => s.values[i] ?? 0) }));
+      const series = c.series.map((s) => ({ name: s.name, labels: c.labels, values: s.values }));
       const palette = [primary, accent, "F2A541", "6AB187", "C8553D", "8E7DBE", "5C5C5C"];
       slide.addChart(type, series, {
         x, y, w, h, chartColors: pieLike ? c.labels.map((_, i) => palette[i % palette.length]!) : palette.slice(0, series.length),
@@ -220,7 +274,7 @@ export const createPptx: Tool = {
     };
 
     for (let idx = 0; idx < slides.length; idx++) {
-      const s = slides[idx]! as Slide;
+      const s = slides[idx]!;
       const items = toItems(s.bullets, s.text);
       const hasVisual = !!(s.imagePath || s.chart);
       const hasBody = items.length > 0 || !!s.table?.length || hasVisual || !!s.columns;
@@ -232,8 +286,14 @@ export const createPptx: Tool = {
         const size = s.title.length > 50 ? (big ? 32 : 28) : big ? 40 : 34;
         slide.addText(s.title, { x: 0.8, y: big ? 1.4 : 1.7, w: W - 1.6, h: 1.4, fontFace: font, fontSize: size, bold: true, color: "FFFFFF", valign: "bottom", fit: "shrink" });
         slide.addShape(pptx.ShapeType.rect, { x: 0.8, y: big ? 2.95 : 3.25, w: 1.4, h: 0.06, fill: { color: accent }, line: { color: accent, width: 0 } });
-        const sub = s.subtitle ?? (items.length ? items.map((i) => i.text).join(" • ") : "");
+        const sub = s.subtitle;
         if (sub) slide.addText(sub, { x: 0.8, y: big ? 3.15 : 3.45, w: W - 1.6, h: 1.1, fontFace: font, fontSize: big ? 20 : 18, color: "E6EEF5", valign: "top", fit: "shrink" });
+        const continuation: Slide[] = [];
+        if (s.columns) continuation.push({ title: s.title, layout: "two-column", columns: s.columns });
+        if (items.length || s.table?.length || hasVisual) {
+          continuation.push({ ...s, layout: "content", notes: undefined, columns: undefined, subtitle: undefined });
+        }
+        slides.splice(idx + 1, 0, ...continuation);
         continue;
       }
 
@@ -241,15 +301,19 @@ export const createPptx: Tool = {
         const gap = 0.4, cw = (W - 2 * MX - gap) / 2;
         const colItems = s.columns.map((c) => toItems(c.bullets, c.text));
         const hh = BODY_BOTTOM - BODY_TOP - 0.5;
-        const size = Math.min(...colItems.map((ci, k) => fitSize(ci, cw, hh, 18, 11) ?? 11));
-        const overflow = colItems.some((ci) => heightOf(ci, cw, 11) > hh);
-        const slide = newSlide("CONTENT", s.notes);
-        heading(slide, s.title, false);
-        s.columns.forEach((c, k) => {
-          const x = MX + k * (cw + gap);
-          if (c.heading) slide.addText(c.heading, { x, y: BODY_TOP, w: cw, h: 0.4, fontFace: font, fontSize: 18, bold: true, color: accent, valign: "middle", fit: "shrink" });
-          slide.addText(runsFor(colItems[k]!, size, font, ink), { x, y: BODY_TOP + 0.5, w: cw, h: hh, valign: "top", fit: overflow ? "shrink" : undefined });
-        });
+        const pages = colItems.map((ci) => fitSize(ci, cw, hh, 18, 11) === null ? paginate(ci, cw, hh, 11) : [ci]);
+        for (let k = 0; k < Math.max(...pages.map((p) => p.length)); k++) {
+          const slide = newSlide("CONTENT", k === 0 ? s.notes : undefined);
+          heading(slide, s.title, k > 0);
+          s.columns.forEach((c, column) => {
+            const chunk = pages[column]?.[k] ?? [];
+            if (k > 0 && !chunk.length) return;
+            const x = MX + column * (cw + gap);
+            const size = fitSize(chunk, cw, hh, 18, 11) ?? 11;
+            if (c.heading) slide.addText(c.heading, { x, y: BODY_TOP, w: cw, h: 0.4, fontFace: font, fontSize: 14, bold: true, color: accent, valign: "middle", fit: "shrink" });
+            if (chunk.length) slide.addText(runsFor(chunk, size, font, ink), { x, y: BODY_TOP + 0.5, w: cw, h: hh, valign: "top", fit: "shrink" });
+          });
+        }
         continue;
       }
 
@@ -273,7 +337,7 @@ export const createPptx: Tool = {
           slide.addText(runsFor(chunk, size, font, ink), { x: MX, y: BODY_TOP, w: bodyW, h: bodyH, valign: "top", fit: "shrink" });
         }
         if (k === 0 && s.imagePath) await addImage(slide, s.imagePath, vx, BODY_TOP, vw, BODY_BOTTOM - BODY_TOP);
-        if (k === 0 && s.chart) addChart(slide, s.chart, hasBody && chunk.length ? vx : MX, BODY_TOP, chunk.length ? vw : W - 2 * MX, BODY_BOTTOM - BODY_TOP);
+        if (k === 0 && s.chart && !s.imagePath) addChart(slide, s.chart, hasBody && chunk.length ? vx : MX, BODY_TOP, chunk.length ? vw : W - 2 * MX, BODY_BOTTOM - BODY_TOP);
         if (k === 0 && tableOnSameSlide) {
           const y = BODY_TOP + Math.min(bodyH, heightOf(chunk, bodyW, fitSize(chunk, bodyW, bodyH, 20, 12) ?? 12)) + 0.15;
           const avail = BODY_BOTTOM - y;
@@ -286,6 +350,11 @@ export const createPptx: Tool = {
             continued = true;
           }
         }
+      }
+      if (s.imagePath && s.chart) {
+        const visual = newSlide("CONTENT");
+        heading(visual, s.title, true);
+        addChart(visual, s.chart, MX, BODY_TOP, W - 2 * MX, BODY_BOTTOM - BODY_TOP);
       }
       if (hasTable && (!tableOnSameSlide || continued)) {
         const rowsAll = s.table!;

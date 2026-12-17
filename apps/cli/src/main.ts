@@ -1,8 +1,7 @@
 #!/usr/bin/env -S npx tsx
-// Keys: the current folder's .env first, then the one next to the Coatcard install (so it works from any folder).
-for (const f of [".env", fileURLToPath(new URL("../../../.env", import.meta.url))]) { try { process.loadEnvFile(f); } catch {} }
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { readFileSync } from "node:fs";
 import {
   describeError, logDetail, Agent, Permissions, ToolRegistry, buildSystemPrompt, loadProjectInstructions, newSessionId, saveSession, loadSession, listSessions, latestSessionId,
   SkillManager, guardConfigDirs, canAlwaysAllow, applyPatch, redactSecrets, ModeController, RuleStore, cachedProjectContext, formatProjectContext, loadWorkspaceMode, modeNote, MemoryStore, cliMemoryDir, projectInfo, saveWorkspaceMode, MODE_DESCRIPTIONS, type PermissionMode, type PlanReview, type Answer, type DecisionDetail, type Question, type ToolPreview,
@@ -26,7 +25,14 @@ import { agentsCommand, invokeAgent, toolInfosOf } from "./agentsCmd.js";
 import { autoIndex, closeWorkspaces, ragTools } from "@coatcard/rag";
 import { cachedScanCommands, expandCommand, expandMentions, noteRecentFile, parseSlash, suggestCommands, suggestMentions } from "@coatcard/tools-fs";
 import { CompletionUI, type MenuItem } from "./complete.js";
+import { offlineArgs } from "../bin/launch.mjs";
+import { createSessionSaver, restoreSessionState, modePersistenceLabel, runCliCommand } from "./lifecycle.js";
 
+const version = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+const handled = offlineArgs(process.argv.slice(2), version, console.log, console.error);
+if (handled !== undefined) process.exit(handled);
+// Keys: the current folder's .env first, then the one next to the Coatcard install.
+for (const f of [".env", fileURLToPath(new URL("../../../.env", import.meta.url))]) { try { process.loadEnvFile(f); } catch {} }
 const friendlyError = (e: unknown) => { if (process.env.COATCARD_DEBUG) console.error(logDetail(e)); const u = describeError(e); return `${u.title}: ${u.message}${u.hint ? `
 ${u.hint}` : ""}`; };
 const aimagicToken = (process.env.AIMAGIC_TOKEN ?? "").trim();
@@ -52,7 +58,8 @@ const brief = (args: unknown, max = 100): string =>
 
 // Permission mode: per workspace (settings.json); allow-all is never loaded from disk, every start begins without it.
 const modes = new ModeController(loadWorkspaceMode(process.cwd()));
-modes.subscribe((m, reason) => { if (reason !== "startup") saveWorkspaceMode(process.cwd(), m); });
+let modeSaved = true; // loadWorkspaceMode only restores persistable modes (or manual).
+modes.subscribe((m, reason) => { if (reason !== "startup") modeSaved = saveWorkspaceMode(process.cwd(), m); });
 const permissions = new Permissions(async (tool, args, preview, info): Promise<DecisionDetail> => {
   // Typed-ahead keystrokes must never answer a prompt. Closed stdin, Ctrl+C or any failure means deny.
   if (process.stdin.isTTY) reader.discard();
@@ -312,6 +319,11 @@ const HELP = [
   "  /exit       quit",
 ].join("\n");
 
+const persistSession = createSessionSaver(
+  () => saveSession(cwd, sessionId, agent.history, { todos: agent.todos }),
+  message => console.error(dim(`  ${message}`)),
+);
+
 async function slash(line: string): Promise<boolean> {
   const [cmd, arg] = line.split(/\s+/, 2);
   switch (cmd) {
@@ -334,7 +346,7 @@ async function slash(line: string): Promise<boolean> {
         if (!isAllowAllConfirmed(ok)) { console.log(dim("  not confirmed: mode unchanged")); return true; }
       }
       modes.set(m, "user");
-      console.log(dim(`  mode: ${m}${m === "allow-all" ? " (this session only)" : ""}. ${MODE_DESCRIPTIONS[m]}`));
+      console.log(dim(`  mode: ${m} (${modePersistenceLabel(m, modeSaved)}). ${MODE_DESCRIPTIONS[m]}`));
       return true;
     }
     case "/project": {
@@ -375,7 +387,7 @@ async function slash(line: string): Promise<boolean> {
       interrupts = 0;
       try { await agent.send(r.send); }
       catch (e) { endStream(); console.error(friendlyError(e)); }
-      finally { busy = false; endStream(); await saveSession(cwd, sessionId, agent.history).catch(() => {}); }
+      finally { busy = false; endStream(); await persistSession(); }
       return true;
     }
     case "/skill": {
@@ -385,7 +397,7 @@ async function slash(line: string): Promise<boolean> {
       interrupts = 0;
       try { await agent.send(r.send); }
       catch (e) { endStream(); console.error(friendlyError(e)); }
-      finally { busy = false; endStream(); await saveSession(cwd, sessionId, agent.history).catch(() => {}); }
+      finally { busy = false; endStream(); await persistSession(); }
       return true;
     }
     case "/todos":
@@ -401,7 +413,7 @@ async function slash(line: string): Promise<boolean> {
       if (!id) { console.log(dim("  nothing to resume")); return true; }
       try {
         const s = await loadSession(cwd, id);
-        agent.history.splice(0, agent.history.length, ...s.history);
+        restoreSessionState(agent, s);
         sessionId = s.id;
         console.log(dim(`  resumed ${s.id} (${s.history.length} messages)`));
       } catch (e) {
@@ -420,47 +432,52 @@ if (process.stdin.isTTY) {
     const m = cycleModeSafe(modes.get());
     modes.set(m, "user");
     rl.setPrompt(modePrompt(m, ""));
-    process.stdout.write(`${ESC}[2K${String.fromCharCode(13)}${dim(`  mode: ${m}`)}\n`);
+    process.stdout.write(`${ESC}[2K${String.fromCharCode(13)}${dim(`  mode: ${m} (${modePersistenceLabel(m, modeSaved)})`)}\n`);
     rl.prompt(true);
   });
 }
 console.log("Maya AI - type a request, /help for commands, /mode to change permissions, /exit to quit.");
-if (modes.get() !== "manual") console.log(dim(`  mode: ${modes.get()} (saved for this folder; /mode manual to reset)`));
-for (;;) {
-  completer?.setEnabled(true);
-  const raw = await reader.read(modePrompt(modes.get()));
-  completer?.setEnabled(false);
-  if (raw === null) break; // stdin closed (EOF / piped input ended)
-  const line = raw.trim();
-  if (!line) continue;
-  if (line === "/exit") break;
-  let toSend: string;
-  if (line.startsWith("/")) {
-    if (await slash(line)) continue;
-    const up = await userCommandPrompt(line);
-    if (up === "") continue;
-    if (up === undefined) {
-      console.log(dim(`  unknown command ${line.split(/\s+/)[0]} (try /help)`));
-      continue;
-    }
-    toSend = up;
-  } else toSend = await withMentions(line);
-  busy = true;
-  interrupts = 0;
-  try {
-    const imgs = pendingImages; pendingImages = [];
-    await agent.send(toSend, imgs.length ? { images: imgs } : undefined);
-  } catch (e) {
-    endStream();
-    console.error(friendlyError(e));
-  } finally {
-    busy = false;
-    endStream();
-    await saveSession(cwd, sessionId, agent.history).catch(() => {});
+if (modes.get() !== "manual") console.log(dim(`  mode: ${modes.get()} (${modePersistenceLabel(modes.get(), modeSaved)}; /mode manual to reset)`));
+try {
+  for (;;) {
+    completer?.setEnabled(true);
+    const raw = await reader.read(modePrompt(modes.get()));
+    completer?.setEnabled(false);
+    if (raw === null) break; // stdin closed (EOF / piped input ended)
+    const line = raw.trim();
+    if (!line) continue;
+    if (line === "/exit") break;
+    await runCliCommand(async () => {
+      let toSend: string;
+      if (line.startsWith("/")) {
+        if (await slash(line)) return;
+        const up = await userCommandPrompt(line);
+        if (up === "") return;
+        if (up === undefined) {
+          console.log(dim(`  unknown command ${line.split(/\s+/)[0]} (try /help)`));
+          return;
+        }
+        toSend = up;
+      } else toSend = await withMentions(line);
+      busy = true;
+      interrupts = 0;
+      try {
+        const imgs = pendingImages; pendingImages = [];
+        await agent.send(toSend, imgs.length ? { images: imgs } : undefined);
+      } finally { endStream(); await persistSession(); }
+    }, e => { endStream(); console.error(friendlyError(e)); }, () => {
+      busy = false;
+      pendingImages = [];
+      endStream();
+    });
   }
+} finally {
+  closing = true;
+  completer?.setEnabled(false);
+  process.removeListener("SIGINT", onSigint);
+  rl.removeListener("SIGINT", onSigint);
+  ragHandle?.stop();
+  await mcp.dispose().catch(() => {});
+  await closeWorkspaces().catch(() => {});
+  rl.close();
 }
-closing = true;
-ragHandle?.stop();
-await mcp.dispose().catch(() => {}); // closes MCP servers and kills their process trees
-await closeWorkspaces().catch(() => {});
-rl.close();

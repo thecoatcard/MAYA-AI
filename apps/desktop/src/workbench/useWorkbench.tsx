@@ -9,6 +9,7 @@ import { needsInputCount, runningCount } from "../lib/tasks.js";
 import type { PendingImage } from "../lib/images.js";
 import { toWire } from "../lib/images.js";
 import { useApp } from "./appContext.js";
+import { createConversationQueue, shouldClearDeletedConversation } from "../lib/conversationDraft.js";
 
 export const NARROW_QUERY = "(max-width: 759px)";
 
@@ -48,11 +49,15 @@ export interface WorkbenchApi {
   bodyRef: RefObject<HTMLDivElement | null>;
   editorRef: RefObject<HTMLElement | null>;
   // conversation / task actions (chat state itself stays in useChat)
+  draftScope: string;
+  conversationSwitching: boolean;
+  conversationNavigationError: string | null;
+  readConversationRevision: () => number;
   newConversation: () => void;
   openSession: (id: string) => Promise<void>;
-  renameSession: (id: string, title: string) => void;
+  renameSession: (id: string, title: string) => Promise<string | null>;
   deleteSession: (id: string) => void;
-  pickWorkspace: (path: string) => void;
+  pickWorkspace: (path: string, options?: { navigateOnSuccess?: boolean }) => Promise<boolean>;
   runTask: (text: string, images?: PendingImage[]) => void;
   runAgent: (prompt: string) => Promise<string | null>;
 }
@@ -74,6 +79,18 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
   const bodyRef = useRef<HTMLDivElement>(null);
   const editorRef = useRef<HTMLElement>(null);
+  const selection = useRef(0);
+  const enqueue = useRef(createConversationQueue()).current;
+  const [conversationSwitching, setConversationSwitching] = useState(false);
+  const [conversationNavigationError, setConversationNavigationError] = useState<string | null>(null);
+  const readConversationRevision = useCallback(() => selection.current, []);
+  const activeSession = useRef(chat.sessionId);
+  if (!conversationSwitching) activeSession.current = chat.sessionId;
+  const [draftScope, setDraftScope] = useState("new:0");
+  const scopeBySession = useRef(new Map<string, string>());
+  useEffect(() => {
+    if (!conversationSwitching && chat.sessionId && !scopeBySession.current.has(chat.sessionId)) scopeBySession.current.set(chat.sessionId, draftScope);
+  }, [chat.sessionId, draftScope, conversationSwitching]);
   useEffect(() => { if (!narrow) setDrawerOpen(false); }, [narrow]);
 
   const navigate = useCallback((p: Page) => {
@@ -94,31 +111,123 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
   }, [navigate, narrow]);
 
   const newConversation = useCallback(() => {
-    chat.reset();
+    const next = ++selection.current;
+    setConversationNavigationError(null);
+    setConversationSwitching(true);
     navigate("chat");
-    tp.request("sessions.new").then(ws.refreshSessions, () => {});
-  }, [chat, tp, navigate, ws.refreshSessions]);
+    void enqueue(async () => {
+      if (next !== selection.current) return;
+      try {
+        const created = await tp.request<{ id: string }>("sessions.new");
+        if (next !== selection.current) return;
+        if (typeof created?.id !== "string" || !created.id) throw new Error("The new conversation was not confirmed.");
+        activeSession.current = created.id;
+        setDraftScope("new:" + next);
+        chat.reset([], created.id);
+        ws.refreshSessions();
+        setConversationSwitching(false);
+      } catch (e: any) {
+        if (next === selection.current) {
+          const message = `Could not start a conversation: ${e?.message ?? e}. Your draft is still here. Try New chat again or open an existing conversation before sending.`;
+          setConversationNavigationError(message);
+          chat.notice(message);
+        }
+      }
+    });
+  }, [chat, tp, navigate, ws.refreshSessions, enqueue]);
 
   const openSession = useCallback(async (id: string) => {
+    const request = ++selection.current;
     navigate("chat");
+    setConversationNavigationError(null);
+    setConversationSwitching(true);
+    await enqueue(async () => {
+    if (request !== selection.current) return;
     try {
-      const s = await tp.request<{ id: string; title: string; messages: { role: "user" | "model"; text: string; images?: unknown }[]; todos?: unknown }>("sessions.load", { id });
-      chat.reset(s.messages ?? [], s.id ?? id, s.title ?? null, s.todos);
-    } catch (e: any) { chat.notice(`Could not open conversation: ${e?.message ?? e}`); }
-  }, [tp, chat, navigate]);
+      const s = await tp.request<{ id: string; title: string; messages: { role: "user" | "model"; text: string; images?: unknown; via?: "voice"; createdAt?: unknown; attachmentNames?: unknown }[]; todos?: unknown }>("sessions.load", { id });
+      if (request !== selection.current) return;
+      const resolved = s.id ?? id;
+      activeSession.current = resolved;
+      setDraftScope(scopeBySession.current.get(resolved) ?? "saved:" + resolved);
+      chat.reset(s.messages ?? [], resolved, s.title ?? null, s.todos);
+    } catch (e: any) {
+      if (request !== selection.current) return;
+      // A superseded stateful RPC may already have changed the sidecar. Re-sync before enabling sends.
+      try {
+        if (activeSession.current) {
+          const restored = await tp.request<{ id: string; title: string; messages: { role: "user" | "model"; text: string; images?: unknown; via?: "voice"; createdAt?: unknown; attachmentNames?: unknown }[]; todos?: unknown }>("sessions.load", { id: activeSession.current });
+          if (request !== selection.current) return;
+          chat.reset(restored.messages ?? [], restored.id, restored.title, restored.todos);
+        } else {
+          const created = await tp.request<{ id: string }>("sessions.new");
+          if (request !== selection.current) return;
+          chat.reset([], created.id);
+        }
+      } catch {
+        if (request === selection.current) {
+          const message = "Could not verify the active conversation. Open a conversation or start a new one before sending.";
+          setConversationNavigationError(message);
+          chat.notice(message);
+        }
+        return;
+      }
+      chat.notice(`Could not open conversation: ${e?.message ?? e}`);
+    }
+    if (request === selection.current) setConversationSwitching(false);
+    });
+  }, [tp, chat, navigate, enqueue]);
 
-  const renameSession = useCallback((id: string, title: string) => {
-    tp.request("sessions.rename", { id, title }).then(ws.refreshSessions, (e) => chat.notice(`Could not rename: ${e?.message ?? e}`));
-  }, [tp, ws.refreshSessions, chat]);
+  const renameSession = useCallback(async (id: string, title: string) => {
+    try {
+      const reply = await tp.request<{ ok?: boolean }>("sessions.rename", { id, title });
+      if (reply?.ok !== true) throw new Error("The change was not confirmed.");
+      ws.refreshSessions();
+      return null;
+    } catch (e: any) { return `Could not rename: ${e?.message ?? e}`; }
+  }, [tp, ws.refreshSessions]);
 
   const deleteSession = useCallback((id: string) => {
-    tp.request("sessions.delete", { id }).then(() => { if (id === chat.sessionId) chat.reset(); ws.refreshSessions(); }, (e) => chat.notice(`Could not delete: ${e?.message ?? e}`));
-  }, [tp, ws.refreshSessions, chat]);
+    const at = selection.current;
+    void enqueue(async () => {
+    await tp.request("sessions.delete", { id }).then(() => {
+      if (shouldClearDeletedConversation(id, activeSession.current, at, selection.current)) {
+        activeSession.current = null;
+        setDraftScope("new:" + ++selection.current);
+        chat.reset();
+      }
+      ws.refreshSessions();
+    }, (e) => chat.notice(`Could not delete: ${e?.message ?? e}`));
+    });
+  }, [tp, ws.refreshSessions, chat, enqueue]);
 
-  const pickWorkspace = useCallback((path: string) => {
-    ws.changeWorkspace(path).then(() => { chat.reset(); }, (e) => chat.notice(`Could not change folder: ${e?.message ?? e}`));
-    navigate("chat");
-  }, [ws, chat, navigate]);
+  const pickWorkspace = useCallback(async (path: string, options?: { navigateOnSuccess?: boolean }) => {
+    const request = ++selection.current;
+    setConversationNavigationError(null);
+    setConversationSwitching(true);
+    let confirmed = false;
+    if (!options?.navigateOnSuccess) navigate("chat");
+    await enqueue(async () => {
+      if (request !== selection.current) return;
+      try {
+        await ws.changeWorkspace(path);
+        if (request !== selection.current) return;
+        activeSession.current = null;
+        scopeBySession.current.clear();
+        setDraftScope("new:" + request);
+        chat.reset();
+        setConversationSwitching(false);
+        confirmed = true;
+      } catch (e: any) {
+        if (request === selection.current) {
+          const message = `Could not change folder: ${e?.message ?? e}. Reopen a conversation before sending.`;
+          setConversationNavigationError(message);
+          chat.notice(message);
+        }
+      }
+    });
+    if (confirmed && options?.navigateOnSuccess && request === selection.current) navigate("chat");
+    return confirmed;
+  }, [ws, chat, navigate, enqueue]);
 
   const runTask = useCallback((text: string, images?: PendingImage[]) => {
     const started = images?.length ? tp.request("tasks.create", { prompt: text, images: toWire(images) }).then((r) => tp.request("tasks.start", { id: r?.id ?? r?.task?.id })) : tp.request("task.run", { text });
@@ -144,7 +253,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
     page, navigate, activate, narrow, drawerOpen, setDrawerOpen,
     sideBarShown: narrow ? drawerOpen : layout.zones.sideBar.visible,
     toggleSideBar, toggleBottomPanel, toggleRightPanel, workspaceOpen, setWorkspaceOpen, openWorkspace, badges, bodyRef, editorRef,
-    newConversation, openSession, renameSession, deleteSession, pickWorkspace, runTask, runAgent,
+    draftScope: JSON.stringify([ws.workspace?.cwd ?? null, draftScope]), conversationSwitching, conversationNavigationError, readConversationRevision, newConversation, openSession, renameSession, deleteSession, pickWorkspace, runTask, runAgent,
   };
   return <Ctx.Provider value={api}>{children}</Ctx.Provider>;
 }

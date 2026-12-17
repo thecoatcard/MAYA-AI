@@ -148,12 +148,16 @@ describe("explicit Coatcard Live enrollment", () => {
   });
 
   it("recovers once when the gateway rejects a locally fresh access token", async () => {
-    const s = setup(saved);
+    const original = { ...saved, expiresAt: now + 15 * 60_000 };
+    const s = setup(original);
     s.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({}, 401))
-      .mockResolvedValueOnce(response({ available: true })).mockResolvedValueOnce(response(registration))
+      .mockResolvedValueOnce(response({ available: true })).mockResolvedValueOnce(response({ ...registration, access_token: "rotated-native-access-token", refresh_token: "rotated-native-refresh-token" }))
       .mockResolvedValueOnce(response({ product: "coatcard", capabilities: { live: true } }));
     expect(await s.live.prepare()).toEqual({ ok: true });
-    expect(s.vault.save).toHaveBeenCalledOnce();
+    expect(s.vault.clear).not.toHaveBeenCalled();
+    expect(s.vault.save).toHaveBeenCalledTimes(2);
+    expect(s.vault.save).toHaveBeenNthCalledWith(1, { ...original, rotationPending: true });
+    expect(s.vault.save).toHaveBeenNthCalledWith(2, { ...saved, accessToken: "rotated-native-access-token", refreshToken: "rotated-native-refresh-token" });
     expect(s.deliver).toHaveBeenCalledOnce();
   });
 
@@ -163,8 +167,9 @@ describe("explicit Coatcard Live enrollment", () => {
       .mockResolvedValueOnce(response({ ...registration, access_token: "rotated-native-access-token", refresh_token: "rotated-native-refresh-token" }))
       .mockResolvedValueOnce(response({ product: "coatcard", capabilities: { live: true } }));
     expect(await s.live.prepare()).toEqual({ ok: true });
-    expect(s.vault.clear).toHaveBeenCalledOnce();
-    expect(s.vault.save).toHaveBeenCalledExactlyOnceWith({ ...saved, accessToken: "rotated-native-access-token", refreshToken: "rotated-native-refresh-token" });
+    expect(s.vault.clear).not.toHaveBeenCalled();
+    expect(s.vault.save).toHaveBeenNthCalledWith(1, { ...saved, expiresAt: now + 5 * 60_000, rotationPending: true });
+    expect(s.vault.save).toHaveBeenNthCalledWith(2, { ...saved, accessToken: "rotated-native-access-token", refreshToken: "rotated-native-refresh-token" });
     const [url, init] = s.fetch.mock.calls[2];
     expect(url).toBe(origin + "/auth/v2/installations/refresh");
     expect(JSON.parse(String(init?.body))).toEqual({ installation_id: saved.installationId, refresh_token: refresh });
@@ -176,11 +181,57 @@ describe("explicit Coatcard Live enrollment", () => {
     s.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({ available: true }))
       .mockRejectedValueOnce(new Error("fixture disconnected")).mockResolvedValueOnce(response({ email }));
     expect(await s.live.prepare()).toMatchObject({ ok: false });
-    expect(await s.live.prepare()).toMatchObject({ ok: false, error: expect.stringContaining("Settings") });
+    expect(await s.live.prepare()).toMatchObject({ ok: false, error: expect.stringContaining("Could not confirm") });
     expect(s.fetch.mock.calls.filter(([url]) => String(url).endsWith("/refresh"))).toHaveLength(1);
-    expect(s.vault.save).not.toHaveBeenCalled();
+    expect(s.vault.load()).toMatchObject({ refreshToken: refresh, rotationPending: true });
+    expect(s.vault.clear).not.toHaveBeenCalled();
     expect(s.deliver).not.toHaveBeenCalled();
     expect(s.auth()).toMatchObject({ AIMAGIC_TOKEN: token });
+  });
+
+  it("preserves the usable original on a definite pre-dispatch storage failure", async () => {
+    const old = { ...saved, expiresAt: now + 1000 };
+    for (const seam of ["ensureWritable", "save"] as const) {
+      const s = setup(old);
+      s.vault[seam].mockImplementationOnce(() => { throw new Error("fixture disk failure"); });
+      s.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({ available: true }));
+      expect(await s.live.prepare()).toMatchObject({ ok: false, error: expect.stringContaining("Secure") });
+      expect(s.fetch).toHaveBeenCalledTimes(2);
+      expect(s.vault.load()).toEqual(old);
+      expect(s.vault.clear).not.toHaveBeenCalled();
+    }
+  });
+
+  it("does not re-enroll a pending rotation or hand off a replacement after logout", async () => {
+    const expired = { ...saved, expiresAt: now };
+    const s = setup(expired);
+    let reply!: (value: Response) => void;
+    s.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({ available: true }))
+      .mockImplementationOnce(() => new Promise(resolve => { reply = resolve; }));
+    const preparing = s.live.prepare();
+    await vi.waitFor(() => expect(s.fetch).toHaveBeenCalledTimes(3));
+    await s.live.invalidate();
+    reply(response({ ...registration, refresh_token: "different-refresh-token-fixture" }));
+    expect(await preparing).toMatchObject({ ok: false });
+    expect(s.deliver.mock.calls).toEqual([[null]]);
+    expect(s.vault.load()).toEqual({ ...expired, rotationPending: true });
+    const restarted = setup(s.vault.load());
+    restarted.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({ available: true }));
+    expect(await restarted.live.enroll()).toMatchObject({ ok: false, error: expect.stringContaining("Could not confirm") });
+    expect(restarted.confirm).not.toHaveBeenCalled();
+    expect(restarted.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("clears only authoritative revocation; a malformed replacement remains blocked", async () => {
+    for (const revoked of [false, true]) {
+      const s = setup({ ...saved, expiresAt: now });
+      s.fetch.mockResolvedValueOnce(response({ email })).mockResolvedValueOnce(response({ available: true }))
+        .mockResolvedValueOnce(revoked ? response({ error: "installation_revoked" }, 401)
+          : response({ ...registration, installation_id: "wrong-fixture" }));
+      expect(await s.live.prepare()).toMatchObject({ ok: false });
+      expect(s.vault.load()).toEqual(revoked ? null : { ...saved, expiresAt: now, rotationPending: true });
+      expect(s.deliver).not.toHaveBeenCalled();
+    }
   });
 
   it("cancels pending authorization without passing a native token to the sidecar", async () => {
@@ -212,4 +263,37 @@ describe("explicit Coatcard Live enrollment", () => {
       expect(vault.load()).toBeNull();
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
+});
+
+it("shows authoritative revocation without writing, then requires fresh consent for one recovery", async () => {
+  const s = setup(saved);
+  const preflight = () => s.fetch.mockResolvedValueOnce(response({email})).mockResolvedValueOnce(response({available:true}))
+    .mockResolvedValueOnce(response({error:"installation_revoked"},401));
+  preflight();
+  expect(await s.live.status()).toMatchObject({available:false,enrolled:false,reason:"revoked",canReenroll:true});
+  expect(s.confirm).not.toHaveBeenCalled();
+  expect(s.vault.save).not.toHaveBeenCalled();
+  expect(s.vault.clear).not.toHaveBeenCalled();
+  s.fetch.mockResolvedValueOnce(response({email})).mockResolvedValueOnce(response({available:true}));
+  s.confirm.mockResolvedValueOnce(false);
+  expect(await s.live.enroll()).toEqual({ok:false,cancelled:true});
+  expect(s.vault.load()).toEqual(saved);
+  s.fetch.mockResolvedValueOnce(response({email})).mockResolvedValueOnce(response({available:true}))
+    .mockResolvedValueOnce(response({...registration,installation_id:"new-fixture-device"},201));
+  expect(await s.live.enroll()).toEqual({ok:true});
+  expect(s.confirm).toHaveBeenCalledTimes(2);
+  expect(s.fetch.mock.calls.filter(([url])=>String(url).endsWith("/installations/session"))).toHaveLength(1);
+  expect(s.vault.save).toHaveBeenCalledOnce();
+  expect(s.deliver).not.toHaveBeenCalled();
+});
+
+it("does not treat generic auth rejection or temporary outages as revocation", async () => {
+  const s = setup(saved);
+  for (const result of [response({error:"unverified"},401), response({error:"fixture unavailable"},503)]) {
+    s.fetch.mockResolvedValueOnce(response({email})).mockResolvedValueOnce(response({available:true})).mockResolvedValueOnce(result);
+    expect(await s.live.enroll()).toMatchObject({ok:false});
+  }
+  expect(s.confirm).not.toHaveBeenCalled();
+  expect(s.vault.save).not.toHaveBeenCalled();
+  expect(s.vault.clear).not.toHaveBeenCalled();
 });

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { aimagicModel } from "./aimagic.js";
-import { aimagicPool, aimagicPoolFromEnv } from "./pool.js";
+import { aimagicPool, aimagicPoolFromEnv, fallbackPool } from "./pool.js";
 
 const baseUrl = "https://aimagicbackend.onrender.com";
 const token = "synthetic-coatcard-session";
@@ -43,6 +43,79 @@ describe("AiMagic app-session Text Chat", () => {
     expect(result).toMatchObject({ finishReason: "STOP", parts: [{ type: "text", text: "Hello" }] });
     expect(first).toHaveBeenCalledTimes(1);
     expect(delta.mock.calls).toEqual([[{ type: "text", text: "He" }], [{ type: "text", text: "llo" }]]);
+  });
+
+  it("does not let a usage-only AiMagic frame beat a hedge with an actual answer", async () => {
+    vi.useFakeTimers();
+    try {
+      const cancel = vi.fn();
+      const metadata = new ReadableStream({ start(c) {
+        c.enqueue(new TextEncoder().encode('data: {"usageMetadata":{"promptTokenCount":10}}\n\n'));
+      }, cancel });
+      const primary = aimagicModel({ token, baseUrl, fetchImpl: vi.fn<typeof fetch>(async () => new Response(metadata)) });
+      const secondary = aimagicModel({ token, baseUrl, fetchImpl: vi.fn<typeof fetch>(async () => sse(chunk("answer", "STOP"))) });
+      const p = fallbackPool([
+        { id: "a", keyId: "a", model: "a", provider: primary },
+        { id: "b", keyId: "b", model: "b", provider: secondary },
+      ], { hedgeMs: 10 });
+      const first = vi.fn();
+      const seen = vi.fn();
+      const pending = p.stream!({ ...req, onFirstChunk: first }, seen);
+      await vi.advanceTimersByTimeAsync(10);
+      await expect(pending).resolves.toMatchObject({ parts: [{ type: "text", text: "answer" }] });
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(first).toHaveBeenCalledOnce();
+      expect(seen.mock.calls).toEqual([[{ type: "text", text: "answer" }]]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("merges sparse cumulative token snapshots, preserving explicit zero and ignoring unrecognized or invalid fields", async () => {
+    const stream = [
+      'data: {"usageMetadata":{"promptTokenCount":7,"cachedContentTokenCount":2,"other":900}}\n\n',
+      chunk("answer", "STOP"),
+      'data: {"usageMetadata":{"candidatesTokenCount":4,"promptTokenCount":8,"thoughtsTokenCount":0,"cachedContentTokenCount":-1}}\n\n',
+      'data: [DONE]\n\n',
+    ].join("");
+    const model = aimagicModel({ token, baseUrl, fetchImpl: vi.fn<typeof fetch>(async () => sse(stream)) });
+    const out = await model.stream!(req, vi.fn());
+    expect(out.usage).toEqual({ inputTokens: 8, cachedTokens: 2, outputTokens: 4, thoughtTokens: 0 });
+  });
+
+  it("returns at DONE despite an open source and ignores trailing text and usage in the same chunk", async () => {
+    const cancel = vi.fn(() => new Promise<void>(() => {}));
+    const bytes = new TextEncoder().encode(chunk("kept") + 'data: {"usageMetadata":{"promptTokenCount":7}}\n\ndata: [DONE]\n\n' + chunk("ignored", "STOP") + 'data: {"usageMetadata":{"promptTokenCount":999}}\n\n');
+    const body = new ReadableStream({ start(c) { c.enqueue(bytes); }, cancel });
+    const fetchImpl = vi.fn<typeof fetch>(async () => new Response(body));
+    const seen = vi.fn();
+    const result = await aimagicModel({ token, baseUrl, fetchImpl }).stream!(req, seen);
+    expect(result).toMatchObject({ parts: [{ type: "text", text: "kept" }], usage: { inputTokens: 7 } });
+    expect(result.finishReason).toBeUndefined();
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(body.locked).toBe(false);
+    expect(seen.mock.calls).toEqual([[{ type: "text", text: "kept" }]]);
+  });
+
+  it("assembles multiline SSE data with UTF-8 and CR/LF boundaries split across reads", async () => {
+    const wire = 'event: message\r\ndata: {"candidates": [\r\ndata: {"content":{"parts":[{"text":"café"}]},"finishReason":"STOP"}],\r\ndata: "usageMetadata":{"candidatesTokenCount":2}}\r\n\r\n';
+    const bytes = new TextEncoder().encode(wire);
+    const body = new ReadableStream({ start(c) { for (const byte of bytes) c.enqueue(Uint8Array.of(byte)); c.close(); } });
+    const fetchImpl = vi.fn<typeof fetch>(async () => new Response(body));
+    const result = await aimagicModel({ token, baseUrl, fetchImpl }).stream!(req, vi.fn());
+    expect(result).toMatchObject({ finishReason: "STOP", parts: [{ type: "text", text: "café" }], usage: { outputTokens: 2 } });
+  });
+
+  it("cancels an idle reader promptly and preserves caller reason", async () => {
+    const controller = new AbortController();
+    const stop = new Error("fixture cancel");
+    const cancel = vi.fn();
+    const body = new ReadableStream({ cancel });
+    const fetchImpl = vi.fn<typeof fetch>(async () => new Response(body));
+    const pending = aimagicModel({ token, baseUrl, fetchImpl }).stream!({ ...req, signal: controller.signal }, vi.fn());
+    while (!body.locked) await Promise.resolve();
+    controller.abort(stop);
+    await expect(pending).rejects.toBe(stop);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(body.locked).toBe(false);
   });
 
   it("rejects clean EOF without a terminal frame, while preserving backend error codes", async () => {

@@ -383,18 +383,26 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
         throw new AiMagicError("AiMagic stream returned an empty body.", { status: 502, code: "EMPTY_STREAM", requestId });
       }
 
+      let cancelStarted = false;
+      const cancelReader = () => {
+        if (cancelStarted) return;
+        cancelStarted = true;
+        void reader.cancel().catch(() => {});
+      };
+      req.signal?.addEventListener("abort", cancelReader, { once: true });
       const decoder = new TextDecoder();
       let buf = "";
+      let eventData: string[] = [];
       let started = false;
+      let emittedOutput = false;
       let receivedDone = false;
       const acc: any[] = [];
       let reason: string | undefined;
-      let usage: any;
+      let usage: NonNullable<Message["usage"]> = {};
 
-      const processLine = (line: string) => {
-        const trimmed = line.trim();
-        if (!trimmed || trimmed.startsWith(":") || !trimmed.startsWith("data:")) return;
-        const dataStr = trimmed.slice(5).trim();
+      const dispatch = () => {
+        const dataStr = eventData.join("\n").trim();
+        eventData = [];
         if (dataStr === "[DONE]") { receivedDone = true; return; }
         if (!dataStr) return;
         let chunk: any;
@@ -405,15 +413,17 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
             code: String(chunk.code || "STREAM_ERROR"), requestId,
           });
         }
-        if (!started) {
-          req.onFirstChunk?.();
-          started = true;
-        }
+        started = true;
         reason = chunk?.candidates?.[0]?.finishReason
           ?? (chunk?.promptFeedback?.blockReason ? `BLOCKED:${chunk.promptFeedback.blockReason}` : undefined)
           ?? reason;
-        if (chunk?.usageMetadata) usage = chunk.usageMetadata;
+        if (chunk?.usageMetadata) {
+          for (const [key, value] of Object.entries(usageOf(chunk.usageMetadata) ?? {}) as Array<[keyof typeof usage, number]>) {
+            if (Number.isFinite(value) && value >= 0) usage[key] = value;
+          }
+        }
         for (const p of chunk?.candidates?.[0]?.content?.parts ?? []) {
+          req.signal?.throwIfAborted();
           const last = acc[acc.length - 1];
           if (
             typeof p.text === "string" &&
@@ -428,44 +438,74 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
           } else {
             acc.push({ ...p });
           }
-          if (p.text && !p.thought) onDelta({ type: "text", text: p.text });
-          else if (p.text && p.thought) onDelta({ type: "thought", text: p.text });
+          if (typeof p.text === "string" && p.text.length) {
+            if (!emittedOutput) {
+              emittedOutput = true;
+              req.onFirstChunk?.();
+              req.signal?.throwIfAborted();
+            }
+            onDelta({ type: p.thought ? "thought" : "text", text: p.text });
+          }
+        }
+      };
+
+      const processLine = (line: string) => {
+        req.signal?.throwIfAborted();
+        if (line === "") { dispatch(); return; }
+        const colon = line.indexOf(":");
+        const field = colon < 0 ? line : line.slice(0, colon);
+        if (field !== "data") return;
+        const value = colon < 0 ? "" : line.slice(colon + 1);
+        eventData.push(value.startsWith(" ") ? value.slice(1) : value);
+      };
+
+      const consume = (eof = false) => {
+        // Keep a trailing CR until we know if the next chunk starts with LF.
+        const lines = /\r\n|\n|\r/g;
+        let start = 0;
+        for (let m; !receivedDone && (m = lines.exec(buf));) {
+          if (!eof && m[0] === "\r" && lines.lastIndex === buf.length) break;
+          processLine(buf.slice(start, m.index));
+          start = lines.lastIndex;
+        }
+        buf = buf.slice(start);
+        if (eof && !receivedDone) {
+          if (buf) processLine(buf);
+          // Preserve the legacy endpoint's EOF handling of a final unterminated frame.
+          dispatch();
         }
       };
 
       try {
-        for (;;) {
+        while (!receivedDone) {
           req.signal?.throwIfAborted();
           const { done, value } = await reader.read();
           req.signal?.throwIfAborted();
+          buf += done ? decoder.decode() : decoder.decode(value, { stream: true });
+          consume(done);
           if (done) break;
-          buf += decoder.decode(value, { stream: true });
-          const lines = buf.split(/\r?\n/);
-          buf = lines.pop() ?? "";
-          for (const line of lines) {
-            req.signal?.throwIfAborted();
-            processLine(line);
-          }
         }
-        buf += decoder.decode();
-        if (buf.trim()) processLine(buf);
+        req.signal?.throwIfAborted();
+        if (receivedDone) cancelReader();
         // Legacy app SSE forwards Gemini frames without necessarily sending [DONE].
         // Do not return partial text or tool calls on an otherwise clean TCP EOF.
         if (!reason && !(receivedDone && started)) {
           throw new AiMagicError("AiMagic response ended before completion. Try again.", { status: 502, code: "INCOMPLETE_STREAM", requestId });
         }
       } catch (error) {
-        void reader.cancel().catch(() => {});
+        cancelReader();
         if (req.signal?.aborted) throw req.signal.reason ?? error;
         if (error instanceof AiMagicError) throw error;
         throw new AiMagicError("Could not finish the AiMagic response. Check your internet connection.", {
           status: 0, code: "NETWORK_ERROR", requestId,
         });
       } finally {
+        req.signal?.removeEventListener("abort", cancelReader);
         reader.releaseLock();
       }
 
-      return partsToMessage({ role: "model", parts: acc }, reason, usage);
+      const result = partsToMessage({ role: "model", parts: acc }, reason);
+      return Object.keys(usage).length ? { ...result, usage } : result;
     },
   };
 }

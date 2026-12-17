@@ -1,0 +1,89 @@
+import { describe, expect, it, vi } from "vitest";
+import { z } from "zod";
+import { Agent } from "./agent.js";
+import { Permissions } from "./permissions.js";
+import { ToolRegistry } from "./registry.js";
+import type { Message, ModelProvider, Part, Tool } from "./types.js";
+
+const msg = (text: string, fields: Partial<Message> = {}): Message => ({ role: "model", parts: [{ type: "text", text }], ...fields });
+const call = (id: string, name: string, args: Record<string, unknown> = {}): Part => ({ type: "call", id, name, args });
+const commands = (...parts: Part[]): Message => ({ role: "model", parts });
+const settings = (model: ModelProvider) => ({ model, tools: new ToolRegistry(), permissions: new Permissions(async () => "allow", ["read"]), system: "", ctx: { cwd: "." } });
+
+describe("agent delivery, accounting and parallel history", () => {
+  it("reports each completed provider reply including compaction and an empty retry", async () => {
+    const generate = vi.fn<ModelProvider["generate"]>()
+      .mockResolvedValueOnce(msg("summary", { usage: { inputTokens: 1 } }))
+      .mockResolvedValueOnce(msg("", { parts: [], usage: { inputTokens: 2 } }))
+      .mockResolvedValueOnce(msg("answer", { usage: { inputTokens: 3 } }));
+    const usage = vi.fn();
+    const a = new Agent({ ...settings({ generate }), compaction: { thresholdTokens: 1, keepTurns: 1 }, onUsage: usage });
+    a.history.push({ role: "user", parts: [{ type: "text", text: "earlier turn" }] }, msg("earlier output"));
+    await expect(a.send("new fixture task")).resolves.toBe("answer");
+    expect(generate).toHaveBeenCalledTimes(3);
+    expect(usage.mock.calls.map(([u]) => u.inputTokens)).toEqual([1, 2, 3]);
+    expect(usage.mock.calls.every(([, info]) => typeof info.ms === "number" && !("ttftMs" in info))).toBe(true);
+  });
+
+  it.each(["SAFETY", "UNRECOGNIZED_FINISH", "MAX_TOKENS", undefined, "STOP"])("does not infer todo completion from any provider finish (%s)", async (finishReason) => {
+    const a = new Agent(settings({ generate: async () => msg("fixture output", { finishReason }) }));
+    a.todos = [{ content: "unfinished fixture", status: "in_progress" }];
+    await a.send("task");
+    expect(a.todos[0].status).toBe("in_progress");
+  });
+
+  it("clears abandoned streamed thought when the pool resets", async () => {
+    const onThought = vi.fn();
+    const onDelta = vi.fn();
+    const a = new Agent({ ...settings({
+      generate: async () => msg("unused"),
+      stream: async (_req, delta) => {
+        delta({ type: "thought", text: "abandoned" });
+        delta({ type: "reset" });
+        delta({ type: "text", text: "answer" });
+        return msg("answer");
+      },
+    }), onDelta, onThought });
+    expect(await a.send("work")).toBe("answer");
+    expect(onThought.mock.calls).toEqual([["abandoned", false], ["", false]]);
+    expect(onDelta.mock.calls).toEqual([[{ type: "reset" }], [{ type: "text", text: "answer" }]]);
+  });
+
+  it("does not postpone the reminder when attempted todo edits are invalid", async () => {
+    const resultTexts: string[] = [], systems: string[] = [];
+    let n = 0;
+    const generate: ModelProvider["generate"] = async r => {
+      systems.push(r.system);
+      for (const p of r.messages.at(-1)?.parts ?? []) if (p.type === "result") resultTexts.push(p.output);
+      return ++n <= 3 ? commands(call("bad" + n, "todo_write", { todos: "invalid" })) : msg("finished");
+    };
+    const a = new Agent(settings({ generate }));
+    a.todos = [{ content: "existing task", status: "in_progress" }];
+    await a.send("work");
+    expect(resultTexts).toHaveLength(3);
+    expect(resultTexts.every(result => !result.includes("Reminder"))).toBe(true);
+    expect(systems.slice(0, 3).every(system => !system.includes("Reminder"))).toBe(true);
+    expect(systems[3]).toContain("Reminder: update the todo list");
+    expect(systems[3]).not.toContain("existing task");
+  });
+
+  it("keeps an already-completed parallel result after an earlier cancelled call", async () => {
+    const ctl = new AbortController();
+    const why = new Error("fixture abort");
+    const tool: Tool = { name: "fixture-read", description: "mock only", risk: "read", schema: z.object({ order: z.number() }), run: async () => "unused" };
+    const a = new Agent({
+      ...settings({ generate: async () => commands(call("earlier", tool.name, { order: 1 }), call("later", tool.name, { order: 2 })) }),
+      ctx: { cwd: ".", signal: ctl.signal },
+      tools: new ToolRegistry([tool]),
+      executeTool: async (c, ctx) => c.id === "earlier"
+        ? new Promise((_resolve, reject) => ctx.signal!.addEventListener("abort", () => reject(ctx.signal!.reason), { once: true }))
+        : ({ status: "success", output: "completed evidence" }),
+      onToolEnd: (_tool, _args, _info, id) => { if (id === "later") setImmediate(() => ctl.abort(why)); },
+    });
+    await expect(a.send("work")).rejects.toBe(why);
+    expect(a.history.at(-1)?.parts).toEqual([
+      { type: "result", id: "earlier", name: tool.name, isError: true, output: expect.stringContaining("Interrupted") },
+      { type: "result", id: "later", name: tool.name, output: "completed evidence" },
+    ]);
+  });
+});

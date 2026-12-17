@@ -150,7 +150,7 @@ describe("sessions", () => {
     const [item] = await s.ok("sessions.list");
     expect(item).toMatchObject({ title: "Find the entry point.", messageCount: 2 });
     const restored = await s.ok("sessions.load", { id: item.id });
-    expect(restored.messages).toEqual([
+    expect(restored.messages).toMatchObject([
       { role: "user", via: "voice", text: "Find the entry point." },
       { role: "model", via: "voice", text: "Start in main.ts." },
     ]);
@@ -159,6 +159,43 @@ describe("sessions", () => {
     await until(() => evs(s, "chat.done").length > 0);
     const [after] = await s.ok("sessions.list");
     expect(after).toMatchObject({ id: item.id, messageCount: 4 });
+  });
+
+  it("V18/V21 retains only finals as separate persisted utterances at gateway boundaries", async () => {
+    const s = await setup();
+    await s.ok("voice.start");
+    const voice = s.voiceEvents();
+    voice.onCaption?.("not final", "user");
+    voice.onText("First", "user");
+    voice.onText("phrase", "user");
+    voice.onTurnComplete?.();
+    voice.onText("Second phrase", "user");
+    await s.ok("voice.stop");
+    expect(evs(s, "voice.caption")).toEqual([{ text: "not final", role: "user" }]);
+    voice.onCaption?.("late", "user");
+    expect(evs(s, "voice.caption")).toHaveLength(1);
+    const [item] = await s.ok("sessions.list");
+    expect(item.messageCount).toBe(2);
+    const saved = await s.ok("sessions.load", { id: item.id });
+    expect(saved.messages).toMatchObject([{ text: "First phrase", via: "voice" }, { text: "Second phrase", via: "voice" }]);
+  });
+
+  it("does not save rejected voice text or close on an authorization advisory", async () => {
+    let advise: ((info: { expiresAt: string; graceMs: number }) => void) | undefined;
+    const s = await setup({ startVoice: async ({ events }) => {
+      advise = events.onAuthExpiring;
+      return { sendAudio: vi.fn(), sendText: () => ({ ok: false, code: "too_large" }), close: vi.fn() };
+    } });
+    await s.ok("voice.start");
+    const info = { expiresAt: "2026-12-16T14:00:00.000Z", graceMs: 1000 };
+    advise?.(info);
+    expect(evs(s, "voice.authExpiring")).toEqual([info]);
+    expect(evs(s, "voice.closed")).toEqual([]);
+    expect(await s.ok("voice.text", { text: "Must not enter history" })).toEqual({ ok: false, code: "too_large" });
+    await s.ok("voice.stop");
+    expect(await s.ok("sessions.list")).toEqual([]);
+    advise?.(info);
+    expect(evs(s, "voice.authExpiring")).toEqual([info]);
   });
 
   it("flushes immediately on voice stop and before starting another session", async () => {
@@ -175,7 +212,7 @@ describe("sessions", () => {
     expect(old).toMatchObject({ title: "Save this before stopping", messageCount: 3 });
     expect(old.id).not.toBe(id);
     const restored = await s.ok("sessions.load", { id: old.id });
-    expect(restored.messages.at(-1)).toEqual({ role: "user", text: "Typed in voice mode" });
+    expect(restored.messages.at(-1)).toMatchObject({ role: "user", text: "Typed in voice mode" });
   });
   it("lazily creates, autosaves, lists, loads (text only), renames, deletes; emits session events", async () => {
     const s = await setup();
@@ -450,7 +487,40 @@ describe("artifacts", () => {
   });
 });
 
+it("projects stored text attachments as filenames and keeps only real message timestamps", async () => {
+  const stamp = 1780000000000;
+  const s = await setup({ agent: (_handlers, history) => async () => {
+    history.at(-1)!.createdAt = stamp;
+    return "Fixture reply";
+  } });
+  const text = "Attached file fixture.txt:\n```\nAttachment bytes must stay out of the reopened view\n```\n\nDescribe this";
+  await s.ok("chat.send", { text, submissionId: "fixture-echo" });
+  await until(() => evs(s, "chat.done").length === 1);
+  expect(evs(s, "chat.user")[0]).toMatchObject({ submissionId: "fixture-echo" });
+  const sessions = await s.ok("sessions.list");
+  const reopened = await s.ok("sessions.load", { id: sessions[0].id });
+  expect(reopened.messages[0]).toMatchObject({ role: "user", text: "Describe this", attachmentNames: ["fixture.txt"], createdAt: stamp });
+  expect(reopened.messages[1]).toMatchObject({ role: "model", text: "Fixture reply" });
+  expect(reopened.messages[1]).not.toHaveProperty("createdAt");
+  expect(JSON.stringify(reopened)).not.toContain("Attachment bytes must stay out");
+});
+
 describe("memory", () => {
+  it("ties project-note saves to the reviewed workspace while retaining legacy requests", async () => {
+    const s = await setup();
+    const first = await s.ok("memory.get");
+    const secondDir = await tmp("cc-notes-second-");
+    await s.ok("memory.set", { content: "alpha", expectedPath: first.path });
+    await s.ok("workspace.set", { path: secondDir });
+    const second = await s.ok("memory.get");
+    expect(second.path).not.toBe(first.path);
+    expect((await s.call("memory.set", { content: "from first", expectedPath: first.path })).error).toMatch(/working folder changed/);
+    expect(await s.ok("memory.get")).toMatchObject({ path: second.path, exists: false });
+    await s.ok("memory.set", { content: "beta" });
+    expect(await readFile(first.path, "utf8")).toBe("alpha");
+    expect(await readFile(second.path, "utf8")).toBe("beta");
+  });
+
   it("get/set COATCARD.md with a 64 KiB cap and atomic write", async () => {
     const s = await setup();
     expect(await s.ok("memory.get")).toEqual({ path: join(s.cwd, "COATCARD.md"), content: "", exists: false });

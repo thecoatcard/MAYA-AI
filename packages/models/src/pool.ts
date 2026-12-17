@@ -62,7 +62,7 @@ export class ModelsUnavailableError extends Error {
       models: number;
       /** ms until the earliest slot may work again; undefined when nothing will recover on its own (e.g. all keys rejected). */
       retryAfterMs?: number;
-      cause: UnavailableReason;
+      cause: UnavailableReason | "unknown";
     },
     /** Per-slot diagnostics for logs only. Never show to users. */
     public readonly detail = "",
@@ -72,7 +72,9 @@ export class ModelsUnavailableError extends Error {
     super(
       summary.cause === "auth"
         ? "The AI service rejected your credentials. Reconnect your account and try again."
-        : `All AI models are busy or out of quota right now.${mins === undefined ? "" : ` Try again in ~${mins} min.`}`,
+        : summary.cause === "unknown"
+          ? `No AI model is ready right now.${mins === undefined ? "" : ` Try again in ~${mins} min.`}`
+          : `All AI models are busy or out of quota right now.${mins === undefined ? "" : ` Try again in ~${mins} min.`}`,
     );
   }
 }
@@ -124,17 +126,20 @@ const rotateGroups = (groups: Slot[][], turn: number) => groups.flatMap((g) => g
  * the signal is still abandoned (Promise.race) so a hung request can never block failover. `touch` re-arms the
  * deadline (streaming: silence timeout rather than total time).
  */
-async function guarded<T>(outer: AbortSignal | undefined, ms: number, fn: (signal: AbortSignal, touch: () => void) => Promise<T>): Promise<T> {
+async function guarded<T>(outer: AbortSignal | undefined, ms: number, fn: (signal: AbortSignal, touch: () => void) => Promise<T>, deadlineError?: Error): Promise<T> {
+  outer?.throwIfAborted();
   const ctrl = new AbortController();
   let rejectTimeout!: (e: unknown) => void;
   const onOuter = () => { ctrl.abort(outer!.reason); rejectTimeout(outer!.reason ?? new Error("Aborted")); };
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, rej) => (rejectTimeout = rej));
   timeout.catch(() => {});
+  let active = true;
   const arm = () => {
+    if (!active || ctrl.signal.aborted) return;
     clearTimeout(timer);
     timer = hasTimer(setTimeout(() => {
-      const e = Object.assign(new Error(`DEADLINE_EXCEEDED: no response within ${Math.round(ms / 1000)}s`), { status: 408 });
+      const e = deadlineError ?? Object.assign(new Error(`DEADLINE_EXCEEDED: no response within ${Math.round(ms / 1000)}s`), { status: 408 });
       ctrl.abort(e);
       rejectTimeout(e);
     }, ms));
@@ -147,6 +152,7 @@ async function guarded<T>(outer: AbortSignal | undefined, ms: number, fn: (signa
     work.catch(() => {}); // abandoned work must not become an unhandled rejection
     return await Promise.race([work, timeout]);
   } finally {
+    active = false;
     clearTimeout(timer);
     outer?.removeEventListener("abort", onOuter);
   }
@@ -190,7 +196,7 @@ interface Attempt {
   hedge: boolean;
   promise: Promise<{ ok: true; m: Message } | { ok: false; e: unknown }>;
 }
-type Call = (slot: Slot, request: GenerateRequest, touch: () => void, att: { delta(d: StreamDelta): void; chunk(): void }) => Promise<Message>;
+type Call = (slot: Slot, request: GenerateRequest, touch: () => void, att: { delta(d: StreamDelta): void }) => Promise<Message>;
 
 class MalformedFunctionCallError extends Error {
   readonly code = "MALFORMED_FUNCTION_CALL";
@@ -240,7 +246,7 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
 
   /** Shared failover loop; `call` runs one attempt on a slot, `onFail` lets streaming discard partial output. */
   async function run(
-    req: GenerateRequest,
+    input: GenerateRequest,
     call: Call,
     sink?: { emit(d: StreamDelta): void; onFail(): void },
   ): Promise<Message> {
@@ -248,15 +254,25 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
     const reasons = new Map<string, UnavailableReason>();
     const startedAt = now();
     let lastRequestId: string | undefined;
-    let fatals = 0;
+    const fatalSlots = new Set<Slot>();
+    let lastFatal: { error: unknown } | undefined;
     let malformed: { model: string; error: MalformedFunctionCallError } | undefined;
     let waited = 0;
     const turn = rr++;
+    const deadline = new Error("Model request time budget exceeded");
+    const deadlineAt = clock() + maxTotal;
+    const check = (signal: AbortSignal) => {
+      signal.throwIfAborted();
+      if (clock() >= deadlineAt) throw deadline;
+    };
 
-    const unavailable = (retryAfterMs?: number) => {
+    const unavailable = (retryAfterMs?: number, timedOut = false) => {
       const counts: Record<UnavailableReason, number> = { quota: 0, overload: 0, auth: 0, model: 0, network: 0 };
       for (const r of reasons.values()) counts[r]++;
-      const cause = (Object.keys(counts) as UnavailableReason[]).reduce((a, b) => (counts[b] > counts[a] ? b : a), "quota" as UnavailableReason);
+      let cause: UnavailableReason | "unknown" = timedOut ? "network" : "unknown";
+      for (const observed of Object.keys(counts) as UnavailableReason[]) {
+        if (counts[observed] > (cause === "unknown" ? 0 : counts[cause])) cause = observed;
+      }
       return new ModelsUnavailableError(
         { counts, slots: slots.length, keys: new Set(slots.map((x) => x.keyId)).size, models: new Set(slots.map((x) => x.model)).size, retryAfterMs, cause },
         errors.length ? [...new Set(errors)].join(", ") : "no slot was ready",
@@ -264,6 +280,8 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
       );
     };
 
+    const execute = async (signal: AbortSignal) => {
+    const req = { ...input, signal };
     /** Bookkeeping for one failed attempt; throws when the error should surface. */
     const handleFail = (slot: Slot, e: unknown) => {
       sink?.onFail();
@@ -285,7 +303,9 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
       o.onFallback?.(slot.id, kind, e);
       if (kind === "fatal") {
         // Probably a bad request; give one other model a chance, then surface it.
-        if (++fatals >= 2) throw e;
+        fatalSlots.add(slot);
+        lastFatal = { error: e };
+        if (fatalSlots.size >= 2) throw e;
       } else if (kind === "auth") deadKeys.add(slot.keyId);
       else if (kind === "model") modelUntil.set(slot.model, now() + COOLDOWN_MS.model);
       else if (kind === "transient" && isOverload(e)) modelUntil.set(slot.model, now() + OVERLOAD_MS);
@@ -305,15 +325,15 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
       const cancelOthers = (keep: Attempt) => {
         for (const x of atts) if (x !== keep && !x.done) { x.cancelled = true; x.ac.abort(new Error("hedge: another attempt won")); }
       };
-      const claim = (a: Attempt) => {
-        if (winner || a.cancelled) return;
+      const claim = (a: Attempt, substantive = false) => {
+        if (winner || a.cancelled || req.signal.aborted || clock() >= deadlineAt) return;
         winner = a;
         clearTimeout(hedgeTimer);
-        a.ttft = clock() - a.t0;
+        if (substantive) a.ttft = clock() - a.t0;
         cancelOthers(a);
         if (a.hedge) st.hedgesWon++;
         for (const d of a.buf.splice(0)) sink?.emit(d);
-        req.onFirstChunk?.();
+        if (substantive || !sink) req.onFirstChunk?.();
       };
       const start = (slot: Slot, hedge: boolean): Attempt => {
         used.add(slot);
@@ -325,18 +345,20 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
         // so after any failure (or on another model) we replay the portable parts instead.
         const messages = !clean && slot.model === primary.model ? req.messages : req.messages.map(({ raw, ...m }) => m);
         const a: Attempt = { slot, ac, buf: [], t0: clock(), cancelled: false, done: false, hedge, promise: undefined as any };
+        let attemptSignal: AbortSignal | undefined;
         const hooks = {
           delta: (d: StreamDelta) => {
+            if (a.done || a.cancelled || attemptSignal?.aborted || ac.signal.aborted || req.signal.aborted || clock() >= deadlineAt) return;
             if (winner === a) return sink?.emit(d);
-            if (winner || a.cancelled) return;
+            if (winner) return;
             a.buf.push(d);
-            if (d.type === "text" || d.type === "thought") claim(a);
+            if ((d.type === "text" || d.type === "thought") && d.text.length > 0) claim(a, true);
           },
-          chunk: () => claim(a),
         };
         const system = malformed ? `${req.system}\n\n${TOOL_CALL_REPAIR}` : req.system;
         a.promise = guarded(ac.signal, attemptMs, async (signal, touch) => {
-          const reply = await call(slot, { ...req, system, messages, signal }, touch, hooks);
+          attemptSignal = signal;
+          const reply = await call(slot, { ...req, system, messages, signal, onFirstChunk: undefined }, touch, hooks);
           // Even a partial reply with text or calls is invalid when this finish reason is set.
           if (reply.finishReason === "MALFORMED_FUNCTION_CALL") throw new MalformedFunctionCallError();
           return reply;
@@ -360,10 +382,11 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
           const events: Promise<any>[] = live.map((a) => a.promise.then((r) => ({ a, r })));
           if (!hedgeDone && !winner && hedgeFired) events.push(hedgeFired);
           const ev = await Promise.race(events);
+          check(req.signal);
           if (ev === "hedge") {
             hedgeDone = true;
             const t = now();
-            const next = ready.find((s) => !used.has(s) && readyAt(s) <= t);
+            const next = ready.find((s) => !used.has(s) && !fatalSlots.has(s) && readyAt(s) <= t);
             if (next && !req.signal?.aborted) { st.hedgesStarted++; start(next, true); }
             continue;
           }
@@ -385,27 +408,38 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
     }
 
     for (;;) {
-      if (req.signal?.aborted) throw req.signal.reason ?? new Error("Aborted");
+      check(req.signal);
       const t = now();
-      const ready = order(slots.filter((s) => readyAt(s) <= t), turn);
+      const ready = order(slots.filter((s) => !fatalSlots.has(s) && readyAt(s) <= t), turn);
       const used = new Set<Slot>();
       for (;;) {
-        const eligible = ready.filter((slot) => !used.has(slot) && readyAt(slot) <= now());
+        check(req.signal);
+        const eligible = ready.filter((slot) => !used.has(slot) && !fatalSlots.has(slot) && readyAt(slot) <= now());
         const slot = (malformed && eligible.find((candidate) => candidate.model !== malformed?.model)) || eligible[0];
         if (!slot) break;
         const m = await attempt(slot, eligible, used);
         if (m) return m;
       }
       // Nothing worked (or nothing was ready). Wait for the soonest recovery rather than failing.
-      const next = Math.min(...slots.map(readyAt));
+      const next = Math.min(...slots.filter((s) => !fatalSlots.has(s)).map(readyAt));
       const wait = next - now();
       if (!Number.isFinite(next) || waited + wait > maxWait || now() - startedAt + wait > maxTotal) {
         if (malformed) throw malformed.error;
+        if (lastFatal) throw lastFatal.error;
         throw unavailable(Number.isFinite(next) ? Math.max(wait, 0) : undefined);
       }
       const ms = Math.max(wait, 0);
       await sleep(ms, req.signal);
       waited += ms;
+    }
+    };
+    try {
+      return await guarded(input.signal, maxTotal, execute, deadline);
+    } catch (error) {
+      if (input.signal?.aborted) throw input.signal.reason;
+      if (error !== deadline) throw error;
+      sink?.onFail();
+      throw unavailable(undefined, true);
     }
   }
 
@@ -422,11 +456,10 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
             if (m.thoughts) att.delta({ type: "thought", text: m.thoughts });
             const t = m.parts.map((x) => (x.type === "text" ? x.text : "")).join("");
             if (t) att.delta({ type: "text", text: t });
-            att.chunk();
             return m;
           });
-          // onFirstChunk is routed through the race: only the winning attempt reaches the caller's callback.
-          return p.stream({ ...request, onFirstChunk: att.chunk }, (d) => { touch(); att.delta(d); });
+          // Transport-level first-chunk notifications can be metadata only.
+          return p.stream(request, (d) => { touch(); att.delta(d); });
         },
         {
           emit: (d) => { if (d.type === "text" || d.type === "thought") emitted = true; onDelta(d); },

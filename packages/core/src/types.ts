@@ -100,6 +100,8 @@ export type Part =
 export interface Message {
   role: "user" | "model";
   parts: Part[];
+  /** Optional presentation timestamp (milliseconds since epoch); legacy history may not have one. */
+  createdAt?: number;
   /** Presentation metadata for messages captured from a voice transcript. */
   via?: "voice";
   /** Provider-native payload, replayed verbatim (e.g. Gemini thought signatures). */

@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent }
 import { RefreshButton } from "../components/PageShell.js";
 import { ComposeChips } from "../components/MentionChips.js";
 import { useSuggest } from "../hooks/useSuggest.js";
-import { useTransport } from "../hooks/useTransport.js";
+import { useEvent, useTransport } from "../hooks/useTransport.js";
 import { formatMention, insertMention, workspaceRelative, type Edit } from "../lib/mentions.js";
 import { PATH_DRAG_TYPE } from "../lib/dragPath.js";
 import { TodoList } from "../components/TodoPanel.js";
@@ -66,7 +66,7 @@ function Elapsed({ t }: { t: Task }) {
 
 /* ---------- composer ---------- */
 
-function Composer({ store, onCreated, running, globalMode }: { store: TasksStore; onCreated: (id: string) => void; running: number; globalMode: Mode }) {
+export function Composer({ store, onCreated, running, globalMode }: { store: TasksStore; onCreated: (id: string) => void; running: number; globalMode: Mode }) {
   const [prompt, setPrompt] = useState("");
   const [helperDraft, setHelperDraft] = useState(0);
   const [title, setTitle] = useState("");
@@ -85,6 +85,9 @@ function Composer({ store, onCreated, running, globalMode }: { store: TasksStore
   const tray = useImageTray({ onNotice: setErr });
   const tp = useTransport();
   const sg = useSuggest(ta, prompt, setPrompt);
+  const dropRevision = useRef(0);
+  useEvent("workspace", () => { dropRevision.current++; });
+  useEffect(() => () => { dropRevision.current++; }, []);
   // "New task" in the side bar asks for the composer to be focused (the page may mount after the request, so it is taken once)
   const { focusTaskComposer } = useIntents();
   useEffect(() => { if (intents.takeComposerFocus()) { ta.current?.focus(); ta.current?.scrollIntoView?.({ block: "nearest" }); } }, [focusTaskComposer]);
@@ -96,21 +99,37 @@ function Composer({ store, onCreated, running, globalMode }: { store: TasksStore
     const path = e.dataTransfer.getData(PATH_DRAG_TYPE);
     if (!path) return;
     e.preventDefault();
+    const revision = ++dropRevision.current;
+    const original = prompt;
+    const cursor = ta.current?.selectionStart ?? original.length;
     try {
       const ws = await tp.request<{ cwd: string }>("workspace.get");
+      if (revision !== dropRevision.current || !ta.current) return;
+      if (ta.current.value !== original) { setErr("The draft changed while resolving the file. Drop it again to add the mention."); return; }
       const rel = workspaceRelative(path, ws.cwd);
       if (!rel) { setErr("That file is outside the working folder, so it cannot be mentioned."); return; }
-      apply(insertMention(prompt, ta.current?.selectionStart ?? prompt.length, formatMention(rel)));
-    } catch { setErr("Could not resolve that file in the working folder."); }
+      const edit = insertMention(original, cursor, formatMention(rel));
+      setPrompt((current) => current === original && revision === dropRevision.current ? edit.text : current);
+      requestAnimationFrame(() => {
+        if (revision === dropRevision.current && ta.current?.value === edit.text) {
+          ta.current.focus();
+          ta.current.setSelectionRange(edit.caret, edit.caret);
+        }
+      });
+    } catch {
+      if (revision === dropRevision.current) setErr("Could not resolve that file in the working folder.");
+    }
   };
   const full = running >= MAX_RUNNING;
+  const pics = okImages(tray.items);
+  const taskPrompt = composeTaskPrompt(files, prompt, pics.length > 0);
+  const canSubmit = !!taskPrompt && !busy;
   const submit = async () => {
-    if ((!prompt.trim() && !files.length && !okImages(tray.items).length) || busy) return;
+    if (!canSubmit) return;
+    dropRevision.current++;
     const mp = createModeParams(picked, confirmed);
     if ("error" in mp) { setErr(mp.error); return; }
     setBusy(true); setErr(null); setWarnings([]);
-    const pics = okImages(tray.items);
-    const taskPrompt = composeTaskPrompt(files, prompt, pics.length > 0);
     const r = await store.create(taskPrompt, title, true, { ...mp, images: pics.length ? tray.wire() : undefined });
     setBusy(false);
     if (r.warnings?.length) setWarnings(r.warnings);
@@ -165,7 +184,7 @@ function Composer({ store, onCreated, running, globalMode }: { store: TasksStore
         {!showTitle && <button type="button" className="btn small ghost" onClick={() => setShowTitle(true)}><PlusIcon size={14} /> Add title</button>}
         <button type="button" className="btn small ghost" aria-label="Attach files or images" title={`Attach text files up to ${MAX_ATTACH / 1024} KB and up to ${MAX_IMAGES} images.`} onClick={() => imgInput.current?.click()}><ImageIcon size={14} /> Attach files</button>
         <span className="muted small grow">Enter starts. Shift+Enter adds a line. {running}/{MAX_RUNNING} active{full ? ". New tasks wait until one finishes." : "."}</span>
-        <button type="button" className="btn primary" disabled={(!prompt.trim() && !okImages(tray.items).length) || busy} onClick={() => void submit()}>{busy ? "Starting..." : "Start"}</button>
+        <button type="button" className="btn primary" disabled={!canSubmit} onClick={() => void submit()}>{busy ? "Starting..." : "Start"}</button>
       </div>
       <TaskHelperPreview key={helperDraft} />
       <input ref={imgInput} type="file" multiple hidden onChange={(e) => { void pickAny(e.target.files); }} />
@@ -176,6 +195,27 @@ function Composer({ store, onCreated, running, globalMode }: { store: TasksStore
 }
 
 /* ---------- card ---------- */
+
+export function TaskModeControl({ t, store }: { t: Task; store: TasksStore }) {
+  const changing = useRef(false);
+  const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null);
+  if (!t.mode) return null;
+  const change = async (next: Mode) => {
+    if (changing.current || next === t.mode) return;
+    changing.current = true;
+    setResult(null);
+    try {
+      const error = await store.setMode(t.id, next, next === "allow-all");
+      setResult(error ? { ok: false, text: error } : { ok: true, text: `Permission mode changed to ${taskModeLabel(next)}.` });
+    } finally { changing.current = false; }
+  };
+  return <>
+    {canChangeMode(t.status)
+      ? <ModePill mode={t.mode} scope="task" taskName={t.title} onSet={(next) => void change(next)} />
+      : <span className="mode-chip" data-mode={t.mode} title={`Permission mode: ${taskModeLabel(t.mode)}`}>{taskModeLabel(t.mode)}</span>}
+    {result && <span className={result.ok ? "muted small" : "inline-err"} role={result.ok ? "status" : "alert"}>{result.text}</span>}
+  </>;
+}
 
 function TaskCard({ t, selected, pending, store, onSelect, onDelete, onError }: {
   t: Task; selected: boolean; pending: number; store: TasksStore; onSelect: () => void; onDelete: () => void; onError: (m: string | null) => void;
@@ -216,9 +256,7 @@ function TaskCard({ t, selected, pending, store, onSelect, onDelete, onError }: 
       <div className="task-actions">
         {canStart(t.status) && <button type="button" className="btn small" disabled={busy} onClick={() => void run(() => store.start(t.id))}>{t.status === "queued" ? <><CheckIcon size={14} /> Start</> : <><RefreshIcon size={14} /> Re-run</>}</button>}
         {canCancel(t.status) && <button type="button" className="btn small" disabled={busy} onClick={() => void run(() => store.cancel(t.id))}><CloseIcon size={14} /> Cancel</button>}
-        {t.mode && (canChangeMode(t.status)
-          ? <ModePill mode={t.mode} scope="task" taskName={t.title} onSet={(m) => void run(() => store.setMode(t.id, m, m === "allow-all"))} />
-          : <span className="mode-chip" data-mode={t.mode} title={`Permission mode: ${taskModeLabel(t.mode)}`}>{taskModeLabel(t.mode)}</span>)}
+        <TaskModeControl t={t} store={store} />
         <span className="grow" />
         <button type="button" className="icon-btn sm" aria-label={`Rename ${t.title}`} title="Rename" onClick={() => { setName(t.title); setEditing(true); }}><PencilIcon size={15} /></button>
         <button type="button" className="icon-btn sm danger" aria-label={`Delete ${t.title}`} title="Delete" onClick={onDelete}><TrashIcon size={15} /></button>
@@ -281,9 +319,7 @@ export function TaskDetail({ t, store, inbox, mode, onClose, inspector = false }
           <div className="muted small"><Elapsed t={t} />{t.finishedAt ? ` · finished ${timeAgo(t.finishedAt)}` : ""}</div>
         </div>
         <StatusChip s={taskDisplayStatus(t, waiting)} />
-        {t.mode && (canChangeMode(t.status)
-          ? <ModePill mode={t.mode} scope="task" taskName={t.title} onSet={(m) => void store.setMode(t.id, m, m === "allow-all")} />
-          : <span className="mode-chip" data-mode={t.mode} title={`Permission mode: ${taskModeLabel(t.mode)}`}>{taskModeLabel(t.mode)}</span>)}
+        <TaskModeControl t={t} store={store} />
         <button type="button" className="icon-btn sm" aria-label="Close details" title="Close" onClick={onClose}><CloseIcon size={16} /></button>
       </header>
 
@@ -312,14 +348,16 @@ export function TaskDetail({ t, store, inbox, mode, onClose, inspector = false }
 
       <section>
         <h4>{inspector ? "Step trace" : "Steps"}{d?.steps.length ? ` (${d.steps.length})` : ""}</h4>
-        {!d && (!inspector || traceLoading) ? <Skeleton lines={2} label="Loading task steps" />
-          : !d ? <p className="pn-dim">Trace unavailable. <button type="button" className="btn small" onClick={refreshTrace}>Retry trace</button></p>
-          : <StepList steps={d.steps} running={active} terminal={isFinished(t.status)} inspector={inspector} />}
+        {store.detailErrors[t.id] && <p className="inline-err" role="alert">Could not load task steps: {store.detailErrors[t.id]} <button type="button" className="btn small" onClick={refreshTrace}>{inspector ? "Retry trace" : "Retry"}</button></p>}
+        {!d && !store.detailErrors[t.id] && (!inspector || traceLoading) ? <Skeleton lines={2} label="Loading task steps" />
+          : !d && !store.detailErrors[t.id] ? <p className="pn-dim">Trace unavailable. <button type="button" className="btn small" onClick={refreshTrace}>Retry trace</button></p>
+          : d && <StepList steps={d.steps} running={active} terminal={isFinished(t.status)} inspector={inspector} />}
       </section>
 
       {(d?.output || active) && (
         <section>
           <h4>{active ? "Live output" : "Output"}</h4>
+          <span className="sr-only" role="status" aria-live="polite">{d?.output ? (active ? "Task output is available and may still be updating." : "Task output is complete.") : ""}</span>
           <div ref={out} className="td-output" tabIndex={0} role="log" aria-live="off" aria-label="Task output"
             onScroll={(e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24; }}>
             {d?.output ? <Markdown text={d.output} streaming={active} /> : <p className="muted small">Nothing yet.</p>}

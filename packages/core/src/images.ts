@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
-import { mkdir, readdir, readFile, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, open, readdir, readFile, rename, rm, stat, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import type { Message, Part } from "./types.js";
 
@@ -125,8 +125,18 @@ export async function saveAttachment(cwd: string, scope: string, buf: Buffer, mi
   try { await stat(file); return id; } catch { /* new */ }
   if ((await dirBytes(dir)) + buf.length > IMAGE_LIMITS.sessionBytes) throw new ImageError(`Image storage for this conversation is full (${mb(IMAGE_LIMITS.sessionBytes)}). Start a new session or delete this one.`);
   await mkdir(dir, { recursive: true });
-  const tmp = `${file}.${process.pid}.${Date.now().toString(36)}.tmp`;
-  try { await writeFile(tmp, buf); await rename(tmp, file); } catch (e) { await unlink(tmp).catch(() => {}); throw e; }
+  const tmp = `${file}.${randomUUID()}.tmp`;
+  let owned = false;
+  try {
+    const fd = await open(tmp, "wx");
+    owned = true;
+    try { await fd.writeFile(buf); } finally { await fd.close(); }
+    await rename(tmp, file);
+  } catch (e) {
+    if (owned) await unlink(tmp).catch(() => {});
+    // Another writer may already have completed the identical content-addressed save.
+    try { await stat(file); return id; } catch { throw e; }
+  }
   return id;
 }
 
@@ -149,9 +159,11 @@ export async function findAttachment(cwd: string, id: string, preferScope?: stri
   return undefined;
 }
 
-/** Remove every stored image of a scope (session or task deleted). Never throws. */
-export async function deleteAttachments(cwd: string, scope: string): Promise<void> {
-  try { await rm(scopeDir(cwd, scope), { recursive: true, force: true }); } catch { /* ignore */ }
+/** Tasks use best effort; session deletion must report partial cleanup and permit retry. */
+export async function deleteAttachments(cwd: string, scope: string, opts?: { strict?: boolean }): Promise<void> {
+  try { await rm(scopeDir(cwd, scope), { recursive: true, force: true }); } catch {
+    if (opts?.strict) throw new ImageError("Could not remove all conversation attachments. The conversation was kept so you can retry deletion.");
+  }
 }
 
 const placeholder = (p: ImagePart, why = "omitted"): Part => ({ type: "text", text: `[image: ${safeImageName(p.name, "image")}, ${why}]` });
@@ -177,7 +189,7 @@ export async function persistImages(cwd: string, scope: string, history: Message
         } catch { parts.push(placeholder(p, "not saved")); continue; }
       }
       if (!ref || !IMAGE_ID.test(ref)) { parts.push(placeholder(p, "not saved")); continue; }
-      parts.push({ type: "image", mime: p.mime, ...(p.name ? { name: p.name } : {}), ...(p.bytes !== undefined ? { bytes: p.bytes } : {}), ref });
+      parts.push({ type: "image", mime: imageMimeOfId(ref), ...(p.name ? { name: p.name } : {}), ...(p.bytes !== undefined ? { bytes: p.bytes } : {}), ref });
     }
     out.push({ ...m, parts });
   }
@@ -194,10 +206,13 @@ export async function hydrateImages(cwd: string, scope: string, history: Message
     const parts = m.parts.slice();
     for (let j = parts.length - 1; j >= 0; j--) {
       const p = parts[j];
-      if (p.type !== "image" || p.data) continue;
-      if (left-- <= 0) continue;
+      if (p.type !== "image" || left <= 0) continue;
+      if (p.data) { left--; continue; }
       const buf = p.ref ? await readAttachment(cwd, scope, p.ref) : undefined;
-      parts[j] = buf ? { ...p, data: buf.toString("base64") } : placeholder(p, "no longer available");
+      const mime = buf && sniffImageMime(buf);
+      if (!buf || !mime) { parts[j] = placeholder(p, "no longer available"); continue; }
+      left--;
+      parts[j] = { ...p, mime, data: buf.toString("base64") };
     }
     out[i] = { ...m, parts };
   }

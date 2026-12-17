@@ -19,7 +19,7 @@ describe("groupRows", () => {
     expect(rows.map((r) => r.kind)).toEqual(["user", "turn", "tool", "notice"]);
     const t = rows[1]!;
     expect(t.kind === "turn" && t.msgs.map((m) => m.id)).toEqual(["4"]);
-    expect(t.kind === "turn" && t.prevUser).toBe("hello");
+    expect(t.kind === "turn" && t.prevUser).toMatchObject({ id: "1", text: "hello" });
   });
   it("renders plain model messages (loaded sessions) and voice turns", () => {
     const rows = groupRows([

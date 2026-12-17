@@ -28,13 +28,27 @@ export function PanelHost({ zone, title }: { zone: Extract<ZoneId, "rightPanel" 
   const z = useLayout().zones[zone];
   const active = views.find((v) => v.id === z.active) ?? views[0];
   const strip = useRef<HTMLDivElement>(null);
+  const host = useRef<HTMLDivElement>(null);
+  const ownedFocus = useRef(false);
+  useLayoutEffect(() => {
+    if (z.visible) return () => { ownedFocus.current ||= !!host.current?.contains(document.activeElement); };
+    if (!ownedFocus.current) return;
+    ownedFocus.current = false;
+    const frame = requestAnimationFrame(() => {
+      const focused = document.activeElement;
+      if (focused && focused !== document.body && !host.current?.contains(focused)) return;
+      const editor = document.querySelector<HTMLElement>('[data-pane="editor"]');
+      if (editor && !editor.closest("[inert]")) editor.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [z.visible]);
   // stable hook for tests and focus helpers: every tab carries data-tab="<view id>"
   useLayoutEffect(() => {
     strip.current?.querySelectorAll<HTMLElement>('[role="tab"]').forEach((el, i) => { const v = views[i]; if (v) el.dataset.tab = v.id; });
   });
   const maxable = zone === "bottomPanel";
   return (
-    <div className="panel-host" data-zone-host={zone}>
+    <div ref={host} className="panel-host" data-zone-host={zone}>
       <div className="panel-head">
         <div ref={strip} className="panel-tabs">
           {views.length === 0 ? <span className="panel-title">{title}</span> : (
@@ -47,7 +61,10 @@ export function PanelHost({ zone, title }: { zone: Extract<ZoneId, "rightPanel" 
             <IconButton size="sm" pressed={z.maximized} aria-label={z.maximized ? "Restore panel size" : "Maximize panel"} icon={z.maximized ? <RestoreIcon size={14} /> : <MaximizeIcon size={14} />}
               onClick={() => layoutStore.setZone(zone, { maximized: !z.maximized, visible: true })} />
           )}
-          <IconButton size="sm" aria-label={`Close ${title}`} icon={<CloseIcon size={14} />} onClick={() => layoutStore.setZone(zone, { visible: false })} />
+          <IconButton size="sm" aria-label={`Close ${title}`} icon={<CloseIcon size={14} />} onClick={() => {
+            ownedFocus.current = !!host.current?.contains(document.activeElement);
+            layoutStore.setZone(zone, { visible: false });
+          }} />
         </div>
       </div>
       <div className="panel-body" id={bodyId(zone)} role="tabpanel" tabIndex={-1} aria-label={active ? `${active.title}` : title} data-active-tab={active?.id}>

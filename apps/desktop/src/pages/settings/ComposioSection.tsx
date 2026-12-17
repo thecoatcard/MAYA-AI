@@ -1,4 +1,4 @@
-import { useContext, useEffect, useId, useMemo, useState, useSyncExternalStore } from "react";
+import { useContext, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useTransport } from "../../hooks/useTransport.js";
 import { createMarketplace, groupToolkits, type Marketplace, type Toolkit } from "../../lib/marketplaceCache.js";
 import { MarketplaceContext } from "../../workbench/appContext.js";
@@ -42,7 +42,11 @@ export function ComposioSection() {
   const cache = useMemo(() => sharedCache ?? createMarketplace(transport), [sharedCache, transport]);
   const { result, draft, query, authorization, reviewed } = useSyncExternalStore(cache.subscribe, cache.getSnapshot, cache.getSnapshot);
   const [action, setAction] = useState<{ owner: Marketplace; version: number; pending: boolean; error: string } | null>(null);
+  const [handoff, setHandoff] = useState<{ owner: Marketplace; version: number; slug: string; name: string; url: string } | null>(null);
+  const mounted = useRef(false);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const version = cache.scopeVersion();
+  const activeHandoff = handoff?.owner === cache && handoff.version === version && authorization?.slug === handoff.slug ? handoff : null;
   const currentAction = action?.owner === cache && action.version === version ? action : null;
   const actionBusy = currentAction?.pending ?? false;
   const [connected, available, noAccount] = groupToolkits(result.items);
@@ -71,7 +75,7 @@ export function ComposioSection() {
   const run = async (operation: (isCurrent: () => boolean) => Promise<void>, fallback: string) => {
     if (actionBusy) return;
     const start = cache.scopeVersion();
-    const isCurrent = () => cache.scopeVersion() === start;
+    const isCurrent = () => mounted.current && cache.scopeVersion() === start;
     setAction({ owner: cache, version: start, pending: true, error: "" });
     let error = "";
     try { await operation(isCurrent); }
@@ -79,15 +83,18 @@ export function ComposioSection() {
     finally { if (isCurrent()) setAction({ owner: cache, version: start, pending: false, error }); }
   };
   const connect = (slug: string) => run(async (isCurrent) => {
+    const name = result.items.find(item => item.slug === slug)?.name ?? slug;
     await beginComposioAuthorization(transport, slug, async (url) => {
       if (!isCurrent()) return;
+      cache.startAuthorization(slug);
+      setHandoff({ owner: cache, version: cache.scopeVersion(), slug, name, url });
       if (window.coatcard?.openExternal) await window.coatcard.openExternal(url);
       else window.open(url, "_blank", "noopener,noreferrer");
-      if (isCurrent()) cache.startAuthorization(slug);
     });
   }, "Could not start connection.");
   const disconnect = (slug: string) => {
-    if (!window.confirm("Disconnect " + slug + " from Composio?")) return;
+    const name = result.items.find(item => item.slug === slug)?.name ?? slug;
+    if (!window.confirm("Disconnect " + name + " from Composio?")) return;
     void run(async (isCurrent) => {
       await transport.request("composio.disconnect", { toolkit: slug });
       if (isCurrent()) cache.disconnectResult(slug);
@@ -98,15 +105,16 @@ export function ComposioSection() {
     if (isCurrent()) await cache.refreshReviewed(true);
   }, "Could not update action trust.");
 
-  const groupProps = { busy: actionBusy, remote: !transport.mock, onConnect: (slug: string) => void connect(slug), onDisconnect: disconnect };
+  const resultBusy = actionBusy || result.pending || !!result.error;
+  const groupProps = { busy: resultBusy, remote: !transport.mock, onConnect: (slug: string) => void connect(slug), onDisconnect: disconnect };
   const hasResults = result.pages > 0;
   return <Group title="Browse apps">
     <p className="set-hint">Connect an app to use it in chat. Connected app actions require review unless you have explicitly trusted that read-only action for this session.</p>
-    <form onSubmit={(e) => { e.preventDefault(); void cache.search(draft); }} className="set-toolbar">
+    <form onSubmit={(e) => { e.preventDefault(); if (!actionBusy) void (draft.trim() === query && result.error ? cache.refresh(true) : cache.search(draft)); }} className="set-toolbar">
       <input className="field grow" aria-label="Search connected apps" placeholder="Search apps, for example Slack or Google Drive" value={draft} onChange={(e) => cache.setDraft(e.target.value)} maxLength={100} />
       <button className="btn small" type="submit">Search apps</button>
     </form>
-    {authorization && <p role="status" className="set-hint">Finish authorizing in your browser. The connection will update here automatically.</p>}
+    {authorization && <div className="set-hint"><p role="status">Finish authorizing {activeHandoff?.name ?? authorization.slug} in your browser. The connection will update here automatically.</p>{activeHandoff && <a href={activeHandoff.url} target="_blank" rel="noopener noreferrer">Open authorization for {activeHandoff.name}</a>}</div>}
     {currentAction?.error && <p role="alert" className="set-hint">{currentAction.error}</p>}
     {result.error && <p role={hasResults ? "status" : "alert"} className="set-hint">{hasResults ? "Showing the last results. " : ""}{result.error}</p>}
     {result.pending && !hasResults && <p role="status" className="set-hint">Loading apps.</p>}
@@ -117,14 +125,14 @@ export function ComposioSection() {
       {!result.items.length && <p className="set-hint">No apps found.</p>}
     </>}
     {(hasResults || result.error) && <div className="set-toolbar">
-      {result.cursor && <button className="btn small" type="button" disabled={result.pending} onClick={() => void cache.more()}>Load more</button>}
+      {result.cursor && <button className="btn small" type="button" disabled={resultBusy} onClick={() => void cache.more()}>Load more</button>}
       <button className="btn small ghost" type="button" disabled={result.pending} onClick={() => { void cache.refresh(true); void cache.refreshReviewed(true); }}>Refresh connections</button>
     </div>}
     {reviewed.length > 0 && <div className="set-conns"><h3>Reviewed read-only actions</h3>
       <p className="set-hint">Trust applies only for this app session. You can turn it off here; actions with write or destructive hints are never eligible.</p>
       {reviewed.map((item) => <section className="set-conn" key={item.tool}><header className="set-conn-head">
         <div className="grow"><h3 className="set-conn-title">{item.tool}</h3><span className="muted small">Version {item.version}</span></div>
-        <button type="button" className="btn small" disabled={actionBusy} onClick={() => void toggleTrust(item.tool, !item.trusted)}>{item.trusted ? "Require review" : "Trust read-only"}</button>
+        <button type="button" className="btn small" disabled={actionBusy} aria-label={`${item.trusted ? "Require review for" : "Trust read-only"} ${item.tool}`} onClick={() => void toggleTrust(item.tool, !item.trusted)}>{item.trusted ? "Require review" : "Trust read-only"}</button>
       </header></section>)}
     </div>}
   </Group>;

@@ -8,6 +8,8 @@ const UNAVAILABLE = "AiMagic Live is not available for this account right now. T
 const NEEDS_SETUP = "Enable AiMagic Live in Settings before using the microphone.";
 const SIGN_IN = "Sign in to AiMagic in Settings first.";
 const SECURE = "Secure credential storage is required to enable AiMagic Live.";
+const REVOKED = "This device was revoked. Review and re-enroll to use AiMagic Live again.";
+const ROTATION_UNCONFIRMED = "Could not confirm Live Voice renewal. Check your AiMagic devices before enrolling again.";
 const TOKEN = /^[A-Za-z0-9._~-]{16,8192}$/;
 const ID = /^[A-Za-z0-9_-]{1,128}$/;
 const emailKey = (email) => typeof email === "string" ? email.trim().toLowerCase() : "";
@@ -64,6 +66,10 @@ export function nativeLiveVault({ file, safeStorage }) {
 export function nativeLiveController({ auth, vault, confirm, deliver, platform, version, fetch, now = Date.now }) {
   let tail = Promise.resolve();
   let epoch = 0;
+  let revokedAccount = "";
+  let revokedDevice = "";
+  const accountKey = (s) => JSON.stringify([s.origin, s.account]);
+  const deviceKey = (s, device) => JSON.stringify([s.origin, s.account, device.installationId]);
   function serial(work) {
     const task = tail.then(work, work);
     tail = task.catch(() => {});
@@ -105,32 +111,33 @@ export function nativeLiveController({ auth, vault, confirm, deliver, platform, 
   }
   async function nativeStatus(s, device) {
     const res = await request(s.origin, "/v1/ai/status", device.accessToken);
-    if (res.status === 401 && same(s)) return "expired";
-    const body = res.ok ? await res.json() : null;
-    return body?.product === "coatcard" && body.capabilities?.live === true && same(s);
+    let body = null;
+    try { body = await res.json(); } catch { /* Unknown status is not revocation. */ }
+    if (!same(s)) return "unavailable";
+    if (res.status === 401 && body?.error === "installation_revoked") { revokedDevice = deviceKey(s, device); return "revoked"; }
+    if (res.status === 401) return "expired";
+    return res.ok && body?.product === "coatcard" && body.capabilities?.live === true ? "ready" : "unavailable";
   }
 
   return {
     status: () => serial(async () => {
       try {
         const session = await context();
-        const unavailable = (error = UNAVAILABLE) => ({ available: false, enrolled: false, enrollment: "unavailable", error });
-        if (!session) return unavailable(SIGN_IN);
-        if (!vault.available()) return unavailable(SECURE);
+        if (!session) return { available: false, enrolled: false, reason: "sign-in", error: SIGN_IN };
+        if (!vault.available()) return { available: false, enrolled: false, reason: "storage", error: SECURE };
         const existing = vault.load();
-        if (!(await available(session)) || !same(session)) return unavailable();
-        if (existing?.account !== session.account) return { available: true, enrolled: false, enrollment: "not_enrolled" };
-        if (existing.expiresAt <= now()) return unavailable();
-        // Status reads do not renew, clear, re-enroll or disclose a device.
-        const reply = await request(session.origin, "/v1/ai/status", existing.accessToken);
-        const body = await reply.json().catch(() => null);
-        if (!same(session)) return unavailable(SIGN_IN);
-        if (reply.status === 401 && body?.error === "installation_revoked") {
-          return { available: false, enrolled: false, enrollment: "revoked", error: "Live Voice enrollment was revoked." };
+        const own = existing?.account === session.account;
+        if (!(await available(session))) return { available: false, enrolled: false, enrollment: "unavailable", reason: "unavailable", error: UNAVAILABLE };
+        if (own && existing.rotationPending) return { available: false, enrolled: false, reason: "renewal-unknown", error: ROTATION_UNCONFIRMED };
+        const liveStatus = own && existing.expiresAt > now() ? await nativeStatus(session, existing) : null;
+        if (!same(session)) return { available: false, enrolled: false, reason: "sign-in", error: SIGN_IN };
+        if (liveStatus === "revoked") revokedDevice = deviceKey(session, existing);
+        if (revokedAccount === accountKey(session) || (own && revokedDevice === deviceKey(session, existing))) {
+          return { available: false, enrolled: false, enrollment: "revoked", reason: "revoked", canReenroll: true, error: REVOKED };
         }
-        if (!reply.ok || body?.product !== "coatcard" || body.capabilities?.live !== true) return unavailable();
-        return { available: true, enrolled: true, enrollment: "enrolled" };
-      } catch { return { available: false, enrolled: false, enrollment: "unavailable", error: UNAVAILABLE }; }
+        if (liveStatus === "unavailable" || liveStatus === "expired" || (own && existing.expiresAt <= now())) return { available: false, enrolled: false, enrollment: "unavailable", reason: "unavailable", error: UNAVAILABLE };
+        return { available: true, enrolled: own, enrollment: own ? "enrolled" : "not_enrolled" };
+      } catch { return { available: false, enrolled: false, reason: "unavailable", error: UNAVAILABLE }; }
     }),
     enroll: () => serial(async () => {
       try {
@@ -138,7 +145,16 @@ export function nativeLiveController({ auth, vault, confirm, deliver, platform, 
         if (!session) return { ok: false, error: SIGN_IN };
         if (!vault.available()) return { ok: false, error: SECURE };
         if (!(await available(session))) return { ok: false, error: UNAVAILABLE };
-        if (vault.load()?.account === session.account) return { ok: true };
+        const existing = vault.load();
+        if (existing?.account === session.account) {
+          if (existing.rotationPending) return { ok: false, error: ROTATION_UNCONFIRMED };
+          const knownRevoked = revokedDevice === deviceKey(session, existing);
+          if (!knownRevoked && existing.expiresAt <= now() + 30_000) return { ok: true };
+          const existingStatus = knownRevoked ? "revoked" : await nativeStatus(session, existing);
+          if (!same(session)) return { ok: false, error: SIGN_IN };
+          if (existingStatus !== "revoked") return existingStatus === "ready"
+            ? { ok: true } : { ok: false, error: UNAVAILABLE };
+        }
         if (!(await confirm(LIVE_DISCLOSURE))) return { ok: false, cancelled: true };
         if (!same(session)) return { ok: false, error: SIGN_IN };
         try { vault.ensureWritable(); } catch { return { ok: false, error: SECURE }; }
@@ -152,7 +168,7 @@ export function nativeLiveController({ auth, vault, confirm, deliver, platform, 
         if (!res.ok) return { ok: false, error: UNAVAILABLE };
         const device = nativeSession(await res.json(), session.account);
         if (!same(session)) return { ok: false, error: SIGN_IN };
-        try { vault.save(device); } catch {
+        try { vault.save(device); revokedAccount = ""; revokedDevice = ""; } catch {
           return { ok: false, error: "AI Magic accepted enrollment, but this device could not save the credentials securely. Text Chat is still available." };
         }
         return { ok: true };
@@ -165,21 +181,40 @@ export function nativeLiveController({ auth, vault, confirm, deliver, platform, 
         if (!vault.available()) return { ok: false, error: SECURE };
         let device = vault.load();
         if (device?.account !== session.account) return { ok: false, error: NEEDS_SETUP };
-        // Cover a ten-minute call plus setup time with the 15-minute token.
-        const status = device.expiresAt <= now() + 11 * 60_000 ? "expired" : await nativeStatus(session, device);
-        if (status === "expired") {
+        if (device.rotationPending) return { ok: false, error: ROTATION_UNCONFIRMED };
+        // Cover the ten-minute call plus setup using the 15-minute native token.
+        const initialStatus = device.expiresAt <= now() + 11 * 60_000 ? "expired" : await nativeStatus(session, device);
+        if (initialStatus === "revoked" || revokedDevice === deviceKey(session, device)) return { ok: false, error: REVOKED };
+        if (initialStatus === "expired") {
           if (!(await available(session))) return { ok: false, error: UNAVAILABLE };
-          // Remove the old rotation token before sending. An uncertain reply must not retry a consumed token.
-          vault.clear();
-          const res = await request(session.origin, "/auth/v2/installations/refresh", null, {
-            refresh_token: device.refreshToken, installation_id: device.installationId,
-          });
-          if (!res.ok || !same(session)) return { ok: false, error: NEEDS_SETUP };
-          device = nativeSession(await res.json(), session.account, device.installationId);
+          try { vault.ensureWritable(); } catch { return { ok: false, error: SECURE }; }
           if (!same(session)) return { ok: false, error: SIGN_IN };
-          vault.save(device);
-          if (await nativeStatus(session, device) !== true) return { ok: false, error: UNAVAILABLE };
-        } else if (!status) return { ok: false, error: UNAVAILABLE };
+          // Keep the previous encrypted record but make it unusable before a request
+          // can consume its refresh token. A failed atomic save is pre-dispatch.
+          try { vault.save({ ...device, rotationPending: true }); }
+          catch { return { ok: false, error: SECURE }; }
+          try {
+            const res = await request(session.origin, "/auth/v2/installations/refresh", null, {
+              refresh_token: device.refreshToken, installation_id: device.installationId,
+            });
+            const body = await res.json();
+            if (!same(session)) return { ok: false, error: SIGN_IN };
+            if (!res.ok) {
+              if (res.status === 401 && body?.error === "installation_revoked") {
+                vault.clear();
+                revokedAccount = accountKey(session);
+                return { ok: false, error: REVOKED };
+              }
+              return { ok: false, error: ROTATION_UNCONFIRMED };
+            }
+            const replacement = nativeSession(body, session.account, device.installationId);
+            if (replacement.refreshToken === device.refreshToken) return { ok: false, error: ROTATION_UNCONFIRMED };
+            vault.save(replacement);
+            device = replacement;
+          } catch { return { ok: false, error: ROTATION_UNCONFIRMED }; }
+        } else if (initialStatus !== "ready") return { ok: false, error: UNAVAILABLE };
+        const status = initialStatus === "expired" ? await nativeStatus(session, device) : initialStatus;
+        if (status !== "ready") return { ok: false, error: status === "revoked" ? REVOKED : UNAVAILABLE };
         await deliver({ installationId: device.installationId, accessToken: device.accessToken });
         if (!same(session)) {
           await deliver(null);

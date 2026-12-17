@@ -50,7 +50,7 @@ export function loadSession(cwd: string, rawId: string): SessionState {
 }
 
 export function saveSession(cwd: string, s: SessionState, maxSessions = MAX_SESSIONS) {
-  if (!(plainId.test(s.id) && !deviceName.test(s.id)) && !/^\.session-[a-f0-9]{64}$/.test(s.id)) return;
+  if (!(plainId.test(s.id) && !deviceName.test(s.id)) && !/^\.session-[a-f0-9]{64}$/.test(s.id)) return false;
   let tmp: string | undefined;
   try {
     const dir = storageDirectory(cwd, true, true);
@@ -62,8 +62,10 @@ export function saveSession(cwd: string, s: SessionState, maxSessions = MAX_SESS
     writeFileSync(tmp, JSON.stringify(s), { flag: "wx" });
     renameSync(tmp, f);
     pruneSessions(cwd, maxSessions, s.id);
+    return true;
   } catch {
     if (tmp) try { unlinkSync(tmp); } catch { /* temporary file may not exist */ }
+    return false;
   }
 }
 

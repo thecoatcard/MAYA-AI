@@ -5,14 +5,15 @@ import { micOpen } from "../audio/gate.js";
 import { emitLevel, simulatedLevel } from "../audio/levels.js";
 import { layoutStore } from "../lib/layout/store.js";
 import { notify } from "../lib/workbench/notify.js";
-import { liveStartNotice } from "../../shared/liveAvailability.js";
+import { liveStartNotice, voiceDisconnectNotice } from "../../shared/liveAvailability.js";
 import { getAuthApi } from "../lib/auth.js";
 
 const isTextInput = (t: EventTarget | null) => {
   const el = t as HTMLElement | null;
   return el?.tagName === "INPUT" || el?.tagName === "TEXTAREA" || el?.tagName === "SELECT" || el?.isContentEditable === true;
 };
-const isEditable = (t: EventTarget | null) => isTextInput(t) || ["BUTTON", "A"].includes((t as HTMLElement | null)?.tagName ?? "");
+const isEditable = (t: EventTarget | null) => isTextInput(t) ||
+  Boolean((t as Element | null)?.closest?.("button, a, input, textarea, select, [contenteditable], [role=button]"));
 
 /**
  * Live voice session: hands-free toggle ("Voice on"), push-to-talk with Space, transcripts into the chat.
@@ -27,9 +28,11 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
   const [muted, setMuted] = useState(false);
   const [pttHeld, setPttHeld] = useState(false);
   const [status, setStatus] = useState("idle");
+  const [caption, setCaption] = useState<{ text: string; role: "user" | "model" } | null>(null);
   const liveRef = useRef(false);
+  const sessionEpoch = useRef(0);
   const handsFreeRef = useRef(false);
-  const starting = useRef<Promise<boolean> | null>(null);
+  const starting = useRef<{ controller: AbortController; promise: Promise<boolean> } | null>(null);
   const attempt = useRef<AbortController | null>(null);
   const talkRequested = useRef(false);
   const pttRequested = useRef(false);
@@ -38,36 +41,60 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
   const sim = useRef({ talking: false, muted: false, speakUntil: 0 });
   sim.current.talking = talking; sim.current.muted = muted;
 
+  useEffect(() => {
+    audio.onPlaybackDrained = () => {
+      if (liveRef.current) setStatus(status => status === "speaking" ? "listening" : status);
+    };
+    return () => { audio.onPlaybackDrained = undefined; };
+  }, [audio]);
+
   // One place decides whether mic audio flows.
   useEffect(() => {
     const open = live && micOpen({ talking, userMuted: muted, handsFree, pttHeld });
     const wasOpen = !audio.muted;
-    audio.setOpen(open);
+    void audio.setOpen(open);
     if (wasOpen && !open && live && !tp.mock) tp.call("voice.audioEnd", {});
   }, [audio, tp, live, talking, muted, handsFree, pttHeld]);
 
   useEffect(() => tp.onEvent((ev, d) => {
     if (!tp.mock && !liveRef.current && (!attempt.current || attempt.current.signal.aborted)) return;
     if (ev === "voice.audio") {
-      setStatus("speaking");
-      if (!tp.mock) void audio.enqueue(d.pcmBase64).catch(() => {
+      const owner = sessionEpoch.current;
+      if (tp.mock) setStatus("speaking");
+      else void audio.enqueue(d.pcmBase64).then((playing) => {
+        if (playing && liveRef.current && owner === sessionEpoch.current) setStatus("speaking");
+      }).catch(() => {
+        if (!liveRef.current || owner !== sessionEpoch.current) return;
+        if (!audio.hasPlayback) setStatus("listening");
         notify.push({ tone: "error", key: "voice-playback", text: "Couldn’t play voice audio. Check your audio output." });
       });
     }
-    else if (ev === "voice.transcript") { if (tp.mock && d.role !== "user") sim.current.speakUntil = performance.now() + 2400; onT.current(d.role === "user" ? "user" : "model", String(d.text ?? "")); }
-    else if (ev === "voice.turnComplete") setStatus("listening");
-    else if (ev === "voice.interrupted") { audio.flush(); setStatus("listening"); }
+    else if (ev === "voice.caption") {
+      const text = typeof d?.text === "string" ? d.text.slice(0, 500) : "";
+      setCaption(text.trim() ? { text, role: d.role === "user" ? "user" : "model" } : null);
+    }
+    else if (ev === "voice.transcript") { setCaption(null); if (tp.mock && d.role !== "user") sim.current.speakUntil = performance.now() + 2400; onT.current(d.role === "user" ? "user" : "model", String(d.text ?? "")); }
+    else if (ev === "voice.turnComplete") { setCaption(null); if (!audio.hasPlayback) setStatus("listening"); }
+    else if (ev === "voice.interrupted") { setCaption(null); audio.flush(); setStatus("listening"); }
+    else if (ev === "voice.authExpiring") notify.push({ tone: "info", key: "voice-auth-expiring", text: "Live Voice authorization is nearing expiry. Finish your turn and restart voice when it disconnects." });
     else if (ev === "voice.reconnect") setStatus(`reconnecting ${d.from} -> ${d.to}`);
     else if (ev === "voice.closed" || ev === "sidecar.disconnected") {
+      sessionEpoch.current++;
+      setCaption(null);
       attempt.current?.abort();
+      starting.current = null;
       talkRequested.current = false; pttRequested.current = false;
       liveRef.current = false; handsFreeRef.current = false;
       setLive(false); setTalking(false); setHandsFree(false); setMuted(false); setPttHeld(false); audio.close(); setStatus("disconnected");
+      if (!tp.mock) notify.push({ tone: "error", key: "voice-disconnected", text: voiceDisconnectNotice(d?.error?.kind, d?.code) });
     }
   }), [tp, audio]);
 
   const stopSession = useCallback(() => {
+    sessionEpoch.current++;
+    setCaption(null);
     attempt.current?.abort();
+    starting.current = null;
     talkRequested.current = false; pttRequested.current = false;
     tp.call("voice.stop"); audio.close();
     if (!tp.mock) void getAuthApi()?.liveCancel?.().catch(() => {});
@@ -75,42 +102,54 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
     setLive(false); setTalking(false); setHandsFree(false); setMuted(false); setPttHeld(false); setStatus("idle");
   }, [tp, audio]);
 
-  const ensureVoice = useCallback(() => (starting.current ??= (async () => {
-    if (liveRef.current) return true;
+  const ensureVoice = useCallback(() => {
+    if (liveRef.current) return Promise.resolve(true);
+    if (starting.current) return starting.current.promise;
     const controller = new AbortController();
     attempt.current = controller;
+    setCaption(null);
     setStatus("connecting");
-    let connected = false;
-    let setupNotice: string | undefined;
-    try {
-      const auth = !tp.mock ? getAuthApi() : null;
-      if (auth?.livePrepare) {
-        const prepared = await auth.livePrepare();
+    const promise = Promise.resolve().then(async () => {
+      let connected = false;
+      let setupNotice: string | undefined;
+      try {
         if (controller.signal.aborted) return false;
-        if (!prepared.ok) {
-          setupNotice = prepared.error;
-          throw new Error("Live authorization unavailable");
+        const auth = !tp.mock ? getAuthApi() : null;
+        if (auth?.livePrepare) {
+          const prepared = await auth.livePrepare();
+          if (controller.signal.aborted) return false;
+          if (!prepared.ok) {
+            setupNotice = prepared.error;
+            throw new Error("Live authorization unavailable");
+          }
         }
+        const response = await tp.request<{ ok: boolean }>("voice.start", {}, 45_000);
+        if (controller.signal.aborted) return false;
+        if (!response?.ok) throw new Error("Voice connection closed");
+        connected = true;
+        if (!tp.mock) await audio.startMic((pcmBase64) => tp.call("voice.audio", { pcmBase64 }), controller.signal, (message) => {
+          stopSession();
+          setStatus("unavailable");
+          notify.push({ tone: "error", key: "voice-mic-disconnected", text: message });
+        });
+        if (controller.signal.aborted) return false;
+        liveRef.current = true; setLive(true); setStatus("listening");
+        return true;
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          stopSession();
+          setStatus("unavailable");
+          notify.push({ tone: "error", key: "voice-start", text: setupNotice || liveStartNotice(error, connected) });
+        }
+        return false;
+      } finally {
+        if (attempt.current === controller) attempt.current = null;
+        if (starting.current?.controller === controller) starting.current = null;
       }
-      const response = await tp.request<{ ok: boolean }>("voice.start", {}, 45_000);
-      if (controller.signal.aborted) return false;
-      if (!response?.ok) throw new Error("Voice connection closed");
-      connected = true;
-      if (!tp.mock) await audio.startMic((pcmBase64) => tp.call("voice.audio", { pcmBase64 }), controller.signal);
-      if (controller.signal.aborted) return false;
-      liveRef.current = true; setLive(true); setStatus("listening");
-      return true;
-    } catch (error) {
-      if (!controller.signal.aborted) {
-        stopSession();
-        setStatus("unavailable");
-        notify.push({ tone: "error", key: "voice-start", text: setupNotice || liveStartNotice(error, connected) });
-      }
-      return false;
-    } finally {
-      if (attempt.current === controller) attempt.current = null;
-    }
-  })().finally(() => { starting.current = null; })), [tp, audio, stopSession]);
+    });
+    starting.current = { controller, promise };
+    return promise;
+  }, [tp, audio, stopSession]);
 
   const open = useCallback(async (on: boolean) => {
     talkRequested.current = on;
@@ -131,26 +170,36 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
 
   useEffect(() => {
     const down = (e: KeyboardEvent) => {
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
-      if (e.code === "Space" && !e.repeat && !isEditable(e.target) && !handsFreeRef.current
-        && layoutStore.getState().activityBar.active === "chat" && !document.querySelector('[aria-modal="true"]')) {
+      if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || e.isComposing || e.defaultPrevented || e.repeat ||
+          isEditable(e.target) || layoutStore.getState().activityBar.active !== "chat" ||
+          document.querySelector('[aria-modal="true"]:not([hidden])')) return;
+      if (e.code === "Space" && !handsFreeRef.current) {
         e.preventDefault(); pttRequested.current = true; setPttHeld(true); void open(true);
       }
-      else if (e.code === "KeyM" && !e.repeat && !isTextInput(e.target) && voiceOnRef.current) { e.preventDefault(); setMuted((m) => !m); }
+      else if (e.code === "KeyM" && liveRef.current) { e.preventDefault(); setMuted((m) => !m); }
     };
     const up = (e: KeyboardEvent) => {
-      if (e.code === "Space" && pttRequested.current) { if (!isEditable(e.target)) e.preventDefault(); release(); }
+      if (e.code === "Space" && pttRequested.current) { if (!isEditable(e.target)) e.preventDefault(); release(true); }
     };
-    const release = () => {
+    const release = (intentional = false) => {
       if (!pttRequested.current) return;
       pttRequested.current = false; setPttHeld(false);
       if (!handsFreeRef.current && starting.current) stopSession();
-      else void open(false);
+      else {
+        if (!audio.muted && liveRef.current) {
+          const owner = sessionEpoch.current;
+          void audio.setOpen(false, intentional).then(() => {
+            if (owner === sessionEpoch.current && liveRef.current && !tp.mock) tp.call("voice.audioEnd", {});
+          });
+        }
+        void open(false);
+      }
     };
     window.addEventListener("keydown", down); window.addEventListener("keyup", up);
-    window.addEventListener("blur", release);
-    return () => { window.removeEventListener("keydown", down); window.removeEventListener("keyup", up); window.removeEventListener("blur", release); };
-  }, [open, stopSession]);
+    const blur = () => release(false);
+    window.addEventListener("blur", blur);
+    return () => { window.removeEventListener("keydown", down); window.removeEventListener("keyup", up); window.removeEventListener("blur", blur); };
+  }, [audio, open, stopSession, tp]);
 
   // Mock mode has no real audio: simulate mic and playback levels so the voice visuals can be exercised.
   useEffect(() => {
@@ -177,5 +226,5 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
 
   // Expose the already-enforced gate to the renderer, including temporary unmute for push-to-talk.
   const micActive = live && micOpen({ talking, userMuted: muted, handsFree, pttHeld });
-  return { live, talking, voiceOn, handsFree, muted, micActive, status, toggleVoice, toggleMute, stopSession, pushToTalk: open, liveRef };
+  return { live, talking, voiceOn, handsFree, muted, micActive, status, caption, toggleVoice, toggleMute, stopSession, pushToTalk: open, liveRef };
 }

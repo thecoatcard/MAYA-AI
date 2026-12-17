@@ -4,9 +4,11 @@ import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { createInterface } from "node:readline";
 import { startUpdates } from "./updates.mjs";
+import { checkProductWorkspace } from "./productSmoke.mjs";
+import { superviseSidecar, createWindowRecovery, writeSidecarLine, shouldRecoverLoad, forwardCurrentLine, rejectOwnedCalls } from "./sidecarStartup.mjs";
 import { resolveAppFile } from "./appPath.mjs";
 import { classifyOpen, classifyExternalUrl, MAX_PATH } from "./openPolicy.mjs";
-import { loadState, saveState, exceedsWorkArea, MIN_WIDTH, MIN_HEIGHT } from "./windowState.mjs";
+import { loadState, saveState, fitNormalBounds, exceedsWorkArea, MIN_WIDTH, MIN_HEIGHT } from "./windowState.mjs";
 import { applyPayload, createSecretStore } from "./secretStore.mjs";
 import { registerTerminalIpc } from "./terminal.mjs";
 import { registerInstagramIpc } from "./instagram.mjs";
@@ -31,6 +33,8 @@ const isAppUrl = (url) => {
 };
 const smoke = process.env.COATCARD_SMOKE === "1";
 const offlineSmoke = smoke && process.env.COATCARD_SMOKE_OFFLINE === "1";
+const productSmoke = smoke && process.env.COATCARD_SMOKE_PRODUCT_ONLY === "1";
+if (productSmoke && !offlineSmoke) throw new Error("Product smoke requires an offline isolated profile.");
 if (offlineSmoke) {
   const dir = process.env.COATCARD_SMOKE_USER_DATA;
   if (!dir || !path.isAbsolute(dir)) throw new Error("Offline package smoke requires an isolated userData directory");
@@ -49,32 +53,35 @@ protocol.registerSchemesAsPrivileged([
 let child = null;
 let win = null;
 let quitting = false;
-let restarts = 0;
 const lineListeners = new Set(); // main-process listeners (smoke test)
+const pendingCalls = new Map();
 
 // Requests the main process makes itself use string ids "m:<n>"; their responses never reach the renderer.
 const MAIN_ID = /^\{"id":"m:/;
 function emitLine(line) {
   for (const l of lineListeners) l(line);
   if (MAIN_ID.test(line)) return;
-  if (win && !win.isDestroyed()) win.webContents.send("sidecar-line", line);
+  sendToWindow("sidecar-line", line);
 }
 let mainCallSeq = 0;
 /** Ask the sidecar something on the main process' own behalf (e.g. the current workspace). */
 function sidecarCall(method, params = {}, timeoutMs = 5000) {
   return new Promise((resolve, reject) => {
     if (!child || !child.stdin.writable) return reject(new Error("sidecar not running"));
+    const owner = child;
     const id = `m:${++mainCallSeq}`;
-    const done = (fn, v) => { clearTimeout(t); lineListeners.delete(h); fn(v); };
+    const done = (fn, v) => { clearTimeout(t); lineListeners.delete(h); pendingCalls.delete(id); fn(v); };
     const t = setTimeout(() => done(reject, new Error("sidecar timeout")), timeoutMs);
     const h = (line) => {
-      if (!MAIN_ID.test(line)) return;
+      if (child !== owner || !MAIN_ID.test(line)) return;
       let m; try { m = JSON.parse(line); } catch { return; }
       if (m.id !== id) return;
       if (m.error) done(reject, new Error(String(m.error))); else done(resolve, m.result);
     };
     lineListeners.add(h);
-    sidecarWrite({ id, method, params });
+    pendingCalls.set(id, { owner, reject: () => done(reject, new Error("Desktop service disconnected.")) });
+    try { writeSidecarLine(owner, JSON.stringify({ id, method, params }) + "\n", MAX_LINE + 1); }
+    catch (error) { done(reject, error); }
   });
 }
 function emitError(message) {
@@ -82,10 +89,19 @@ function emitError(message) {
 }
 
 function sidecarWrite(obj) {
-  try { if (child && child.stdin.writable) child.stdin.write(JSON.stringify(obj) + "\n"); } catch { /* ignore */ }
+  const owner = child;
+  if (!owner) return;
+  try { writeSidecarLine(owner, JSON.stringify(obj) + "\n", MAX_LINE + 1); }
+  catch { if (obj.method === "client.gone") try { owner.kill(); } catch { /* already closed */ } }
 }
 
-function spawnSidecar() {
+function sendToWindow(channel, data) {
+  if (win && !win.isDestroyed() && !win.webContents.isDestroyed() && !win.webContents.isCrashed()) {
+    try { win.webContents.send(channel, data); } catch { /* renderer navigated or closed */ }
+  }
+}
+
+function createSidecar() {
   const executable = app.isPackaged ? process.execPath : "node";
   const c = spawn(executable, ["--import", "tsx", "sidecar/server.ts"], {
     cwd: desktopDir,
@@ -94,38 +110,38 @@ function spawnSidecar() {
     windowsHide: true,
     shell: false,
   });
-  child = c;
-  createInterface({ input: c.stdout }).on("line", (line) => {
-    if (!isDurablePilotLaunch || child === c) emitLine(line); // discard stale replies from a retired sidecar
-  });
-  if (isDurablePilotLaunch && restarts > 0) c.once("spawn", () => {
-    if (child === c && !quitting) emitLine(JSON.stringify({ event: "sidecar.reconnected", data: {} }));
-  });
-  pushSecrets(); // first line the sidecar reads: app-stored keys (override .env for the same names)
-  c.stdin.on("error", () => {});
-  c.on("error", (e) => emitError(`sidecar failed to start: ${e.message}`));
-  c.on("exit", (code, sig) => {
-    const wasCurrent = child === c;
-    if (wasCurrent) child = null;
-    if (quitting || (isDurablePilotLaunch && !wasCurrent)) return;
-    if (wasCurrent) emitLine(JSON.stringify({ event: "sidecar.disconnected", data: {} }));
-    emitError(`sidecar exited (${sig ?? code})`);
-    if (restarts++ < 3) setTimeout(() => !quitting && spawnSidecar(), 500);
-    else emitError("sidecar restart limit reached; restart the app");
-  });
+  return c;
 }
+
+const startup = superviseSidecar({
+  spawn: createSidecar,
+  attach(c) {
+    child = c;
+    c.stdin.on("error", () => {});
+    createInterface({ input: c.stdout }).on("line", (line) => forwardCurrentLine(c, () => child, emitLine, line));
+  },
+  initialize(c) {
+    const env = managedAuthValues(applyPayload(store()), app.isPackaged);
+    return sidecarCall("secrets.apply", { env }, 8000).then((result) => {
+      if (child === c && Number.isSafeInteger(result?.applied) && result.applied >= 0) lastLegacyBearer = env.AIMAGIC_TOKEN;
+      return result;
+    });
+  },
+  retire(c) {
+    if (child === c) child = null;
+    rejectOwnedCalls(pendingCalls, c);
+    try { c.kill(); } catch { /* it already exited or never launched */ }
+    emitLine(JSON.stringify({ event: "sidecar.disconnected", data: {} }));
+  },
+  publish: (status) => sendToWindow("startup_status", status),
+  reconnected() {
+    if (isDurablePilotLaunch) emitLine(JSON.stringify({ event: "sidecar.reconnected", data: {} }));
+  },
+});
 
 // ---- secrets: encrypted store (safeStorage) owned by this process; the sidecar only ever receives them as env values ----
 let secretStore;
 const store = () => (secretStore ??= createSecretStore({ file: path.join(app.getPath("userData"), "secrets.json"), safeStorage }));
-function pushSecrets() {
-  try {
-    const env = managedAuthValues(applyPayload(store()), app.isPackaged);
-    lastLegacyBearer = env.AIMAGIC_TOKEN;
-    sidecarWrite({ id: `m:${++mainCallSeq}`, method: "secrets.apply", params: { env } });
-  } catch { /* the next change or restart applies them */ }
-}
-
 // Only the main frame of our own window, loaded from our own origin, may talk to the sidecar.
 function trustedSender(e) {
   if (!win || win.isDestroyed() || e.sender !== win.webContents) return false;
@@ -134,18 +150,24 @@ function trustedSender(e) {
   try { return isAppUrl(f.url); } catch { return false; }
 }
 
-ipcMain.handle("rpc_send", (e, line) => {
+ipcMain.handle("rpc_send", async (e, line) => {
   if (!trustedSender(e)) throw new Error("forbidden");
   if (typeof line !== "string" || line.length > MAX_LINE) throw new Error("bad line");
   let message; try { message = JSON.parse(line); } catch { throw new Error("bad line"); }
   if (!message || typeof message !== "object" || Array.isArray(message)) throw new Error("bad line");
   if (typeof message.id === "string" && message.id.startsWith("m:") || message.method === "voice.identity") throw new Error("reserved main message");
-  if (!child || !child.stdin.writable) throw new Error("sidecar not running");
-  child.stdin.write(line.replace(/[\r\n]+/g, " ") + "\n");
+  if (authSidecarSyncPending) throw new Error("AiMagic connection sync is pending.");
+  const authRevision = authSidecarRevision;
+  const launched = child;
+  if (!(await startup.waitReady()) || child !== launched || quitting || !child?.stdin.writable) throw new Error("Desktop service is not ready. Try again once it reconnects.");
+  if (!trustedSender(e)) throw new Error("forbidden");
+  if (authSidecarSyncPending || authRevision !== authSidecarRevision) throw new Error("AiMagic connection changed. Try again once it syncs.");
+  writeSidecarLine(launched, line.replace(/[\r\n]+/g, " ") + "\n", MAX_LINE + 1);
 });
 
 // ---- window controls, folder picker, open-path (all sender-validated, inputs capped) ----
 const guard = (e) => { if (!trustedSender(e)) throw new Error("forbidden"); };
+ipcMain.handle("startup_get", (e) => { guard(e); return startup.get(); });
 const instagram = registerInstagramIpc(ipcMain, guard, () => win);
 const terminals = registerTerminalIpc({ ipcMain, guard, getDirectory: async () => {
   try { return (await sidecarCall("workspace.get", {}, 3000)).cwd; }
@@ -166,18 +188,29 @@ const nativeLive = nativeLiveController({
       buttons: ["Cancel", "Enable Live Voice"], defaultId: 0, cancelId: 0, noLink: true });
     return choice.response === 1;
   },
-  deliver: (identity) => sidecarCall("voice.identity", { identity }, 3500),
+  deliver: async (identity) => {
+    const launched = child;
+    const authRevision = authSidecarRevision;
+    if (authSidecarSyncPending || !(await startup.waitReady()) || child !== launched || quitting ||
+        authSidecarSyncPending || authRevision !== authSidecarRevision) throw new Error("The local voice connection is not ready.");
+    return sidecarCall("voice.identity", { identity }, 3500);
+  },
   platform: process.platform === "win32" ? "windows" : process.platform === "darwin" ? "macos" : "linux",
   version: app.getVersion(),
 });
 const voiceVault = () => nativeLiveVault({ file: path.join(app.getPath("userData"), "native-live.vault"), safeStorage });
 let lastLegacyBearer;
+let authSidecarSyncPending = false;
+let authSidecarRevision = 0;
 const applyStoredSecrets = async () => {
+  const launched = child;
+  if (!(await startup.waitReady()) || child !== launched || quitting) throw new Error("The desktop service is not ready.");
   const env = managedAuthValues(applyPayload(store()), app.isPackaged);
   if (lastLegacyBearer !== env.AIMAGIC_TOKEN) {
     lastLegacyBearer = env.AIMAGIC_TOKEN;
     await nativeLive.invalidate().catch(() => {});
   }
+  if (child !== launched || quitting) throw new Error("The desktop service changed during connection sync.");
   return sidecarCall("secrets.apply", { env }, 8000);
 };
 ipcMain.handle("auth_live_status", (e) => { guard(e); return nativeLive.status(); });
@@ -185,8 +218,10 @@ ipcMain.handle("auth_live_enroll", (e) => { guard(e); return nativeLive.enroll()
 ipcMain.handle("auth_live_cancel", async (e) => { guard(e); await nativeLive.invalidate().catch(() => {}); });
 ipcMain.handle("auth_live_prepare", async (e) => {
   guard(e);
+  if (authSidecarSyncPending) return { ok: false, error: "AiMagic connection sync is pending." };
+  const authRevision = authSidecarRevision;
   const prepared = await nativeLive.prepare();
-  if (!trustedSender(e)) {
+  if (!trustedSender(e) || authSidecarSyncPending || authRevision !== authSidecarRevision) {
     await nativeLive.invalidate().catch(() => {});
     return { ok: false, error: "Voice start was cancelled." };
   }
@@ -197,9 +232,15 @@ registerAuthIpc({
   ipcMain,
   guard,
   packaged: app.isPackaged,
-  store: { env: () => store().env(), set: (s, f) => store().set(s, f), clear: (s) => store().clear(s) },
-  apply: applyStoredSecrets,
-  notifySession: (s) => { if (win && !win.isDestroyed()) win.webContents.send("auth-session-changed", s); },
+  store: { status: () => store().status(), env: () => store().env(), set: (s, f) => store().set(s, f), clear: (s) => store().clear(s) },
+  apply: async () => {
+    authSidecarRevision++;
+    authSidecarSyncPending = true;
+    const ack = await applyStoredSecrets();
+    if (!Number.isSafeInteger(ack?.applied) || ack.applied < 0) throw new Error("AiMagic connection sync was not acknowledged.");
+    authSidecarSyncPending = false;
+  },
+  notifySession: (s) => sendToWindow("auth-session-changed", s),
 });
 ipcMain.handle("win_minimize", (e) => { guard(e); win?.minimize(); });
 ipcMain.handle("win_toggle_maximize", (e) => { guard(e); if (!win) return; if (win.isMaximized()) win.unmaximize(); else win.maximize(); });
@@ -279,9 +320,10 @@ function fitMaximizedToWorkArea(w) {
 }
 
 function createWindow() {
-  const st = loadState(stateFile(), screen.getAllDisplays().map((d) => d.workArea));
+  const primary = screen.getPrimaryDisplay();
+  const st = loadState(stateFile(), [primary.workArea, ...screen.getAllDisplays().filter(d => d.id !== primary.id).map(d => d.workArea)]);
   win = new BrowserWindow({
-    width: st.width, height: st.height, x: st.x, y: st.y, minWidth: MIN_WIDTH, minHeight: MIN_HEIGHT,
+    width: st.width, height: st.height, x: st.x, y: st.y, minWidth: Math.min(MIN_WIDTH, st.width), minHeight: Math.min(MIN_HEIGHT, st.height),
     // Single custom title bar drawn by the renderer: no native caption, no duplicate caption buttons, no menu bar.
     // (Not resizable:false / thickFrame:false, so edge-resize and Windows snap keep working.)
     frame: false, autoHideMenuBar: true, backgroundColor: "#0a0e1b" /* = coatcard-dark surface.base (src/themes/coatcard-dark.json) */,
@@ -314,9 +356,22 @@ function createWindow() {
   // re-check after every resize while maximised, after the window is shown, and when the display layout changes.
   w.on("resize", () => fitMaximizedToWorkArea(w));
   w.once("show", () => fitMaximizedToWorkArea(w));
-  const onMetrics = () => fitMaximizedToWorkArea(w);
-  screen.on("display-metrics-changed", onMetrics);
-  w.on("closed", () => screen.removeListener("display-metrics-changed", onMetrics));
+  let topologyPending = false;
+  const onMetrics = () => {
+    if (w.isDestroyed() || w.isFullScreen()) return;
+    if (w.isMinimized()) { topologyPending = true; return; }
+    topologyPending = false;
+    if (w.isMaximized()) { fitMaximizedToWorkArea(w); return; }
+    const bounds = w.getBounds();
+    const area = screen.getDisplayMatching(bounds).workArea;
+    w.setMinimumSize(Math.min(MIN_WIDTH, area.width), Math.min(MIN_HEIGHT, area.height));
+    // Existing snapped windows that already fit are not resized on topology changes.
+    const fit = fitNormalBounds(bounds, area);
+    if (fit) w.setBounds(fit);
+  };
+  for (const event of ["display-metrics-changed", "display-removed", "display-added"]) screen.on(event, onMetrics);
+  w.on("restore", () => { if (topologyPending) onMetrics(); });
+  w.on("closed", () => { for (const event of ["display-metrics-changed", "display-removed", "display-added"]) screen.removeListener(event, onMetrics); });
   w.on("close", () => { clearTimeout(timer); persist(); });
   const wc = win.webContents;
   if (!app.isPackaged) {
@@ -330,10 +385,22 @@ function createWindow() {
   wc.on("will-navigate", (e, url) => { if (!sameOrigin(url)) e.preventDefault(); });
   wc.on("will-redirect", (e, url) => { if (!sameOrigin(url)) e.preventDefault(); });
   wc.on("did-start-navigation", (d) => { if (d.isMainFrame && !d.isSameDocument) terminals.closeAll(); });
-  wc.on("render-process-gone", () => { terminals.closeAll(); sidecarWrite({ method: "client.gone" }); });
+  const url = devUrl || `${PROD_ORIGIN}/index.html`;
+  const recover = createWindowRecovery({
+    usable: () => !smoke && !quitting && !w.isDestroyed(),
+    prompt: () => dialog.showMessageBox(w, { type: "error", title: WINDOW_TITLE,
+      message: "The Maya AI window stopped responding or could not load.",
+      detail: "Reload the app window to recover. Interrupted actions will not be retried automatically.",
+      buttons: ["Reload window", "Close app"], defaultId: 0, cancelId: 1, noLink: true }),
+    reload: () => w.loadURL(url),
+    close: () => w.close(),
+  });
+  wc.on("render-process-gone", () => { terminals.closeAll(); sidecarWrite({ method: "client.gone" }); void recover(); });
   wc.on("will-attach-webview", (e) => e.preventDefault());
-  wc.on("did-fail-load", (_e, code, desc) => emitError(`window failed to load: ${desc} (${code})`));
-  win.loadURL(devUrl || `${PROD_ORIGIN}/index.html`);
+  wc.on("did-fail-load", (_e, code, desc, _url, isMainFrame) => {
+    if (shouldRecoverLoad(code, isMainFrame)) { emitError("The Maya AI window could not load."); void recover(); }
+  });
+  void w.loadURL(url).catch(() => {});
   win.on("closed", () => { terminals.closeAll(); win = null; instagram.close(); sidecarWrite({ method: "client.gone" }); }); // pending permission cards => deny
   return win;
 }
@@ -354,6 +421,12 @@ async function runSmoke() {
       const off = window.coatcard.onLine((l) => { const m = JSON.parse(l); if (m.id === id) { clearTimeout(t); off(); resolve(m); } });
       window.coatcard.send(JSON.stringify({ id, method: ${JSON.stringify(method)}, params: ${JSON.stringify(params ?? {})} }));
     })`);
+    if (productSmoke) {
+      console.log(await checkProductWorkspace(rpc, { legacy: process.env.COATCARD_SMOKE_LEGACY_FIXTURE === "1" }));
+      clearTimeout(timer);
+      app.exit(0);
+      return;
+    }
     const api = await win.webContents.executeJavaScript(
       `({ pick: typeof window.coatcard.pickFolder, open: typeof window.coatcard.openPath, ext: typeof window.coatcard.openExternal, win: ["minimize","toggleMaximize","close","isMaximized","onMaximizeChange"].map((k) => typeof window.coatcard.win?.[k]).join(","), versions: ["electron","chrome","node"].map((k) => typeof window.coatcard.versions?.[k]).join(",") })`);
     console.log("SMOKE api:", JSON.stringify(api));
@@ -489,9 +562,10 @@ app.whenReady().then(() => {
     contents.on("will-attach-webview", (ev) => ev.preventDefault());
   });
   hardenSession(session.defaultSession);
-  spawnSidecar();
+  startup.start();
   createWindow();
-  startUpdates(app, ipcMain, guard, (status) => win?.webContents.send("update_status", status));
+  startUpdates(app, ipcMain, guard, (status) => sendToWindow("update_status", status),
+    offlineSmoke ? { platform: "offline-smoke" } : {});
   if (smoke) runSmoke();
 });
 
@@ -503,6 +577,7 @@ app.on("before-quit", (event) => {
     return;
   }
   quitting = true;
+  startup.stop();
   const sidecar = child;
   if (!sidecar) return;
   event.preventDefault();

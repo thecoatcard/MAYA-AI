@@ -48,7 +48,7 @@ export function describeError(e: unknown): UserError {
 
   if (x?.name === "ModelsUnavailableError" || x?.code === "MODELS_UNAVAILABLE") {
     const s = x.summary ?? {};
-    const cause = s.cause ?? "quota";
+    const cause = s.cause ?? "unknown";
     const retryAfterMs: number | undefined = typeof s.retryAfterMs === "number" ? s.retryAfterMs : undefined;
     const wait = retryAfterMs !== undefined ? fmtWait(retryAfterMs) : undefined;
     const d = `${s.slots ?? "?"} slots (${s.keys ?? "?"} keys x ${s.models ?? "?"} models): ${Object.entries(s.counts ?? {}).filter(([, n]) => n).map(([k, n]) => `${n} ${k}`).join(", ") || "none ready"}${wait ? `; retry in ${wait}` : ""}`;
@@ -56,6 +56,7 @@ export function describeError(e: unknown): UserError {
     if (cause === "auth") return { ...base, kind: "models_auth", title: "Sign in required", message: "Your AiMagic session is missing or expired.", hint: "Sign in to your AiMagic account in Settings > Connections.", retryable: false, retryAfterMs: undefined };
     if (cause === "overload" || cause === "network") return { ...base, kind: "models_overloaded", title: "AI service is busy", message: "The AiMagic backend is busy right now.", hint: wait ? `This usually clears quickly. Try again in ${wait}.` : "This usually clears quickly. Try again in a minute.", retryable: true };
     if (cause === "model") return { ...base, kind: "models_unavailable", title: "No usable model", message: "None of the configured AI models could handle this request.", hint: "Clear custom model overrides in Settings > Connections to use the default backend routing.", retryable: false, retryAfterMs: undefined };
+    if (cause !== "quota") return { ...base, kind: "models_unavailable", title: "No AI model is ready", message: "No configured AI model is ready right now.", hint: wait ? `Try again in ${wait}.` : "Try again, or check your model settings in Settings > Connections.", retryable: true };
     return { ...base, kind: "models_quota", title: "AiMagic quota limit reached", message: "You have reached your current AiMagic request limit.", hint: wait ? `Try again in ${wait}, or upgrade your plan in AiMagic.` : "Try again later, or check your daily quota in Settings > Connections.", retryable: true };
   }
   if (x?.name === "AbortError" || x?.code === "ABORT_ERR" || /^(aborted|cancell?ed|the operation was aborted)\b/i.test(msg) || /\bAborted\b/.test(msg) && msg.length < 40)

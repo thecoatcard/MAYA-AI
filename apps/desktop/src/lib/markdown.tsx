@@ -1,9 +1,10 @@
-import { createElement, Fragment, memo, useMemo, type MouseEvent, type ReactNode } from "react";
+import { createElement, Fragment, memo, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { CodeBlock } from "../components/CodeBlock.js";
 import { AlertIcon, CheckCircleIcon, InfoIcon, LightbulbIcon, ShieldAlertIcon } from "../components/Icons.js";
 import { MathBlock, MathInline } from "../components/MathView.js";
 import { formatChemistry } from "./chemistry.js";
 import { MATH_LANGS, matchMath, matchMathBlock } from "./mathDelims.js";
+import { notify } from "./workbench/notify.js";
 
 /**
  * Safe markdown renderer. Output is plain React elements: nothing is ever injected as HTML.
@@ -309,7 +310,12 @@ export function looksLikePath(s: string): boolean {
 /** Open links externally when the desktop shell offers a handler; otherwise let the browser open a new tab. */
 export function onLinkClick(e: MouseEvent<HTMLAnchorElement>, href: string) {
   const open = typeof window !== "undefined" ? window.coatcard?.openExternal : undefined;
-  if (open) { e.preventDefault(); void Promise.resolve(open(href)).catch(() => {}); }
+  if (open) {
+    e.preventDefault();
+    void Promise.resolve().then(() => open(href)).catch(() => {
+      notify.push({ text: "Could not open that link. Try opening it again or copy its address.", tone: "error", key: "markdown-link-open" });
+    });
+  }
 }
 
 /** Plain text with conservative chemical-formula formatting (sub/superscripts); links and code are never touched. */
@@ -353,6 +359,32 @@ function renderListItem(it: ListItem, j: number): ReactNode {
     createElement("div", { className: "md-li" }, tight ? renderInline((first as Extract<Block, { t: "p" }>).c) : first ? renderBlock(first) : null, renderBlocks(rest)));
 }
 
+export function MarkdownTable({ b }: { b: Extract<Block, { t: "table" }> }) {
+  const wrapper = useRef<HTMLDivElement>(null);
+  const table = useRef<HTMLTableElement>(null);
+  const [overflow, setOverflow] = useState(false);
+  useEffect(() => {
+    const node = wrapper.current, content = table.current;
+    if (!node || !content) return;
+    const measure = () => setOverflow(node.clientWidth > 0 && node.scrollWidth > node.clientWidth + 1);
+    measure();
+    if (typeof ResizeObserver !== "undefined") {
+      const observer = new ResizeObserver(measure);
+      observer.observe(node);
+      observer.observe(content);
+      return () => observer.disconnect();
+    }
+    window.addEventListener("resize", measure);
+    return () => window.removeEventListener("resize", measure);
+  }, [b.raw]);
+  const header = b.head.map(c => c.map(node => "v" in node ? node.v : "").join("").trim()).find(Boolean)?.slice(0, 64);
+  return createElement("div", { ref: wrapper, className: "md-table-wrap", tabIndex: overflow ? 0 : undefined,
+    role: overflow ? "region" : undefined, "aria-label": overflow ? (header ? `Scrollable table: ${header}` : "Scrollable table") : undefined },
+    createElement("table", { ref: table, className: "md-table" },
+      createElement("thead", null, createElement("tr", null, b.head.map((c, k) => createElement("th", { key: k, scope: "col", className: b.align[k] ? `al-${b.align[k]}` : undefined }, renderInline(c))))),
+      createElement("tbody", null, b.rows.map((r, ri) => createElement("tr", { key: ri }, r.map((c, k) => createElement("td", { key: k, className: b.align[k] ? `al-${b.align[k]}` : undefined }, renderInline(c))))))));
+}
+
 function renderBlock(b: Block): ReactNode {
   switch (b.t) {
     case "p": return createElement("p", null, renderInline(b.c));
@@ -368,11 +400,7 @@ function renderBlock(b: Block): ReactNode {
     }
     case "code": return createElement(CodeBlock, { lang: b.lang, code: b.text, closed: b.closed, pending: b.pending });
     case "math": return createElement(MathBlock, { tex: b.tex, pending: !b.closed });
-    case "table":
-      return createElement("div", { className: "md-table-wrap", tabIndex: 0, role: "region", "aria-label": "Scrollable table" },
-        createElement("table", { className: "md-table" },
-          createElement("thead", null, createElement("tr", null, b.head.map((c, k) => createElement("th", { key: k, scope: "col", className: b.align[k] ? `al-${b.align[k]}` : undefined }, renderInline(c))))),
-          createElement("tbody", null, b.rows.map((r, ri) => createElement("tr", { key: ri }, r.map((c, k) => createElement("td", { key: k, className: b.align[k] ? `al-${b.align[k]}` : undefined }, renderInline(c))))))));
+    case "table": return createElement(MarkdownTable, { b });
   }
 }
 

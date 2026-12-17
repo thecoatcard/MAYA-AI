@@ -46,7 +46,7 @@ export function webGuidance(env: NodeJS.ProcessEnv = process.env, now: Date = ne
 const clamp = (n: number | undefined, lo: number, hi: number, d: number) => (typeof n === "number" && Number.isFinite(n) ? Math.min(hi, Math.max(lo, Math.floor(n))) : d);
 
 const searchSchema = z.object({
-  query: z.string().min(1).max(1000).describe("Search query (keep it short and specific; no private data)."),
+  query: z.string().min(1).max(1000).describe("Search query (maximum 400 after whitespace normalization; no private data)."),
   max_results: z.number().int().optional().describe("Number of results, default 6, max 15."),
   kind: z.enum(["text", "news"]).optional().describe("text (default) or news."),
   region: z.string().max(10).optional().describe("Region code like us-en, uk-en, de-de."),
@@ -78,9 +78,10 @@ export function webTools(cfg: WebConfig = {}): Tool[] {
       try { out = await engine.search({ query: a.query, max, kind, region: a.region, time: a.time_range }); }
       catch (e) { throw new Error(errMsg(e)); }
       const head = `Web search (${out.backend === "ddgs" ? "ddgs" : "native DuckDuckGo"}${"cached" in out && out.cached ? ", cached" : ""}) for "${a.query.replace(/\s+/g, " ").trim().slice(0, 120)}" - ${kind}, ${out.results.length} result(s), retrieved ${today()}.`;
-      if (!out.results.length) return `${head}\nNo results. Try different keywords or a broader query.`;
+      const summary = `${head}${out.note ? `\n${out.note}` : ""}`;
+      if (!out.results.length) return `${summary}\nNo results. Try different keywords or a broader query.`;
       const body = out.results.map((r, i) => `${i + 1}. ${r.title}\n   ${r.url}${r.source || r.date ? `\n   ${[r.source, r.date].filter(Boolean).join(" | ")}` : ""}${r.snippet ? `\n   ${r.snippet}` : ""}`).join("\n");
-      return `${head}${out.note ? `\n${out.note}` : ""}\n${untrustedWeb(body, { source: "web_search" })}`;
+      return `${summary}\n${untrustedWeb(body, { source: "web_search" })}`;
     },
   };
 
