@@ -42,8 +42,8 @@ export function Composer(p: Props) {
   const [thinking, setThinking] = useState(false);
   const scope = p.draftScope ?? "default";
   const pendingVoiceSend = useRef(false);
-  const currentDraft = useRef({ scope, value: p.value });
-  currentDraft.current = { scope, value: p.value };
+  const currentDraft = useRef({ scope, value: p.value, files, images: tray.items });
+  currentDraft.current = { scope, value: p.value, files, images: tray.items };
   const [stagedFiles, setStagedFiles] = useState<Record<string, Attachment[]>>({});
   const files = stagedFiles[scope] ?? [];
   const setFiles = (update: (files: Attachment[]) => Attachment[]) =>
@@ -147,7 +147,9 @@ export function Composer(p: Props) {
     const saved = currentDraft.current;
     void result.then((accepted) => {
       const latest = currentDraft.current;
-      if (accepted && latest.scope === saved.scope && latest.value === saved.value && ta.current) clear();
+      if (accepted && latest.scope === saved.scope && latest.value === saved.value &&
+          latest.files.length === saved.files.length && latest.files.every((item, i) => item === saved.files[i]) &&
+          latest.images.length === saved.images.length && latest.images.every((item, i) => item === saved.images[i]) && ta.current) clear();
     }).catch(() => {}).finally(() => { pendingVoiceSend.current = false; });
   };
   const task = () => { if (p.submissionBlocked || staging || tray.isBusy() || retireCommand()) return; const t = compose(); if (!t) return; p.onRunTask(t, okImages(tray.items)); p.onChange(""); clearFiles(); tray.clear(true); };

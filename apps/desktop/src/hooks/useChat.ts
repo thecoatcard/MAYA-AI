@@ -31,6 +31,7 @@ export function useChat(tp: Transport) {
   const [turns, setTurns] = useState<TurnsState>({});
   const known = useRef(new Set<string>());
   const voiceGroup = useRef(0);
+  const conversationRevision = useRef(0);
   const [busy, setBusy] = useState(false);
   const questions = useQuestions(tp);
   const answerQuestion = questions.answer;
@@ -198,7 +199,9 @@ export function useChat(tp: Transport) {
     const builtin = isDesktopCommand(text); // /mode /clear /new: handled by the sidecar, no user bubble, no model turn
     const refs: ImageRef[] = pics.map((i) => ({ name: i.name, mime: i.mime, bytes: i.bytes, localUrl: i.previewUrl, localBlob: i.blob }));
     if (opts.voice && !builtin) {
+      const revision = conversationRevision.current;
       return tp.request("voice.text", { text }).then((receipt) => {
+        if (revision !== conversationRevision.current) return false;
         if (receipt?.ok !== true) {
           notice(receipt?.code === "too_large" ? "Live Voice did not send this message. Shorten the draft and retry." : "Live Voice did not send this message. Reconnect and retry, or send it as text.");
           return false;
@@ -206,7 +209,7 @@ export function useChat(tp: Transport) {
         setItems((p) => [...p, { kind: "msg", id: nid(), role: "user", text, via: "text", ts: Date.now() }]);
         return true;
       }).catch(() => {
-        notice("Live Voice could not confirm the send. Your draft is unchanged.");
+        if (revision === conversationRevision.current) notice("Live Voice could not confirm the send. Your draft is unchanged.");
         return false;
       });
     }
@@ -252,6 +255,7 @@ export function useChat(tp: Transport) {
   }, []);
 
   const reset = useCallback((messages: { role: "user" | "model"; text: string; images?: unknown; via?: "voice" }[] = [], id: string | null = null, title: string | null = null) => {
+    conversationRevision.current++;
     batcher.current?.cancel();
     setItems(messages.map((m) => { const images = normalizeImages(m.images); return { kind: "msg", id: nid(), role: m.role === "user" ? "user" : "model", text: m.role === "user" && m.via !== "voice" ? stripAttachments(String(m.text)) : String(m.text), ...(m.via === "voice" ? { via: m.via } : {}), ...(images.length ? { images } : {}) }; }));
     setPerms([]); setFilePilotReceipt(null); resetQuestions(); resetPlans(); setOutputs({}); planNoticed.current.clear(); setTodos([]); setTurns({}); known.current.clear(); setBusy(false); setSessionId(id); setSessionTitle(title);
