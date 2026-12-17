@@ -9,6 +9,7 @@ import { needsInputCount, runningCount } from "../lib/tasks.js";
 import type { PendingImage } from "../lib/images.js";
 import { toWire } from "../lib/images.js";
 import { useApp } from "./appContext.js";
+import { createConversationQueue, shouldClearDeletedConversation } from "../lib/conversationDraft.js";
 
 export const NARROW_QUERY = "(max-width: 759px)";
 
@@ -48,6 +49,8 @@ export interface WorkbenchApi {
   bodyRef: RefObject<HTMLDivElement | null>;
   editorRef: RefObject<HTMLElement | null>;
   // conversation / task actions (chat state itself stays in useChat)
+  draftScope: string;
+  conversationSwitching: boolean;
   newConversation: () => void;
   openSession: (id: string) => Promise<void>;
   renameSession: (id: string, title: string) => void;
@@ -74,6 +77,16 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
   const bodyRef = useRef<HTMLDivElement>(null);
   const editorRef = useRef<HTMLElement>(null);
+  const selection = useRef(0);
+  const enqueue = useRef(createConversationQueue()).current;
+  const [conversationSwitching, setConversationSwitching] = useState(false);
+  const activeSession = useRef(chat.sessionId);
+  if (!conversationSwitching) activeSession.current = chat.sessionId;
+  const [draftScope, setDraftScope] = useState("new:0");
+  const scopeBySession = useRef(new Map<string, string>());
+  useEffect(() => {
+    if (!conversationSwitching && chat.sessionId && !scopeBySession.current.has(chat.sessionId)) scopeBySession.current.set(chat.sessionId, draftScope);
+  }, [chat.sessionId, draftScope, conversationSwitching]);
   useEffect(() => { if (!narrow) setDrawerOpen(false); }, [narrow]);
 
   const navigate = useCallback((p: Page) => {
@@ -94,31 +107,98 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
   }, [navigate, narrow]);
 
   const newConversation = useCallback(() => {
-    chat.reset();
+    const next = ++selection.current;
+    setConversationSwitching(true);
     navigate("chat");
-    tp.request("sessions.new").then(ws.refreshSessions, () => {});
-  }, [chat, tp, navigate, ws.refreshSessions]);
+    void enqueue(async () => {
+      if (next !== selection.current) return;
+      try {
+        const created = await tp.request<{ id: string }>("sessions.new");
+        if (next !== selection.current) return;
+        activeSession.current = created.id;
+        setDraftScope("new:" + next);
+        chat.reset([], created.id);
+        ws.refreshSessions();
+        setConversationSwitching(false);
+      } catch (e: any) {
+        if (next === selection.current) chat.notice(`Could not start conversation: ${e?.message ?? e}`);
+      }
+    });
+  }, [chat, tp, navigate, ws.refreshSessions, enqueue]);
 
   const openSession = useCallback(async (id: string) => {
+    const request = ++selection.current;
     navigate("chat");
+    setConversationSwitching(true);
+    await enqueue(async () => {
+    if (request !== selection.current) return;
     try {
       const s = await tp.request<{ id: string; title: string; messages: { role: "user" | "model"; text: string; images?: unknown }[] }>("sessions.load", { id });
-      chat.reset(s.messages ?? [], s.id ?? id, s.title ?? null);
-    } catch (e: any) { chat.notice(`Could not open conversation: ${e?.message ?? e}`); }
-  }, [tp, chat, navigate]);
+      if (request !== selection.current) return;
+      const resolved = s.id ?? id;
+      activeSession.current = resolved;
+      setDraftScope(scopeBySession.current.get(resolved) ?? "saved:" + resolved);
+      chat.reset(s.messages ?? [], resolved, s.title ?? null);
+    } catch (e: any) {
+      if (request !== selection.current) return;
+      // A superseded stateful RPC may already have changed the sidecar. Re-sync before enabling sends.
+      try {
+        if (activeSession.current) {
+          const restored = await tp.request<{ id: string; title: string; messages: { role: "user" | "model"; text: string; images?: unknown }[] }>("sessions.load", { id: activeSession.current });
+          if (request !== selection.current) return;
+          chat.reset(restored.messages ?? [], restored.id, restored.title);
+        } else {
+          const created = await tp.request<{ id: string }>("sessions.new");
+          if (request !== selection.current) return;
+          chat.reset([], created.id);
+        }
+      } catch {
+        if (request === selection.current) chat.notice("Could not verify the active conversation. Open a conversation or start a new one before sending.");
+        return;
+      }
+      chat.notice(`Could not open conversation: ${e?.message ?? e}`);
+    }
+    if (request === selection.current) setConversationSwitching(false);
+    });
+  }, [tp, chat, navigate, enqueue]);
 
   const renameSession = useCallback((id: string, title: string) => {
     tp.request("sessions.rename", { id, title }).then(ws.refreshSessions, (e) => chat.notice(`Could not rename: ${e?.message ?? e}`));
   }, [tp, ws.refreshSessions, chat]);
 
   const deleteSession = useCallback((id: string) => {
-    tp.request("sessions.delete", { id }).then(() => { if (id === chat.sessionId) chat.reset(); ws.refreshSessions(); }, (e) => chat.notice(`Could not delete: ${e?.message ?? e}`));
-  }, [tp, ws.refreshSessions, chat]);
+    const at = selection.current;
+    void enqueue(async () => {
+    await tp.request("sessions.delete", { id }).then(() => {
+      if (shouldClearDeletedConversation(id, activeSession.current, at, selection.current)) {
+        activeSession.current = null;
+        setDraftScope("new:" + ++selection.current);
+        chat.reset();
+      }
+      ws.refreshSessions();
+    }, (e) => chat.notice(`Could not delete: ${e?.message ?? e}`));
+    });
+  }, [tp, ws.refreshSessions, chat, enqueue]);
 
   const pickWorkspace = useCallback((path: string) => {
-    ws.changeWorkspace(path).then(() => { chat.reset(); }, (e) => chat.notice(`Could not change folder: ${e?.message ?? e}`));
+    const request = ++selection.current;
+    setConversationSwitching(true);
+    void enqueue(async () => {
+      if (request !== selection.current) return;
+      try {
+        await ws.changeWorkspace(path);
+        if (request !== selection.current) return;
+        activeSession.current = null;
+        scopeBySession.current.clear();
+        setDraftScope("new:" + request);
+        chat.reset();
+        setConversationSwitching(false);
+      } catch (e: any) {
+        if (request === selection.current) chat.notice(`Could not change folder: ${e?.message ?? e}. Reopen a conversation before sending.`);
+      }
+    });
     navigate("chat");
-  }, [ws, chat, navigate]);
+  }, [ws, chat, navigate, enqueue]);
 
   const runTask = useCallback((text: string, images?: PendingImage[]) => {
     const started = images?.length ? tp.request("tasks.create", { prompt: text, images: toWire(images) }).then((r) => tp.request("tasks.start", { id: r?.id ?? r?.task?.id })) : tp.request("task.run", { text });
@@ -144,7 +224,7 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
     page, navigate, activate, narrow, drawerOpen, setDrawerOpen,
     sideBarShown: narrow ? drawerOpen : layout.zones.sideBar.visible,
     toggleSideBar, toggleBottomPanel, toggleRightPanel, workspaceOpen, setWorkspaceOpen, openWorkspace, badges, bodyRef, editorRef,
-    newConversation, openSession, renameSession, deleteSession, pickWorkspace, runTask, runAgent,
+    draftScope: JSON.stringify([ws.workspace?.cwd ?? null, draftScope]), conversationSwitching, newConversation, openSession, renameSession, deleteSession, pickWorkspace, runTask, runAgent,
   };
   return <Ctx.Provider value={api}>{children}</Ctx.Provider>;
 }

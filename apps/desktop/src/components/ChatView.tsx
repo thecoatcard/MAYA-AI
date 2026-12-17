@@ -1,4 +1,5 @@
 import { useMemo, useRef, useState } from "react";
+import { useWorkbench } from "../workbench/useWorkbench.js";
 import { userHistory } from "../lib/mentions.js";
 import { chooseEverydayStarter } from "../lib/everydayStarters.js";
 import type { useChat } from "../hooks/useChat.js";
@@ -33,14 +34,15 @@ interface Props {
 }
 
 export function ChatView({ chat, mode, jobs, workspaceName, onManage, onNewConversation, voiceOn, voiceLive, voiceMicActive, voiceStatus, onToggleVoice, muted, onToggleMute, onRunTask, hidden = false }: Props) {
-  const [draft, setDraft] = useState("");
+  const { draftScope, conversationSwitching } = useWorkbench();
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const draft = drafts[draftScope] ?? "";
+  const setDraft = (value: string) => setDrafts(current => ({ ...current, [draftScope]: value }));
   const composerDock = useRef<HTMLDivElement>(null);
   const pickStarter = (id: string) => {
     if (draft.length > 0) return;
-    setDraft((current) => {
-      const choice = chooseEverydayStarter(id, current);
-      return choice.status === "filled" ? choice.draft : current;
-    });
+    const choice = chooseEverydayStarter(id, draft);
+    if (choice.status === "filled") setDraft(choice.draft);
     composerDock.current?.querySelector<HTMLTextAreaElement>(".composer textarea")?.focus();
   };
   const history = useMemo(() => userHistory(chat.items.flatMap((i) => (i.kind === "msg" && i.role === "user" && i.via !== "voice" ? [i.text] : []))), [chat.items]);
@@ -61,7 +63,7 @@ export function ChatView({ chat, mode, jobs, workspaceName, onManage, onNewConve
     <OutputsContext.Provider value={chat.outputs}>
       <section className="chat" aria-label="Chat" data-mode={mode.mode}>
         <PageToolbar title={chat.title} actions={<><span className="mode" aria-label="Mode">{voiceOn ? "Voice" : "Text"}</span><Button variant="primary" size="sm" onClick={onNewConversation}><PlusIcon size={16} /> New conversation</Button></>} />
-        {empty ? <EmptyState onPick={pickStarter} hasDraft={draft.length > 0} workspaceName={workspaceName} onManage={onManage} /> : <MessageList items={shown.items} turns={shown.turns} busy={chat.busy} onRegenerate={chat.regenerate} questions={shown.questions} onAnswerQuestion={chat.answerQuestion} />}
+        {empty ? <EmptyState onPick={pickStarter} hasDraft={draft.length > 0} workspaceName={workspaceName} onManage={onManage} /> : <MessageList items={shown.items} turns={shown.turns} busy={chat.busy} onRegenerate={conversationSwitching ? undefined : chat.regenerate} questions={shown.questions} onAnswerQuestion={chat.answerQuestion} />}
         <div className="dock" ref={composerDock}>
           {recovery && <div className="dock-blocks" role="status" aria-live="polite">
             <div className="int">
@@ -79,7 +81,7 @@ export function ChatView({ chat, mode, jobs, workspaceName, onManage, onNewConve
             <span>Edited {chat.filePilotReceipt.path}</span>
           </div>}
           <TodoPanel todos={chat.todos} inPanel={planInPanel} />
-          <Composer value={draft} onChange={setDraft} workspaceName={workspaceName} onManage={onManage}
+          <Composer draftScope={draftScope} submissionBlocked={conversationSwitching} value={draft} onChange={setDraft} workspaceName={workspaceName} onManage={onManage}
             busy={chat.busy} waitingForAnswer={!!chat.pendingQuestion || !!plan} answering={!!chat.pendingQuestion?.req.allowFreeText} voiceOn={voiceOn} voiceLive={voiceLive} voiceMicActive={voiceMicActive} voiceStatus={voiceStatus} onToggleVoice={onToggleVoice} muted={muted} onToggleMute={onToggleMute}
             history={history} toolbar={toolbar} onCycleMode={mode.unsupported ? undefined : () => void mode.setMode(nextMode(mode.mode))}
             imagesBlocked={voiceLive ? "Pictures are not sent in voice mode. Turn voice off to attach one." : null}

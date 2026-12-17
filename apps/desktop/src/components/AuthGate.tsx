@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { Fragment, useEffect, useState, type FormEvent } from "react";
 import { getAuthApi, type AuthSession } from "../lib/auth.js";
 import { SpinnerIcon } from "./Icons.js";
 
@@ -55,7 +55,7 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
     );
   }
 
-  if (session.authenticated) return <>{children}</>;
+  if (session.authenticated) return <Fragment key={JSON.stringify([session.baseUrl, session.email?.trim().toLowerCase() ?? null])}>{children}</Fragment>;
 
   const sendOtp = async (e?: FormEvent) => {
     e?.preventDefault();
