@@ -4,9 +4,16 @@ import { base64ToBytes, bytesToBase64, bytesToInt16, floatToInt16, int16ToBytes,
 
 type Playback = { ctx: AudioContext; node: AudioWorkletNode; rate: number; owner: AbortController; resumed?: Promise<void> };
 export const PLAYBACK_RATE = 24_000;
-const PLAYBACK_SECONDS = 5;
-export const MAX_PLAYBACK_SAMPLES = PLAYBACK_RATE * PLAYBACK_SECONDS;
-export const PLAYBACK_DRAIN_TIMEOUT_MS = PLAYBACK_SECONDS * 1_000;
+// Keep bursts in a compact PCM16 FIFO, not in the real-time worklet. This
+// budget covers ten minutes of wire PCM; small frames pay for queue overhead.
+export const MAX_PLAYBACK_SAMPLES = PLAYBACK_RATE * 10 * 60;
+const MAX_FRAME_BASE64_CHARS = 1024 * 1024;
+const MIN_FRAME_RESERVATION = 64;
+const WORKLET_WINDOW_SECONDS = 2;
+const WORKLET_PACKET_SECONDS = 0.25;
+export const PLAYBACK_DRAIN_TIMEOUT_MS = 5_000; // time without confirmed playback progress
+type WaitingAudio = { bytes: Uint8Array; reservation: number; pcm?: Float32Array; offset: number };
+type PostedAudio = { id: number; samples: number; release: number };
 const MIC_RESUME_TIMEOUT_MS = 3_000;
 export const MIC_PERMISSION_TIMEOUT_MS = 15_000;
 const MIC_TAIL_TIMEOUT_MS = 150;
@@ -70,13 +77,17 @@ export class AudioEngine {
   private playStarting?: Promise<Playback | undefined>;
   private playEpoch = 0;
   private queuedPlayback = 0;
-  private pendingPlayback = 0;
+  private playbackBudget = 0;
+  private waitingAudio: (WaitingAudio | undefined)[] = [];
+  private waitingHead = 0;
+  private postedAudio: PostedAudio[] = [];
+  private packetId = 0;
   private playOwner?: AbortController;
   private drainTimer?: ReturnType<typeof setTimeout>;
   get drainingPlayback() { return this.drainTimer !== undefined; }
   onPlaybackDrained?: () => void;
-  onPlaybackFailure?: (error: PlaybackError) => void;
-  get hasPlayback() { return this.queuedPlayback > 0; }
+  onPlaybackFailure?: (error: PlaybackError, duringDrain?: boolean) => void;
+  get hasPlayback() { return this.playbackBudget > 0; }
   private micOwner?: AbortController;
   private gateEpoch = 0;
   private tail?: { epoch: number; promise: Promise<MicTailReceipt>; finish(receipt: MicTailReceipt): void };
@@ -250,19 +261,31 @@ export class AudioEngine {
         const node = new AudioWorkletNode(device, "playback");
         const rate = Number.isFinite(device.sampleRate) && device.sampleRate > 0 ? device.sampleRate : PLAYBACK_RATE;
         node.port.onmessage = ({ data }) => {
-          if (this.play?.node !== node || data?.epoch !== this.playEpoch || !Number.isSafeInteger(data?.samples) ||
-              data.samples < 1 || data.samples > this.queuedPlayback) return;
-          this.queuedPlayback -= data.samples;
-          if (data.overflow === true) this.onPlaybackFailure?.(new PlaybackError("backlog", "Live playback backlog is full"));
-          if (!this.hasPlayback) {
-            if (this.drainingPlayback) this.finishDrainIfEmpty();
-            else this.onPlaybackDrained?.();
+          const sent = this.postedAudio[0];
+          if (this.play?.node !== node || data?.epoch !== this.playEpoch ||
+              !sent || data.id !== sent.id || data.samples !== sent.samples) return;
+          if (data.overflow === true) {
+            // Sender credit stays below the worklet's defensive cap. Treat a
+            // violated contract as output failure, not as rendered samples.
+            this.failPlayback(new PlaybackError("playback-unavailable", "Live playback rejected a packet"));
+            return;
           }
+          this.postedAudio.shift();
+          this.queuedPlayback -= sent.samples;
+          this.playbackBudget -= sent.release;
+          try { this.feedPlayback(); }
+          catch (error) {
+            this.failPlayback(new PlaybackError("playback-unavailable", "Live playback lost its output", error));
+            return;
+          }
+          if (!this.hasPlayback) {
+            if (this.drainingPlayback) this.close();
+            else this.onPlaybackDrained?.();
+          } else if (this.drainingPlayback) this.armDrainWatchdog();
         };
         node.onprocessorerror = () => {
           if (this.play?.node !== node) return;
-          this.retirePlayback();
-          this.onPlaybackFailure?.(new PlaybackError("playback-unavailable", "Live playback processor stopped"));
+          this.failPlayback(new PlaybackError("playback-unavailable", "Live playback processor stopped"));
         };
         node.connect(device.destination);
         this.tap("play", device, node);
@@ -284,62 +307,98 @@ export class AudioEngine {
   /** Prime only local output; caller may invoke from an explicit Voice or Retry audio gesture. */
   async preparePlayback(): Promise<boolean> { return !!await this.ensurePlayback(); }
 
+  // Send only a short window ahead. The worklet's rendered receipts replenish
+  // credit; later frames never replace or jump ahead of earlier ones.
+  private feedPlayback() {
+    const p = this.play;
+    if (!p || p.ctx.state === "closed") return;
+    const limit = Math.floor(p.rate * WORKLET_WINDOW_SECONDS);
+    const packetSize = Math.max(1, Math.floor(p.rate * WORKLET_PACKET_SECONDS));
+    while (this.waitingHead < this.waitingAudio.length && this.queuedPlayback < limit) {
+      const frame = this.waitingAudio[this.waitingHead]!;
+      if (!frame.pcm) {
+        const pcm = int16ToFloat(bytesToInt16(frame.bytes));
+        frame.pcm = p.rate === PLAYBACK_RATE ? pcm : resample(pcm, PLAYBACK_RATE, p.rate);
+        // At a device rate below 24 kHz, a one-sample packet could round to zero.
+        if (!frame.pcm.length) frame.pcm = pcm.subarray(0, 1);
+      }
+      const end = Math.min(frame.pcm.length, frame.offset + packetSize, frame.offset + limit - this.queuedPlayback);
+      const packet = frame.pcm.slice(frame.offset, end);
+      const done = end === frame.pcm.length;
+      const sent = { id: ++this.packetId, samples: packet.length, release: done ? frame.reservation : 0 };
+      p.node.port.postMessage({ epoch: this.playEpoch, id: sent.id, pcm: packet }, [packet.buffer]);
+      this.queuedPlayback += sent.samples;
+      this.postedAudio.push(sent);
+      frame.offset = end;
+      if (done) this.waitingAudio[this.waitingHead++] = undefined;
+    }
+    if (this.waitingHead === this.waitingAudio.length || (this.waitingHead >= 64 && this.waitingHead * 2 >= this.waitingAudio.length)) {
+      this.waitingAudio = this.waitingAudio.slice(this.waitingHead);
+      this.waitingHead = 0;
+    }
+  }
+
   async enqueue(pcmBase64: unknown) {
     if (this.drainingPlayback) return false; // only frames already accepted at the close may play
-    if (typeof pcmBase64 !== "string" || !pcmBase64.length)
-      throw new PlaybackError("invalid-audio", "Live playback audio is missing");
-    if (pcmBase64.length > Math.ceil(MAX_PLAYBACK_SAMPLES * 2 / 3) * 4)
-      throw new PlaybackError("backlog", "Live playback backlog is full");
+    if (typeof pcmBase64 !== "string" || !pcmBase64.length || pcmBase64.length > MAX_FRAME_BASE64_CHARS)
+      throw new PlaybackError("invalid-audio", "Live playback audio frame is invalid or oversized");
     let bytes: Uint8Array;
     try { bytes = base64ToBytes(pcmBase64); }
     catch (error) { throw new PlaybackError("invalid-audio", "Live playback audio is invalid", error); }
     if (!bytes.length || bytes.length % 2) throw new PlaybackError("invalid-audio", "Live playback audio is invalid");
-    const pending = bytes.length / 2;
     if (this.play?.ctx.state === "closed") this.retirePlayback();
     const epoch = this.playEpoch;
-    if (this.pendingPlayback + pending > MAX_PLAYBACK_SAMPLES)
-      throw new PlaybackError("backlog", "Live playback backlog is full");
-    this.pendingPlayback += pending;
+    const reservation = Math.max(MIN_FRAME_RESERVATION, bytes.length / 2);
+    if (this.playbackBudget + reservation > MAX_PLAYBACK_SAMPLES)
+      throw new PlaybackError("backlog", "Live playback storage limit reached");
+    this.playbackBudget += reservation;
+    this.waitingAudio.push({ bytes, reservation, offset: 0 });
     try {
       const p = await this.ensurePlayback();
       if (!p || epoch !== this.playEpoch) return false;
-      const source = int16ToFloat(bytesToInt16(bytes));
-      const pcm = p.rate === PLAYBACK_RATE ? source : resample(source, PLAYBACK_RATE, p.rate);
-      if (!pcm.length) throw new PlaybackError("invalid-audio", "Live playback audio is too short");
-      if (pcm.length + this.queuedPlayback > p.rate * PLAYBACK_SECONDS)
-        throw new PlaybackError("backlog", "Live playback backlog is full");
-      this.queuedPlayback += pcm.length;
-      try { p.node.port.postMessage({ epoch, pcm }); }
-      catch (error) {
-        this.retirePlayback();
-        throw new PlaybackError("playback-unavailable", "Live playback lost its output", error);
-      }
+      this.feedPlayback();
       return true;
-    } finally {
-      if (epoch === this.playEpoch) {
-        this.pendingPlayback -= pending;
-        this.finishDrainIfEmpty();
-      }
+    } catch (error) {
+      if (epoch === this.playEpoch) this.retirePlayback();
+      if (error instanceof PlaybackError) throw error;
+      throw new PlaybackError("playback-unavailable", "Live playback lost its output", error);
     }
   }
 
-  /** Stop capture immediately, but allow already accepted output one bounded drain. */
+  /** Stop capture immediately. Drain accepted output as long as it progresses. */
   drainPlayback() {
     this.stopMic();
     if (this.drainingPlayback) return;
-    if (!this.pendingPlayback && !this.queuedPlayback) { this.close(); return; }
-    this.drainTimer = setTimeout(() => this.close(), PLAYBACK_DRAIN_TIMEOUT_MS);
+    if (!this.hasPlayback) { this.close(); return; }
+    this.armDrainWatchdog();
   }
 
-  private finishDrainIfEmpty() {
-    if (this.drainingPlayback && !this.pendingPlayback && !this.queuedPlayback) this.close();
+  private armDrainWatchdog() {
+    clearTimeout(this.drainTimer);
+    this.drainTimer = setTimeout(() => {
+      this.failPlayback(new PlaybackError("playback-unavailable", "Live playback made no progress while finishing"));
+    }, PLAYBACK_DRAIN_TIMEOUT_MS);
+  }
+
+  private failPlayback(error: PlaybackError) {
+    const duringDrain = this.drainingPlayback;
+    this.retirePlayback();
+    this.onPlaybackFailure?.(error, duringDrain);
+  }
+
+  private clearPlaybackQueue() {
+    this.playEpoch++;
+    this.queuedPlayback = 0;
+    this.playbackBudget = 0;
+    this.waitingAudio = [];
+    this.waitingHead = 0;
+    this.postedAudio = [];
+    this.packetId = 0;
   }
 
   flush() {
     if (this.drainingPlayback) { this.close(); return; }
-    this.playEpoch++;
-    this.queuedPlayback = 0;
-    this.pendingPlayback = 0;
+    this.clearPlaybackQueue();
     try { this.play?.node.port.postMessage("flush"); } catch { this.retirePlayback(); }
   }
   private retirePlayback() {
@@ -349,7 +408,7 @@ export class AudioEngine {
     this.play = undefined;
     this.playStarting = undefined;
     this.playOwner?.abort(); this.playOwner = undefined;
-    this.playEpoch++; this.queuedPlayback = 0; this.pendingPlayback = 0;
+    this.clearPlaybackQueue();
     if (current) {
       current.node.onprocessorerror = null;
       current.node.port.onmessage = null;

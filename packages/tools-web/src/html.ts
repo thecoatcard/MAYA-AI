@@ -125,7 +125,9 @@ export function resultUrlKey(raw: string): string {
       if (/^(?:utm_[a-z0-9_]+|fbclid|gclid|msclkid)$/i.test(name)) u.searchParams.delete(name);
     }
     // Keep path case, meaningful query values/order, port, and fragment-based routes.
-    const path = u.pathname === "/" ? "" : u.pathname;
+    // Search providers may repeat a directory-style path with one terminal
+    // slash. Canonicalize the result key only; keep the returned URL exact.
+    const path = u.pathname.replace(/([^/])\/$/, "$1").replace(/^\/$/, "");
     const route = /^#(?:!|\/)/.test(u.hash) ? u.hash : "";
     return `${u.hostname.replace(/^www\./i, "")}${u.port ? `:${u.port}` : ""}${path}${u.search}${route}`;
   } catch { return raw; }

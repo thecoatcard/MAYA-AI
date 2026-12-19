@@ -217,12 +217,14 @@ export function buildSystemPromptBounded(
 const SMALL_TALK = /^(hi|hello|hey|hiya|yo|howdy|thanks|thank you|thx|ty|cheers|good (morning|afternoon|evening|night)|how are you|how's it going|what's up|who are you|what can you do|bye|goodbye|see you|lol|haha)( there| again| coatcard)?[.!?\s]*$/i;
 
 /**
- * True only for a bare greeting/thanks/farewell AND a conversation that has not used tools yet,
- * so a reduced (empty) tool set can never change what the model is able to do.
+ * Only greetings and short definition questions in a text-only conversation.
+ * File names, URLs, current information and references to earlier work need the full tool set.
  */
 export function isSmallTalk(text: string, history: Message[]): boolean {
   const t = text.trim();
-  if (t.length === 0 || t.length > 40 || !SMALL_TALK.test(t)) return false;
+  const concept = /^(?:explain|what is|define) (?:a |an )?[\p{L}][\p{L}\d+#-]{1,31}[.?!]?$/iu.test(t) &&
+    !/\b(this|that|it|my|today|now|latest|weather|news|time|price|current|here|readme|changes|status|inbox|email|diff|codebase|project)\b/i.test(t);
+  if (t.length === 0 || t.length > 40 || (!SMALL_TALK.test(t) && !concept)) return false;
   return history.every((m) => m.parts.every((p) => p.type === "text"));
 }
 

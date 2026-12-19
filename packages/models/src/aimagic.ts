@@ -1,9 +1,11 @@
+import { randomUUID } from "node:crypto";
 import { assertProviderCalls, isRejectedProviderFinish, MALFORMED_FUNCTION_CALL, MalformedFunctionCallError, MALFORMED_RESPONSE, MalformedResponseError, registerSecret, supportRequestId, type GenerateRequest, type Message, type ModelProvider, type Part, type StreamDelta } from "@coatcard/core";
 
 import { gatewayFetch, normalizeBaseUrl } from "./gateway-policy.mjs";
 export { DEFAULT_AIMAGIC_BASE_URL, normalizeBaseUrl, gatewayRequestInit, gatewayFetch } from "./gateway-policy.mjs";
 
 import { MAX_SYSTEM_INSTRUCTION_CHARS } from "@coatcard/core";
+import { supportsFunctions } from "./capabilities.js";
 
 export interface AiMagicQuota {
   plan: string;
@@ -240,7 +242,8 @@ export async function checkAiMagicToken(token: string, baseUrl?: string, signal?
 // Only replies parsed by this adapter may carry native metadata into another gateway request.
 const trustedNativeReplies = new WeakMap<object, { model: string; parts: Record<string, unknown>[] }>();
 const actualAiMagicModels = new WeakMap<Message, string>();
-export const receivedAiMagicModel = (reply: Message): string | undefined => actualAiMagicModels.get(reply);
+export const receivedAiMagicModel = (reply: Message): string | undefined => actualAiMagicModels.get(reply) ??
+  (reply.raw && typeof reply.raw === "object" ? trustedNativeReplies.get(reply.raw)?.model : undefined);
 
 function messageToParts(m: Message, requestedModel?: string): any[] {
   const native = m.raw && typeof m.raw === "object" ? trustedNativeReplies.get(m.raw) : undefined;
@@ -348,7 +351,7 @@ const providerFinish = (value: unknown) =>
 function partsToMessage(input: unknown[], finishReason?: string, usageMetadata?: any, model?: string): Message {
   const parts: Part[] = [];
   const native: Record<string, unknown>[] = [];
-  let n = 0, thoughts = "", portableOnly = false;
+  let thoughts = "", portableOnly = false;
   for (const part of input) {
     if (!part || typeof part !== "object") continue;
     const p = part as Record<string, any>;
@@ -363,7 +366,7 @@ function partsToMessage(input: unknown[], finishReason?: string, usageMetadata?:
       // Optional IDs and args preserve legacy no-argument tools; explicit nonobjects still fail validation.
       // A synthetic ID is for portable call/result correlation, not for changing a signed native part.
       if (call?.id == null) portableOnly = true;
-      const id = call?.id ?? `call_${Date.now()}_${n++}`;
+      const id = call?.id ?? `call_${randomUUID()}`;
       const name = call?.name ?? "";
       const args = (call?.args === undefined ? {} : call.args) as Record<string, unknown>;
       parts.push({ type: "call", id, name, args });
@@ -392,6 +395,7 @@ function partsToMessage(input: unknown[], finishReason?: string, usageMetadata?:
 // ── AiMagic ModelProvider ────────────────────────────────────────────────────
 
 export interface AiMagicModelOptions {
+  verifyTools?: boolean;
   token: string;
   baseUrl?: string;
   model?: string;
@@ -399,6 +403,18 @@ export interface AiMagicModelOptions {
 }
 
 export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
+  function verify(req: GenerateRequest, served?: string) {
+    if (opts.verifyTools && req.tools.length && (!served || !supportsFunctions(served))) {
+      throw new AiMagicError("The gateway did not identify a supported function-calling model.", { status: 400, code: "UNVERIFIED_TOOL_MODEL" });
+    }
+  }
+  function requestModel(req: GenerateRequest) {
+    if (opts.model || !req.tools.length) return opts.model;
+    const last = req.messages.findLast(m => m.role === "model");
+    if (!last?.parts.some(p => p.type === "call") || !last.raw || typeof last.raw !== "object") return;
+    const model = trustedNativeReplies.get(last.raw)?.model;
+    return model && supportsFunctions(model) ? model : undefined;
+  }
   registerSecret(opts.token);
   const baseUrl = normalizeBaseUrl(opts.baseUrl);
   const f = opts.fetchImpl ?? fetch;
@@ -406,7 +422,7 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
   return {
     async generate(req) {
       req.signal?.throwIfAborted();
-      const payload = buildBackendPayload(req, opts.model);
+      const payload = buildBackendPayload(req, requestModel(req));
       let requestId: string | undefined;
       const data = await jsonRequest<{
         text?: string;
@@ -427,6 +443,7 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
         onRequestId: id => { requestId = id; },
       });
       if (providerFinish(data.finishReason) === MALFORMED_RESPONSE) throw new MalformedResponseError(usageOf(data.usageMetadata), requestId ?? data.request_id);
+      verify(req, reportedModel(data.model));
       const hasNative = Array.isArray(data.parts) && data.parts.length > 0;
       const rawParts: unknown[] = hasNative ? data.parts! : [
         ...(typeof data.text === "string" && data.text ? [{ text: data.text }] : []),
@@ -444,7 +461,7 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
 
     async stream(req, onDelta: (d: StreamDelta) => void) {
       req.signal?.throwIfAborted();
-      const payload = buildBackendPayload(req, opts.model);
+      const payload = buildBackendPayload(req, requestModel(req));
       let res: Response;
       try {
         res = await gatewayFetch(baseUrl, "/v1/generate/stream", {
@@ -471,6 +488,10 @@ export function aimagicModel(opts: AiMagicModelOptions): ModelProvider {
       if (!res.ok) {
         const error = await parseErrorResponse(res, requestId, true);
         req.signal?.throwIfAborted();
+        throw error;
+      }
+      try { verify(req, servedModel); } catch (error) {
+        await res.body?.cancel().catch(() => {});
         throw error;
       }
       const reader = res.body?.getReader();

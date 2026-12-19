@@ -1,5 +1,6 @@
-import type { Usage } from "@coatcard/core";
 import { appendChild, findSpawnParent, type ChildStep } from "../lib/extensions.js";
+
+type Usage = Partial<Record<"inputTokens" | "outputTokens" | "thoughtTokens" | "cachedTokens", number>>;
 
 /** Pure reducer folding `turn.start` / `step` / `turn.end` events into per-turn work logs. */
 export type TurnOutcome = "completed" | "failed" | "cancelled" | "interrupted" | "connection-required";
@@ -20,6 +21,10 @@ const APPROVED = ["mode:auto-edit", "mode:allow-all", "rule", "user"];
 export type OutputTokenSource = "reported" | "estimated" | "mixed" | "unknown";
 export interface TurnStats { steps: number; turns: number; outputTokens: number; tokensPerSec: number; outputTokenSource?: OutputTokenSource; interruptedUsage?: Usage; observedInputTokens?: number; observedThoughtTokens?: number }
 export interface Turn {
+  files?: { id:string; path:string; size:number; sha256:string }[];
+  progress?: { phase: string; message: string };
+  messages?: { sender: string; subject: string; date: string; preview: string }[];
+  timings?: Record<string, number>;
   id: string; startedAt: number; endedAt?: number; done: boolean; voice?: boolean; outcome?: TurnOutcome;
   steps: Step[]; stats?: TurnStats;
 }
@@ -72,6 +77,24 @@ export function reduceTurns(state: TurnsState, ev: string, d: any, now = Date.no
   if (typeof id !== "string" || !id) return state;
   const cur = state[id];
   switch (ev) {
+    case "turn.progress": {
+      if (!cur || cur.done || typeof d.message !== "string" || typeof d.phase !== "string") return state;
+      const progress = { phase: d.phase, message: d.message.slice(0, 300) };
+      if (d.phase === "artifact" && Array.isArray(d.rows)) {
+        const files = new Map((cur.files ?? []).map(file => [file.id,file]));
+        for (const row of d.rows.slice(0,10)) {
+          if (typeof row?.path === "string" && row.path.length <= 4096 &&
+              typeof row.id === "string" && typeof row.sha256 === "string" &&
+              /^[0-9a-f]{64}$/.test(row.sha256) && Number.isSafeInteger(row.size) && row.size > 0) {
+            files.set(row.id, {id:row.id,path:row.path,size:row.size,sha256:row.sha256});
+          }
+        }
+        return { ...state, [id]: { ...cur, progress, files:[...files.values()] } };
+      }
+      const messages = Array.isArray(d.rows) ? d.rows.slice(0, 10).filter((r: any) =>
+        r && [r.sender, r.subject, r.date, r.preview].every(v => typeof v === "string")) : undefined;
+      return { ...state, [id]: { ...cur, progress, ...(messages && { messages }) } };
+    }
     case "turn.start":
       if (cur) return state;
       return { ...state, [id]: { id, startedAt: num(d.startedAt, now), done: false, steps: [] } };
@@ -109,7 +132,7 @@ export function reduceTurns(state: TurnsState, ev: string, d: any, now = Date.no
       if (!cur) return state;
       const steps = cur.steps.map((s) => (s.status === "running" ? { ...s, status: "unreported" as const, endedAt: s.endedAt ?? num(d.endedAt, now) } : s));
       const interruptedUsage = readInterruptedUsage(d.interruptedUsage);
-      return { ...state, [id]: { ...cur, steps, done: true, outcome: cur.outcome ?? readOutcome(d.outcome), endedAt: cur.endedAt ?? num(d.endedAt, now), stats: {
+      return { ...state, [id]: { ...cur, steps, done: true, timings: d.timings, outcome: cur.outcome ?? readOutcome(d.outcome), endedAt: cur.endedAt ?? num(d.endedAt, now), stats: {
         steps: num(d.steps, steps.length), turns: num(d.turns, 1), outputTokens: num(d.outputTokens, 0), tokensPerSec: num(d.tokensPerSec, 0),
         ...(["reported", "estimated", "mixed", "unknown"].includes(d.outputTokenSource) ? { outputTokenSource: d.outputTokenSource } : {}),
         ...(interruptedUsage ? { interruptedUsage } : {}),

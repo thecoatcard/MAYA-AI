@@ -4,7 +4,7 @@ import { expect, it, vi } from "vitest";
 
 function fixture(request: (method: string, params: unknown) => Promise<unknown>) {
   const source = readFileSync(new URL("../hooks/useChat.ts", import.meta.url), "utf8");
-  const a = source.indexOf('    if (opts.voice && !builtin) {');
+  const a = source.indexOf('    if (opts.voice && !builtin && !independent) {');
   const b = source.indexOf('    setBusy(true);', a);
   expect(a).toBeGreaterThan(-1);
   expect(b).toBeGreaterThan(a);
@@ -12,7 +12,7 @@ function fixture(request: (method: string, params: unknown) => Promise<unknown>)
   const notice = vi.fn();
   const setItems = vi.fn();
   const send = runInNewContext("(function(){" + source.slice(a, b) + "})", {
-    opts: { voice: true }, builtin: false, text: "synthetic", conversationRevision: revision,
+    opts: { voice: true }, builtin: false, independent: false, text: "synthetic", conversationRevision: revision,
     voiceDispatch: { current: null }, tp: { request }, notice, setItems,
   });
   return { send, revision, notice, setItems };

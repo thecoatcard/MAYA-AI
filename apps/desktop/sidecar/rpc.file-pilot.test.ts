@@ -9,6 +9,9 @@ import { Workspace } from "./workspace.js";
 import { buildChatFilePilotRegistry, chatFilePilotEnabled } from "./chat-file-pilot.js";
 import { WorkspaceRunLedger } from "./workspace-run-ledger.js";
 
+// These RPC fixtures do real Windows I/O, including journal flushes.
+const waitForFilePilot = (assertion: () => void) => vi.waitFor(assertion, { timeout: 10_000 });
+
 const clean: Array<() => Promise<unknown>> = [];
 afterEach(async () => { for (const fn of clean.splice(0).reverse()) await fn(); });
 
@@ -55,7 +58,7 @@ async function setup(enabled = true, request = "edit_file", durable = true, inte
   clean.push(() => rpc.shutdown());
   const call = (method: string, params?: Record<string, unknown>) => rpc.handle({ method, params });
   const event = async (name: string) => {
-    await vi.waitFor(() => expect(events.some((e) => e.name === name)).toBe(true));
+    await waitForFilePilot(() => expect(events.some((e) => e.name === name)).toBe(true));
     return events.find((e) => e.name === name)!.data;
   };
   return { call, file, other, event, events, handlers: () => rootHandlers, offered: () => offered, result: () => toolResult };

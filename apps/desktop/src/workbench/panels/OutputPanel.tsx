@@ -47,7 +47,7 @@ export function OutputPanel() {
             return (
               <section key={g.key} className="ol-group" aria-label={o ? label(o, 0) : g.owner}>
                 <h4 className="ol-head">{o ? label(o, 0) : g.owner}{o?.failed ? <span className="ol-fail"> · {o.failed} failed</span> : null}</h4>
-                <ul className="steps ol-steps">{g.items.map((e) => <StepRow key={e.key} step={e.step} compact />)}</ul>
+                <ul className="steps ol-steps">{g.items.map((e) => <StepRow key={e.key} step={e.step} turnId={e.source === "chat" ? e.owner : undefined} compact />)}</ul>
               </section>
             );
           })}

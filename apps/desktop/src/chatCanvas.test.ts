@@ -46,7 +46,10 @@ describe("progress row", () => {
     expect(todoSummary([]).allDone).toBe(false);
   });
   it("renders one line (no list) when the right panel owns the list, and nothing without todos", () => {
-    const one = renderToStaticMarkup(createElement(TodoPanel, { todos, inPanel: true }));
+    const one = renderToStaticMarkup(createElement(TodoPanel, { todos, inPanel: true, activity: "active" }));
+    const inactive = renderToStaticMarkup(createElement(TodoPanel, { todos, inPanel: true }));
+    expect(inactive).toContain("Not running");
+    expect(inactive).not.toContain("Write the fix");
     expect(one).toContain("1/3");
     expect(one).toContain("Write the fix");
     expect(one).not.toContain('class="todos"');

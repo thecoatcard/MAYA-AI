@@ -16,6 +16,81 @@ function setup(reply: (t: string) => Promise<string> = async (t) => t) {
 }
 
 describe("Rpc", () => {
+  it("does not start desktop work from missing, ambiguous, stale, or assistant-only transcripts", async () => {
+    const reply = vi.fn(async (text: string) => text);
+    const s = setup(reply);
+    await s.rpc.handle({ method: "voice.start" });
+    const v = s.vh().events;
+    const call = () => v.onChatRequest("Fetch ten Gmail messages, then search Outlook", new AbortController().signal);
+    expect(await call()).toMatch(/repeat/);
+    v.onText("Read Outlook inbox", "model");
+    expect(await call()).toMatch(/repeat/);
+    v.onText("mañana", "user");
+    expect(await call()).toMatch(/repeat/);
+    v.onTurnComplete();
+    v.onText("Check email", "user");
+    expect(await call()).toMatch(/Which connected app/);
+    v.onTurnComplete();
+    expect(await call()).toMatch(/repeat/);
+    expect(reply).not.toHaveBeenCalled();
+    expect(s.events.some(e => e.event === "permission.request")).toBe(false);
+    await s.rpc.handle({ method: "voice.stop" });
+  });
+
+  it("binds typed-in-voice requests to their own text and blocks provider substitutions", async () => {
+    let voice!: Parameters<Deps["startVoice"]>[0]["events"];
+    const send = vi.fn<ReturnType<Deps["makeAgent"]>["send"]>(async (text, opts) => {
+      const check = opts?.validateTool;
+      expect(check?.("composio_execute", { tool: "OUTLOOK_LIST_MESSAGES" })).toMatch(/limited to gmail/);
+      expect(check?.("composio_tool_schema", { tool: "OUTLOOK_LIST_MESSAGES" })).toMatch(/limited to gmail/);
+      expect(check?.("composio_search", { query: "Outlook recent mail" })).toMatch(/named/);
+      expect(check?.("composio_execute", { tool: "GMAIL_FETCH_EMAILS" })).toBeUndefined();
+      return text;
+    });
+    const rpc = new Rpc({
+      sessions: memorySessionStore(),
+      makeAgent: () => ({ send }),
+      composioStatus: async () => "connected",
+      startVoice: async h => { voice = h.events; return { sendAudio() {}, sendText() {}, close() {} }; },
+    }, () => {});
+    await rpc.handle({ method: "voice.start" });
+    await rpc.handle({ method: "voice.text", params: { text: "Read my Gmail inbox" } });
+    expect(await voice.onChatRequest!("Read my Outlook inbox instead", new AbortController().signal)).toBe("Read my Gmail inbox");
+    expect(send).toHaveBeenCalledOnce();
+    await rpc.handle({ method: "voice.stop" });
+  });
+
+  it("keeps planning read-only and starts an existing checklist from the reported voice handoff", async () => {
+    let voice!: Parameters<Deps["startVoice"]>[0]["events"];
+    const todos = [{ content: "First item", status: "pending" }, { content: "Second item", status: "pending" }];
+    const send = vi.fn<ReturnType<Deps["makeAgent"]>["send"]>(async (text, options) => {
+      if (options?.finishChecklist) options.onChecklistComplete?.(2);
+      return text;
+    });
+    const rpc = new Rpc({
+      sessions: memorySessionStore(),
+      makeAgent: () => ({ send, todos }),
+      startVoice: async h => { voice = h.events; return { sendAudio() {}, sendText() {}, close() {} }; },
+    }, () => {});
+    await rpc.handle({ method: "voice.start" });
+    voice.onText("Make a 10-step plan for updating this to-do application.", "user");
+    expect(await voice.onChatRequest!("Implement it now", new AbortController().signal)).toContain("Planning only");
+    expect(send.mock.calls[0]?.[1]?.finishChecklist).toBeUndefined();
+    expect(send.mock.calls[0]?.[1]?.validateTool?.("edit_file", {})).toMatch(/plan only/);
+    expect(send.mock.calls[0]?.[1]?.validateTool?.("read_file", {})).toBeUndefined();
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    voice.onTurnComplete?.();
+    voice.onText("Add that in proper task and start with one after another.", "user");
+    expect(await voice.onChatRequest!("Do one step", new AbortController().signal)).toContain("I completed all 2 checklist steps");
+    expect(send.mock.calls[1]?.[1]?.finishChecklist).toBe("resume");
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+    voice.onTurnComplete?.();
+    voice.onText("Start the plan, but stop after the first step.", "user");
+    expect(await voice.onChatRequest!("Do every step", new AbortController().signal)).toContain("stop after");
+    expect(send.mock.calls[2]?.[1]?.finishChecklist).toBeUndefined();
+    await rpc.handle({ method: "voice.stop" });
+  });
+
   it("chat.send streams text", async () => {
     const s = setup();
     expect(await s.rpc.handle({ id: 1, method: "chat.send", params: { text: "hi" } })).toEqual({ id: 1, result: { ok: true } });
@@ -34,6 +109,7 @@ describe("Rpc", () => {
       },
     }));
     const rpc = new Rpc({
+      composioStatus: async () => "connected",
       makeAgent,
       startVoice: async h => { voice = h; return { sendAudio() {}, sendText() {}, close() {} }; },
     }, (event, data) => events.push({ event, data }));
@@ -42,6 +118,7 @@ describe("Rpc", () => {
     await rpc.handle({ method: "voice.start" });
     await rpc.handle({ method: "voice.thinking", params: { enabled: true } });
     const controller = new AbortController();
+    voice.events.onText("Read my Gmail inbox", "user");
     const work = voice.events.onChatRequest!("Check mail", controller.signal);
     await vi.waitFor(() => expect(events.some(e => e.event === "permission.request")).toBe(true));
     const card = events.find(e => e.event === "permission.request");
@@ -57,7 +134,7 @@ describe("Rpc", () => {
     const sessions = memorySessionStore();
     let release!: () => void;
     const saving = new Promise<void>(resolve => { release = resolve; });
-    sessions.save = vi.fn(() => saving);
+    sessions.save = vi.fn(() => saving).mockResolvedValueOnce(undefined);
     const events: string[] = [];
     let voice!: Parameters<Deps["startVoice"]>[0];
     const rpc = new Rpc({
@@ -69,9 +146,10 @@ describe("Rpc", () => {
       startVoice: async h => { voice = h; return { sendAudio() {}, sendText() {}, close() {} }; },
     }, name => events.push(name));
     await rpc.handle({ method: "voice.start" });
+    voice.events.onText("Create a short guide", "user");
     const reply = await voice.events.onChatRequest!("query", new AbortController().signal);
     expect(reply).toBe("Result ready");
-    expect(sessions.save).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(sessions.save).toHaveBeenCalledTimes(2));
     expect(events).not.toContain("chat.done");
     release();
     await vi.waitFor(() => expect(events).toContain("chat.done"));
@@ -80,7 +158,7 @@ describe("Rpc", () => {
 
   it("carries the original PDF brief through a failed Live handoff, without duplicate work", async () => {
     const s = setup(async text => {
-      if (text === "Write a Java booklet") throw Object.assign(new Error("Fixture malformed model response"), { code: "MALFORMED_RESPONSE" });
+      if (text.startsWith("Create a detailed Java PDF book")) throw Object.assign(new Error("Fixture malformed model response"), { code: "MALFORMED_RESPONSE" });
       return text;
     });
     await s.rpc.handle({ method: "voice.start" });
@@ -102,14 +180,62 @@ describe("Rpc", () => {
     v.onText("What time is it?", "user");
     v.onTurnComplete();
     v.onText("Yes", "user");
-    expect(await send("Yes")).toBe("Yes");
-    await vi.waitFor(() => expect(s.events.filter(e => e.event === "chat.done")).toHaveLength(3));
+    expect(await send("Yes")).toMatch(/repeat/);
+    expect(s.events.filter(e => e.event === "chat.done")).toHaveLength(2);
     await s.rpc.handle({ method: "voice.stop" });
     await s.rpc.handle({ method: "voice.start" });
     const newVoice = s.vh().events;
     newVoice.onText("Yes", "user");
-    expect(await newVoice.onChatRequest("Yes", new AbortController().signal)).toBe("Yes");
+    expect(await newVoice.onChatRequest("Yes", new AbortController().signal)).toMatch(/repeat/);
     await s.rpc.handle({ method: "voice.stop" });
+  });
+
+
+  it("speaks task progress before the final result and applies a voice follow-up to the owned brief", async () => {
+    let onVoice!: Parameters<Deps["startVoice"]>[0]["events"];
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    const emitted: any[] = [];
+    const sent: string[] = [];
+    const speak = vi.fn(async () => ({ pcmBase64: "AAA=", sampleRate: 24_000 }));
+    const rpc = new Rpc({
+      sessions: memorySessionStore(),
+      makeAgent: h => ({ async send(text) {
+        sent.push(text);
+        if (sent.length === 1) {
+          h.onToolStart("create_pdf", { filename: "private.pdf" }, "draft");
+          h.onToolEnd("create_pdf", {}, { ok: true, ms: 1 }, "draft");
+          await pending;
+        }
+        return sent.length === 1 ? "Draft saved." : "Exercises added to the same guide.";
+      } }),
+      speakTaskProgress: speak,
+      startVoice: async h => { onVoice = h.events; return { sendAudio() {}, sendText() {}, close() {} }; },
+    }, (event, data) => emitted.push({ event, data }));
+    await rpc.handle({ method: "voice.start" });
+    const ask = (said: string, paraphrase: string) => {
+      onVoice.onText(said, "user");
+      return onVoice.onChatRequest!(paraphrase, new AbortController().signal);
+    };
+    const first = ask("Make a Java study guide with worked examples.", "Make a generic document.");
+    await vi.waitFor(() => expect(emitted.some(e => e.event === "voice.audio" && e.data.source === "task-progress")).toBe(true));
+    expect(sent[0]).toBe("Make a Java study guide with worked examples.");
+    onVoice.onTurnComplete?.();
+    expect(await ask("What's done?", "Show progress")).toMatch(/PDF step finished/);
+    expect(sent).toHaveLength(1);
+    onVoice.onTurnComplete?.();
+    const followUp = ask("Add exercises.", "New guide.");
+    expect(sent).toHaveLength(1);
+    finish();
+    expect(await first).toBe("Draft saved.");
+    expect(await followUp).toBe("Exercises added to the same guide.");
+    expect(sent[1]).toContain("Make a Java study guide with worked examples.");
+    expect(sent[1]).toContain("Do not restart, repeat completed effects");
+    expect(sent[1]).toContain("Add exercises.");
+    onVoice.onTurnComplete?.();
+    expect(await ask("What did you do?", "Final status")).toMatch(/previous request finished/);
+    expect(sent).toHaveLength(2);
+    await rpc.handle({ method: "voice.stop" });
   });
 
   it("voice lifecycle and audio base64", async () => {

@@ -7,6 +7,7 @@
     "dist",
     "electron",
     "sidecar",
+    "src/audio/pcm.ts",
     "shared",
     "package.json"
   ],
@@ -14,6 +15,7 @@
     "appId": "ai.coatcard.maya",
     "productName": "Maya AI",
     "asar": false,
+    "extraResources": [{ "from": "coat-render", "to": "coat-render" }],
     "publish": { "provider": "github", "owner": "thecoatcard", "repo": "MAYA-AI" },
     "npmRebuild": false,
     "directories": {
@@ -23,6 +25,7 @@
       "dist/**/*",
       "electron/**/*",
       "sidecar/**/*",
+      "src/audio/pcm.ts",
       "shared/**/*",
       "package.json",
       "!**/*.test.*",

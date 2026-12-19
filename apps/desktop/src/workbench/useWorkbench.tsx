@@ -8,6 +8,7 @@ import { activityBadges, type ActivityBadges } from "../lib/layout/badges.js";
 import { runningCount, taskDisplayCounts } from "../lib/tasks.js";
 import type { PendingImage } from "../lib/images.js";
 import { toWire } from "../lib/images.js";
+import { notify } from "../lib/workbench/notify.js";
 import { useApp } from "./appContext.js";
 import { createConversationQueue, shouldClearDeletedConversation } from "../lib/conversationDraft.js";
 
@@ -58,7 +59,7 @@ export interface WorkbenchApi {
   renameSession: (id: string, title: string) => Promise<string | null>;
   deleteSession: (id: string) => void;
   pickWorkspace: (path: string, options?: { navigateOnSuccess?: boolean }) => Promise<boolean>;
-  runTask: (text: string, images?: PendingImage[]) => void;
+  runTask: (text: string, images?: PendingImage[]) => Promise<boolean>;
   runAgent: (prompt: string) => Promise<string | null>;
 }
 
@@ -229,12 +230,42 @@ export function WorkbenchProvider({ children }: { children: ReactNode }) {
     return confirmed;
   }, [ws, chat, navigate, enqueue]);
 
-  const runTask = useCallback((text: string, images?: PendingImage[]) => {
-    const started = images?.length ? tp.request("tasks.create", { prompt: text, images: toWire(images) }).then((r) => tp.request("tasks.start", { id: r?.id ?? r?.task?.id })) : tp.request("task.run", { text });
-    started.then(() => navigate("tasks"), (e) => {
-      navigate("chat");
-      chat.notice(isUnsupported(e) ? "Tasks are not available in this backend version yet." : `Could not start task: ${e?.message ?? e}`);
-    });
+  const runTask = useCallback(async (text: string, images?: PendingImage[]): Promise<boolean> => {
+    const revision = selection.current;
+    const current = () => revision === selection.current && layoutStore.getState().activityBar.active === "chat";
+    const report = (message: string) => { if (current()) chat.notice(message); };
+    let id: string;
+    try {
+      const reply = images?.length
+        ? await tp.request("tasks.create", { prompt: text, images: toWire(images) })
+        : await tp.request("task.run", { text });
+      const received = reply?.id ?? reply?.task?.id;
+      if (typeof received !== "string" || !received) {
+        report("Task creation could not be confirmed. Your draft is still here. Check Tasks before retrying.");
+        return false;
+      }
+      id = received;
+    } catch (error) {
+      report(isUnsupported(error) ? "Tasks are not available in this backend version. Your draft is still here."
+        : "Task creation could not be confirmed. Your draft is still here. Check Tasks before retrying.");
+      return false;
+    }
+    if (images?.length && current()) {
+      try {
+        const started = await tp.request("tasks.start", { id });
+        if ((started?.id ?? started?.task?.id) !== id) throw new Error("Unconfirmed start");
+      } catch {
+        // Creation was confirmed. Do not submit the same draft again just
+        // because the separate start request did not confirm its outcome.
+        if (current()) {
+          notify.push({ text: "Task created. Check its status in Tasks before starting it again.", tone: "warn" });
+          navigate("tasks");
+        }
+        return true;
+      }
+    }
+    if (current()) navigate("tasks");
+    return true;
   }, [tp, navigate, chat]);
 
   /** "Run" on an agent: start a background task whose prompt asks the assistant to use that agent. */

@@ -243,29 +243,30 @@ it("V02 times out a hung microphone resume and permits a fresh take", async () =
   } finally { vi.useRealTimers(); }
 });
 
-it("V07/V09 bounds queued playback and resets only after current audio drains", async () => {
-  const postMessage = vi.fn();
-  const port: { postMessage: typeof postMessage; onmessage?: (e: any) => void } = { postMessage };
-  vi.stubGlobal("AudioContext", function () {
-    return { audioWorklet: { addModule: async () => {} }, destination: {}, state: "running",
-      createAnalyser: () => ({}), close: async () => {} };
-  });
-  vi.stubGlobal("AudioWorkletNode", function () { return { port, connect() {} }; });
+it("bounds worklet credit and ignores duplicate or stale playback receipts", async () => {
+  const output = fakeDrainOutput();
   const engine = new AudioEngine();
   const drained = engine.onPlaybackDrained = vi.fn();
-  const frame = Buffer.alloc(MAX_PLAYBACK_SAMPLES * 2).toString("base64");
-  await engine.enqueue(frame);
-  const first = postMessage.mock.calls[0][0] as any;
-  expect(engine.hasPlayback).toBe(true);
-  await expect(engine.enqueue("AAA=")).rejects.toThrow("backlog");
-  expect(postMessage).toHaveBeenCalledOnce();
-  port.onmessage?.({ data: { epoch: first.epoch - 1, samples: MAX_PLAYBACK_SAMPLES } });
-  expect(drained).not.toHaveBeenCalled();
-  port.onmessage?.({ data: { epoch: first.epoch, samples: MAX_PLAYBACK_SAMPLES } });
-  expect(drained).toHaveBeenCalledOnce();
-  expect(engine.hasPlayback).toBe(false);
-  await expect(engine.enqueue("AAA=")).resolves.toBe(true);
-  engine.close();
+  const frame = Buffer.alloc(24_000 * 2).toString("base64");
+  try {
+    for (let i = 0; i < 3; i++) await engine.enqueue(frame);
+    const allPosted = () => output.postMessage.mock.calls.reduce((count, [p]) => count + p.pcm.length, 0);
+    expect(allPosted()).toBe(2 * 24_000);
+    const first = output.postMessage.mock.calls[0][0];
+    output.port.onmessage?.({ data: { epoch: first.epoch - 1, id: first.id, samples: first.pcm.length } });
+    expect(allPosted()).toBe(2 * 24_000);
+    for (let i = 0; i < 12; i++) {
+      const p = output.postMessage.mock.calls[i][0];
+      const receipt = { epoch: p.epoch, id: p.id, samples: p.pcm.length };
+      output.port.onmessage?.({ data: receipt });
+      const posted = allPosted();
+      output.port.onmessage?.({ data: receipt });
+      expect(allPosted()).toBe(posted);
+    }
+    expect(allPosted()).toBe(3 * 24_000);
+    expect(drained).toHaveBeenCalledOnce();
+    expect(engine.hasPlayback).toBe(false);
+  } finally { engine.close(); }
 });
 
 function fakeDrainOutput(module: Promise<void> = Promise.resolve()) {
@@ -295,7 +296,7 @@ it("LIVE-19 drains only accepted pending and queued audio and stops capture imme
   await expect(pending).resolves.toBe(true);
   expect(output.close).not.toHaveBeenCalled();
   const packet = output.postMessage.mock.calls[0][0];
-  output.port.onmessage?.({ data: { epoch: packet.epoch, samples: 1 } });
+  output.port.onmessage?.({ data: { epoch: packet.epoch, id: packet.id, samples: 1 } });
   expect(output.postMessage).toHaveBeenCalledOnce();
   expect(output.close).toHaveBeenCalledOnce();
   expect(engine.drainingPlayback).toBe(false);
@@ -378,11 +379,13 @@ it("bounds a hung worklet and caps incoming data while output startup is pending
   vi.stubGlobal("AudioWorkletNode", worklet);
   const engine = new AudioEngine();
   try {
-    const first = engine.enqueue(Buffer.alloc(MAX_PLAYBACK_SAMPLES * 2).toString("base64"));
-    const failure = expect(first).rejects.toMatchObject({ code: "playback-unavailable" });
+    const samplesPerFrame = 360_000;
+    const frame = Buffer.alloc(samplesPerFrame * 2).toString("base64");
+    const pending = Array.from({ length: MAX_PLAYBACK_SAMPLES / samplesPerFrame }, () =>
+      expect(engine.enqueue(frame)).rejects.toMatchObject({ code: "playback-unavailable" }));
     await expect(engine.enqueue("AAA=")).rejects.toMatchObject({ code: "backlog" });
     await vi.advanceTimersByTimeAsync(3000);
-    await failure;
+    await Promise.all(pending);
     expect(close).toHaveBeenCalledOnce();
     expect(worklet).not.toHaveBeenCalled();
     expect(engine.hasPlayback).toBe(false);
@@ -410,7 +413,7 @@ it("closes cancelled worklet startup and retires a failed processor before a fre
   const failures = engine.onPlaybackFailure = vi.fn();
   await expect(engine.enqueue("AAA=")).resolves.toBe(true);
   first.onprocessorerror?.();
-  expect(failures).toHaveBeenCalledWith(expect.objectContaining({ code: "playback-unavailable" }));
+  expect(failures).toHaveBeenCalledWith(expect.objectContaining({ code: "playback-unavailable" }), false);
   expect(first.port.onmessage).toBeNull();
   expect(engine.hasPlayback).toBe(false);
   await expect(engine.enqueue("AAA=")).resolves.toBe(true);
@@ -430,9 +433,9 @@ it("only falls back from unsupported fixed rate and resamples 24 kHz wire PCM to
   for (let i = 0; i < pcm.length; i += 2) pcm.writeInt16LE(8192, i);
   await expect(engine.enqueue(pcm.toString("base64"))).resolves.toBe(true);
   expect(ctx.mock.calls).toEqual([[{ sampleRate: 24000 }], []]);
-  const samples: Float32Array = postMessage.mock.calls[0][0].pcm;
-  expect(samples.length).toBe(48000);
-  expect(samples[500]).toBeCloseTo(0.25, 3);
+  const packets = postMessage.mock.calls.map(([p]) => p.pcm as Float32Array);
+  expect(packets.reduce((n, pcm) => n + pcm.length, 0)).toBe(48000);
+  expect(packets[0][500]).toBeCloseTo(0.25, 3);
   engine.close();
 });
 
@@ -444,12 +447,107 @@ it("V07 playback worklet bounds its own sample queue and acknowledges only consu
     registerProcessor: (_name: string, type: unknown) => { Playback = type; },
   });
   const w = new Playback();
-  w.port.onmessage({ data: { epoch: 1, pcm: new Float32Array(MAX_PLAYBACK_SAMPLES).fill(0.5) } });
-  w.port.onmessage({ data: { epoch: 1, pcm: Float32Array.of(0.9) } });
+  const capacity = 5 * 24_000;
+  w.port.onmessage({ data: { epoch: 1, id: 1, pcm: new Float32Array(capacity).fill(0.5) } });
+  w.port.onmessage({ data: { epoch: 1, id: 2, pcm: Float32Array.of(0.9) } });
   const first = new Float32Array(1);
   w.process([], [[first]]);
   expect(first[0]).toBe(0.5);
-  expect(messages).toEqual([{ epoch: 1, samples: 1, overflow: true }]);
-  w.process([], [[new Float32Array(MAX_PLAYBACK_SAMPLES - 1)]]);
-  expect(messages.at(-1)).toEqual({ epoch: 1, samples: MAX_PLAYBACK_SAMPLES });
+  expect(messages).toEqual([{ epoch: 1, id: 2, samples: 1, overflow: true }]);
+  w.process([], [[new Float32Array(capacity - 1)]]);
+  expect(messages.at(-1)).toEqual({ epoch: 1, id: 1, samples: capacity });
+});
+
+it("plays a complete burst beyond five seconds and keeps draining after a normal close", async () => {
+  vi.useFakeTimers();
+  try {
+    const engine = new AudioEngine();
+    const f = fakeDrainOutput();
+    const received = Array.from({ length: 8 }, (_, i) => {
+      const frame = Buffer.alloc(24_000 * 2);
+      for (let j = 0; j < frame.length; j += 2) frame.writeInt16LE(1024 * (i + 1), j);
+      return frame.toString("base64");
+    });
+    expect(await Promise.all(received.map(frame => engine.enqueue(frame)))).toEqual(received.map(() => true));
+    engine.drainPlayback();
+    let packet = 0, played = 0;
+    while (engine.drainingPlayback && packet < 100) {
+      const data = f.postMessage.mock.calls[packet++]?.[0];
+      expect(data).toBeDefined();
+      const want = (Math.floor(played / 24_000) + 1) * 1024 / 32767;
+      expect(data.pcm[0]).toBeCloseTo(want, 6);
+      expect(data.pcm[data.pcm.length - 1]).toBeCloseTo(want, 6);
+      played += data.pcm.length;
+      await vi.advanceTimersByTimeAsync(data.pcm.length / 24);
+      f.port.onmessage?.({ data: { epoch: data.epoch, id: data.id, samples: data.pcm.length } });
+    }
+    expect(played).toBe(8 * 24_000);
+    expect(f.close).toHaveBeenCalledOnce();
+    expect(engine.hasPlayback).toBe(false);
+  } finally { vi.useRealTimers(); }
+});
+
+
+it.each([24_000, 48_000])("renders every sample in order through the actual playback worklet at %i Hz", async (sampleRate) => {
+  const messages: { epoch: number; id: number; samples: number; overflow?: boolean }[] = [];
+  let Worklet: any;
+  runInNewContext(readFileSync(new URL("../../public/playback-worklet.js", import.meta.url), "utf8"), {
+    Float32Array, sampleRate, AudioWorkletProcessor: class { port = { postMessage: (receipt: typeof messages[number]) => messages.push(receipt) }; },
+    registerProcessor: (_: string, type: unknown) => { Worklet = type; },
+  });
+  const worklet = new Worklet();
+  const close = vi.fn(async () => {});
+  const port = { onmessage: null as null | ((event: { data: typeof messages[number] }) => void),
+    postMessage: (data: unknown) => worklet.port.onmessage({ data }) };
+  vi.stubGlobal("AudioContext", function () {
+    return { state: "running", sampleRate, close, destination: {}, createAnalyser: () => ({}), audioWorklet: { addModule: async () => {} } };
+  });
+  vi.stubGlobal("AudioWorkletNode", function () { return { port, connect() {} }; });
+  const engine = new AudioEngine();
+  const failures = engine.onPlaybackFailure = vi.fn();
+  const frames = Array.from({ length: 12 }, (_, i) => {
+    const data = Buffer.alloc(12_000 * 2);
+    for (let j = 0; j < data.length; j += 2) data.writeInt16LE((i + 1) * 1024, j);
+    return data.toString("base64");
+  });
+  try {
+    await Promise.all(frames.map(frame => engine.enqueue(frame)));
+    engine.drainPlayback();
+    let mismatch = -1, count = 0;
+    const length = 6 * sampleRate;
+    for (; count < length;) {
+      const out = new Float32Array(Math.min(128, length - count));
+      worklet.process([], [[out]]);
+      for (const sample of out) {
+        const expected = (Math.floor(count / (sampleRate / 2)) + 1) * 1024 / 32767;
+        if (mismatch === -1 && Math.abs(sample - expected) > 1e-6) mismatch = count;
+        count++;
+      }
+      for (const receipt of messages.splice(0)) port.onmessage?.({ data: receipt });
+    }
+    expect(mismatch).toBe(-1);
+    expect(failures).not.toHaveBeenCalled();
+    expect(engine.hasPlayback).toBe(false);
+    expect(close).toHaveBeenCalledOnce();
+  } finally { engine.close(); }
+});
+
+it("interrupts both playback queues and ignores earlier worklet receipts", async () => {
+  const output = fakeDrainOutput();
+  const engine = new AudioEngine();
+  const frame = Buffer.alloc(24_000 * 2).toString("base64");
+  try {
+    await Promise.all([engine.enqueue(frame), engine.enqueue(frame), engine.enqueue(frame)]);
+    const first = output.postMessage.mock.calls[0][0];
+    engine.flush();
+    expect(engine.hasPlayback).toBe(false);
+    expect(output.postMessage).toHaveBeenLastCalledWith("flush");
+    expect(await engine.enqueue("AAA=")).toBe(true);
+    output.port.onmessage?.({ data: { epoch: first.epoch, id: first.id, samples: first.pcm.length } });
+    expect(engine.hasPlayback).toBe(true);
+    const next = output.postMessage.mock.lastCall![0];
+    expect(next.pcm.length).toBe(1);
+    output.port.onmessage?.({ data: { epoch: next.epoch, id: next.id, samples: next.pcm.length } });
+    expect(engine.hasPlayback).toBe(false);
+  } finally { engine.close(); }
 });

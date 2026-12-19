@@ -24,11 +24,17 @@ export function groupRows(items: ChatItem[], turns: TurnsState): Row[] {
     }
   }
   const rows: Row[] = [];
+  const owners = new Map<string, ChatMsg | undefined>();
   let prevUser: ChatMsg | undefined;
   for (const it of items) {
     if (it.kind === "tool") { if (!(it.turnId && workIds.has(it.turnId))) rows.push({ kind: "tool", key: it.id, name: it.name, status: it.status }); continue; }
-    if (it.kind === "notice") { rows.push({ kind: "notice", key: it.id, text: it.text, tone: it.tone, ...(it.error ? { error: it.error, retryText: prevUser } : {}) }); continue; }
+    if (it.kind === "notice") {
+      const retryText = it.turnId ? owners.get(it.turnId) : prevUser;
+      rows.push({ kind: "notice", key: it.id, text: it.text, tone: it.tone, ...(it.error ? { error: it.error, retryText } : {}) });
+      continue;
+    }
     if (it.kind === "work") {
+      owners.set(it.turnId, prevUser);
       const turn = turns[it.turnId];
       if (!turn) continue;
       if (turn.voice) rows.push({ kind: "voice", key: it.id, turn });

@@ -20,6 +20,20 @@ export function normalizeProjectInfo(r: any): ProjectInfo | null {
 /** True when the working tree has anything uncommitted. */
 export const gitDirty = (g: NonNullable<ProjectInfo["git"]>) => g.clean === false || (g.staged ?? 0) + (g.modified ?? 0) + (g.untracked ?? 0) + (g.deleted ?? 0) + (g.conflicts ?? 0) > 0;
 
+export function projectInfoReader(tp: Pick<Transport, "request">, publish: (info: ProjectInfo | null) => void) {
+  let revision = 0;
+  return async (workspaceChanged = false) => {
+    const ticket = ++revision;
+    if (workspaceChanged) publish(null);
+    try {
+      const result = await tp.request("project.info", {});
+      if (ticket === revision) publish(normalizeProjectInfo(result));
+    } catch {
+      if (ticket === revision) publish(null);
+    }
+  };
+}
+
 interface Entry { info: ProjectInfo | null; listeners: Set<() => void>; started: boolean }
 const cache = new WeakMap<Transport, Entry>();
 function entry(tp: Transport): Entry {
@@ -31,9 +45,9 @@ function entry(tp: Transport): Entry {
   const en = e;
   if (!en.started) {
     en.started = true;
-    const load = () => tp.request("project.info", {}).then((r) => { en.info = normalizeProjectInfo(r); en.listeners.forEach((l) => l()); }, () => { /* optional method */ });
+    const load = projectInfoReader(tp, info => { en.info = info; en.listeners.forEach(l => l()); });
     void load();
-    tp.onEvent((ev) => { if (ev === "workspace" || ev === "chat.done") void load(); });
+    tp.onEvent((ev) => { if (ev === "workspace") void load(true); else if (ev === "chat.done") void load(); });
   }
   return en;
 }

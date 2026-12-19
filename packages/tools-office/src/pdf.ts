@@ -38,7 +38,7 @@ export function wrapText(text: string, font: PDFFont, size: number, width: numbe
   for (const para of text.split("\n")) {
     let line = "";
     for (let w of para.split(" ")) {
-      while (font.widthOfTextAtSize(w, size) > width) {
+      while (w && font.widthOfTextAtSize(w, size) > width) {
         let n = w.length;
         while (n > 1 && font.widthOfTextAtSize(w.slice(0, n), size) > width) n--;
         if (line) { out.push(line); line = ""; }
@@ -212,10 +212,19 @@ export async function renderPdf(
           const tot = widths.reduce((a, c) => a + c, 0);
           widths = widths.map((w) => (w * avail) / tot);
         }
+        if (widths.some(width => width <= 2 * pad + sz)) {
+          throw new Error("This table has columns too narrow to render legibly. Split it into fewer columns. No PDF was written.");
+        }
+        const rowHeight = (lines: string[][]) => Math.max(...lines.map(w => w.length)) * lh + 2 * pad;
+        const wrapRow = (r: string[], f: PDFFont) => r.map((c, i) => wrapText(c, f, sz, widths[i]! - 2 * pad));
+        const headerHeight = hasHeader ? rowHeight(wrapRow(rows[0]!, bold)) : 0;
         const drawRow = (r: string[], isHeader: boolean) => {
           const f = isHeader ? bold : font;
-          const wrapped = r.map((c, i) => wrapText(c, f, sz, widths[i]! - 2 * pad));
-          const h = Math.max(...wrapped.map((w) => w.length)) * lh + 2 * pad;
+          const wrapped = wrapRow(r, f);
+          const h = rowHeight(wrapped);
+          if (h + (!isHeader ? headerHeight : 0) > PH - 2 * M) {
+            throw new Error("A table row is too tall to fit on a page. Split its content into shorter rows. No PDF was written.");
+          }
           if (y - h < M) { newPage(); if (hasHeader && !isHeader) drawRow(rows[0]!, true); }
           let x = M;
           const top = y;
@@ -247,18 +256,23 @@ export async function renderPdf(
 
 export const mergePdf: Tool = {
   name: "merge_pdf",
-  description: "Merge several PDFs (paths, in order) into one output PDF (out). Existing files are not modified.",
+  description: "Merge several PDFs (paths, in order) into a new output PDF (out). Choose an unused output name; existing files are never overwritten.",
   risk: "write",
   schema: z.object({ paths: z.array(z.string()).min(1), out: z.string() }),
   async run({ paths, out }, { cwd }) {
-    const outAbs = inside(cwd, out);
+    const outAbs = await resolveSafeDocumentPath(cwd, out);
     const merged = await PDFDocument.create();
     for (const p of paths) {
       const src = await PDFDocument.load(await readFile(inside(cwd, p)));
       for (const pg of await merged.copyPages(src, src.getPageIndices())) merged.addPage(pg);
     }
     await mkdir(dirname(outAbs), { recursive: true });
-    await writeFile(outAbs, await merged.save());
+    const bytes = await merged.save();
+    try { await writeFile(await resolveSafeDocumentPath(cwd, out), bytes, { flag: "wx" }); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "EEXIST") throw new Error("The PDF output already exists. Choose a new filename. No existing file was changed.");
+      throw error;
+    }
     return `Merged ${paths.length} PDFs (${merged.getPageCount()} pages) into ${out}`;
   },
 };

@@ -37,6 +37,7 @@ export function watchWorkspaceIndex(tp: Transport, cwd: string, update: (view: I
   let view = initial;
   let active = true;
   let eventRevision = 0;
+  let refreshRevision = 0;
   const publish = (patch: Partial<IndexView>) => {
     view = { ...view, ...patch };
     update(view);
@@ -59,13 +60,15 @@ export function watchWorkspaceIndex(tp: Transport, cwd: string, update: (view: I
     if (!active) return;
     publish({ loading: true, statusError: undefined, statusUnsupported: false });
     const revision = eventRevision;
+    const ticket = ++refreshRevision;
+    const current = () => active && revision === eventRevision && ticket === refreshRevision;
     try {
       const result = await tp.request<IndexStatus>("rag.status", {});
-      if (!active || revision !== eventRevision) return;
+      if (!current()) return;
       if (result?.cwd === cwd) accept(result);
       else publish({ status: undefined, loading: false, statusError: mismatch });
     } catch (error) {
-      if (!active || revision !== eventRevision) return;
+      if (!current()) return;
       publish({ status: undefined, loading: false, statusError: statusError(error), statusUnsupported: isUnsupported(error) });
     }
   };

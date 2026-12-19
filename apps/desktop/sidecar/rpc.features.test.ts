@@ -347,7 +347,11 @@ describe("tasks", () => {
           abort: () => {},
           send: (t) => new Promise<string>((res, rej) => {
             h.onTodos([{ content: "step", status: "in_progress" }]);
-            gates.push(() => (t === "fail" ? rej(new Error("nope sk-abcdefghijklmnopqrstuvwxyz")) : res(`result of ${t}`)));
+            gates.push(() => {
+              if (t === "fail") return rej(new Error("nope sk-abcdefghijklmnopqrstuvwxyz"));
+              h.onTodos([{ content: "step", status: "completed" }]);
+              res(`result of ${t}`);
+            });
           }),
         };
       },
@@ -582,6 +586,99 @@ describe("connections", () => {
 describe("verified inline connector assistance", () => {
   const env = () => ({ AIMAGIC_TOKEN: "fixture-token", AIMAGIC_EMAIL: "a@example.test" });
 
+  it("answers progress and a separate account check while the first model is working", async () => {
+    let release!: (text: string) => void;
+    const pending = new Promise<string>(resolve => { release = resolve; });
+    const status = vi.fn(async (toolkit: string) => toolkit === "gmail" ? "connected" as const : "disconnected" as const);
+    const s = await setup({ env: env(), composioStatus: status, agent: h => async () => {
+      h.progress?.("executing", "Running an approved action.");
+      return pending;
+    } });
+    await s.ok("chat.send", { text: "Hmm. Can you tell me what all last 10 emails I have received?" });
+    await until(() => evs(s, "turn.progress").some(p => p.phase === "executing"));
+    const main = evs(s, "turn.start")[0].turnId;
+    await s.ok("chat.send", { text: "Any update?" });
+    await s.ok("chat.send", { text: "Can you also check if my Notion is connected properly?" });
+    await until(() => evs(s, "chat.done").length === 2);
+    expect(status.mock.calls.map(c => c[0])).toEqual(["gmail", "notion"]);
+    expect(evs(s, "text").map(e => e.text)).toEqual(["Running an approved action.", expect.stringContaining("Notion isn't connected")]);
+    expect(evs(s, "text").every(e => e.turnId !== main)).toBe(true);
+    release("First result");
+    await until(() => evs(s, "chat.done").length === 3 && s.agents[0].history?.length === 4);
+    expect(evs(s, "text").at(-1)).toMatchObject({ turnId: main, text: "First result" });
+    expect(evs(s, "turn.end").at(-1).timings).toMatchObject({ initializationMs: expect.any(Number), totalMs: expect.any(Number) });
+  });
+
+  it("answers the reported spoken Notion and failure follow-up without another model turn", async () => {
+    const status = vi.fn(async (toolkit: string) => toolkit === "gmail" ? "connected" as const : "disconnected" as const);
+    const generate = vi.fn(async () => { throw new Error("Synthetic connector failure"); });
+    const s = await setup({ env: env(), composioStatus: status, agent: () => generate });
+    await s.ok("voice.start");
+    const voice = s.voiceEvents();
+    const ask = (text: string) => {
+      voice.onText(text, "user");
+      return voice.onChatRequest!("model paraphrase", new AbortController().signal);
+    };
+    const unread = "I just wanted to know like how many emails are unread in my Gmail.";
+    await expect(ask(unread)).rejects.toThrow("Synthetic connector failure");
+    await until(() => evs(s, "chat.done").some(e => e.outcome === "failed"));
+    expect(generate).toHaveBeenCalledWith(unread);
+    voice.onTurnComplete?.();
+    await expect(ask("What happen?")).resolves.toContain("previous request failed");
+    voice.onTurnComplete?.();
+    await expect(ask("Okay. Also, can you just tell me like if I’m connected with my Notion or not?")).resolves.toContain("Notion isn't connected");
+    expect(status.mock.calls.map(c => c[0])).toEqual(["gmail", "notion"]);
+    expect(generate).toHaveBeenCalledOnce();
+    await s.ok("voice.stop");
+  });
+
+
+  it.each([
+    ["connected", "Gmail has an active connection", "completed"],
+    ["disconnected", "Gmail isn't connected", "completed"],
+    ["unknown", "I couldn't verify the Gmail connection", "failed"],
+  ] as const)("checks the incident’s spoken Gmail request directly when status is %s", async (state, message, outcome) => {
+    const status = vi.fn(async () => state);
+    const generate = vi.fn(async () => { throw new Error("A metadata check must not dispatch a model"); });
+    const s = await setup({ env: env(), composioStatus: status, agent: () => generate });
+    await s.ok("voice.start");
+    const voice = s.voiceEvents();
+    voice.onText("I just wanted to know like if I'm connected with my Gmail through Compose or not.", "user");
+    voice.onText("Can we just check it?", "user");
+    const handoff = "Check if Gmail is connected through Composio.";
+    await expect(voice.onChatRequest!(handoff, new AbortController().signal)).resolves.toContain(message);
+    expect(evs(s, "chat.done")).toHaveLength(1);
+    expect(evs(s, "chat.done")[0]).toMatchObject({ outcome });
+    expect(status).toHaveBeenCalledExactlyOnceWith("gmail", expect.any(AbortSignal));
+    expect(generate).not.toHaveBeenCalled();
+    await s.ok("voice.stop");
+  });
+
+  it("checks the text equivalent directly rather than discovering or executing an action", async () => {
+    const status = vi.fn(async () => "connected" as const);
+    const generate = vi.fn(async () => { throw new Error("A metadata check must not dispatch a model"); });
+    const s = await setup({ env: env(), composioStatus: status, agent: () => generate });
+    await s.ok("chat.send", { text: "Check if Gmail is connected through Composio." });
+    await until(() => evs(s, "chat.done").length === 1);
+    expect(evs(s, "text").map(e => e.text)).toEqual([expect.stringContaining("Gmail has an active connection")]);
+    expect(status).toHaveBeenCalledExactlyOnceWith("gmail", expect.any(AbortSignal));
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+  it("bounds independent checks and cancels only the selected owner", async () => {
+    const s = await setup({ env: env(), composioStatus: async () => new Promise(() => {}) });
+    await s.ok("chat.send", { text: "Check my Gmail connection" });
+    await s.ok("chat.send", { text: "Is Notion connected?" });
+    expect((await s.call("chat.send", { text: "Is GitHub connected?" })).error).toMatch(/already running/);
+    const [one, two] = evs(s, "turn.start");
+    await s.ok("chat.abort", { turnId: two.turnId });
+    await until(() => evs(s, "chat.done").length === 1);
+    expect(evs(s, "chat.done")[0]).toMatchObject({ turnId: two.turnId, outcome: "cancelled" });
+    await s.ok("chat.abort", { turnId: one.turnId });
+    await until(() => evs(s, "chat.done").length === 2);
+    expect(evs(s, "text")).toEqual([]);
+  });
+
   it("pauses unmistakable typed intent after one verified status read and does not send the model request", async () => {
     const status = vi.fn(async () => "disconnected" as const);
     const generate = vi.fn(async () => "unexpected model request");
@@ -657,17 +754,16 @@ describe("verified inline connector assistance", () => {
     await s.ok("voice.stop");
   });
 
-  it("does not preflight model-generated voice arguments without a matching user transcript", async () => {
+  it("does not dispatch model-generated voice arguments without a matching user transcript", async () => {
     const status = vi.fn(async () => "disconnected" as const);
     const generate = vi.fn(async () => "normal response");
     const s = await setup({ env: env(), composioStatus: status, agent: () => generate });
     await s.ok("voice.start");
     const voice = s.voiceEvents();
     voice.onText("Check my Gmail", "model");
-    await voice.onChatRequest!("Check my Gmail", new AbortController().signal);
-    await until(() => evs(s, "chat.done").length === 1);
+    await expect(voice.onChatRequest!("Check my Gmail", new AbortController().signal)).resolves.toMatch(/repeat/);
     expect(status).not.toHaveBeenCalled();
-    expect(generate).toHaveBeenCalledOnce();
+    expect(generate).not.toHaveBeenCalled();
     expect(evs(s, "chat.connection-required")).toEqual([]);
     await s.ok("voice.stop");
   });

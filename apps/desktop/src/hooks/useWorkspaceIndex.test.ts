@@ -34,6 +34,16 @@ describe("workspace index RPC integration", () => {
     s.index.dispose();
   });
 
+  it("keeps the freshest refresh even without a status event", async () => {
+    const s = setup();
+    const refresh = s.index.refresh();
+    await s.result(1, "idle", { files: 12 });
+    await refresh;
+    await s.result(0, "idle", { files: 1 });
+    expect(s.view.status?.files).toBe(12);
+    s.index.dispose();
+  });
+
   it("reindexes explicitly, blocks duplicate requests and keeps completion events ahead of a delayed reply", async () => {
     const s = setup();
     await s.result(0, "error", { message: "Index failed" });

@@ -4,6 +4,13 @@ import { EMPTY_TASKS, MAX_OUTPUT, canCancel, canStart, clipOutput, elapsedMs, fr
 const t = (o: any = {}) => ({ id: "a", title: "A", status: "running", createdAt: 1, startedAt: 10, todos: [], ...o });
 const withTask = (o: any = {}): TasksState => reduceTasks(EMPTY_TASKS, { type: "list", tasks: [t(o)] });
 
+it("marks an unavailable Tasks snapshot separately from an actual empty list", () => {
+  const failed = reduceTasks(EMPTY_TASKS, { type: "list", tasks: null });
+  expect(failed).toMatchObject({ loaded: true, available: true, listFailed: true, tasks: [] });
+  expect(reduceTasks(failed, { type: "list", tasks: [] })).toMatchObject({ loaded: true, available: true, listFailed: false, tasks: [] });
+  expect(reduceTasks(withTask(), { type: "list", tasks: null }).tasks).toHaveLength(1);
+});
+
 describe("normalize", () => {
   it("rejects payloads without an id and fills defaults", () => {
     expect(normalizeTask({ title: "x" })).toBeNull();

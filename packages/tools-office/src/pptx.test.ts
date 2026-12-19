@@ -44,6 +44,14 @@ describe("CX17 PowerPoint chart validation", () => {
     expect(fake.chart).not.toHaveBeenCalled();
     expect(fake.write).not.toHaveBeenCalled();
   });
+  it("renders a chart on a continuation after a two-column slide", async () => {
+    const chart = { type: "line", labels, series: [series([1, 2])] };
+    await createPptx.run(createPptx.schema.parse({ path: "fixture.pptx", slides: [
+      { title: "Columns", layout: "two-column", columns: [{ text: "Left" }, { text: "Right" }], chart },
+    ] }), { cwd: process.cwd() });
+    expect(fake.chart).toHaveBeenCalledExactlyOnceWith("line", chart.series.map(s => ({ ...s, labels })), expect.any(Object));
+    expect(fake.write).toHaveBeenCalledOnce();
+  });
   it("passes all signed, fractional and zero values through unchanged", async () => {
     const chart = { type: "line", labels, series: [series([0, -2.5]), { name: "Other", values: [1.25, 3] }] };
     await createPptx.run(createPptx.schema.parse(input(chart)), { cwd: process.cwd() });

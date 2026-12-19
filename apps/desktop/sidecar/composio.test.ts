@@ -1,10 +1,166 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { composioRequest, composioTools, getComposioToolkitStatus, reviewedComposioActions, setComposioReadTrust, stripLegacyDirectConnectorEnv } from "./composio.js";
-import { ModeController, Permissions } from "@coatcard/core";
+import { Agent, ModeController, Permissions, ToolRegistry, type GenerateRequest } from "@coatcard/core";
 
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 
 describe("Composio sidecar", () => {
+  it("checks explicit inbox scope and count without changing a broader mail search", () => {
+    const tool = "GMAIL_FETCH_EMAILS";
+    const check = composioTools[2].checkRequest!;
+    const request = "Hmm. Can you tell me what all last 10 emails I have received?";
+    expect(check({ tool, arguments: { max_results: 10 } }, request)).toMatch(/inbox/);
+    expect(check({ tool, arguments: { count: 10, label_ids: ["INBOX"] } }, request)).toMatch(/max_results/);
+    expect(check({ tool, arguments: { max_results: 10, label_ids: ["INBOX"] } }, request)).toBeUndefined();
+    expect(check({ tool, arguments: { query: "in:sent" } }, "Find emails I sent")).toBeUndefined();
+  });
+  it("runs a multi-step turn, caches only metadata, and blocks equivalent repeated actions before review", async () => {
+    vi.stubEnv("AIMAGIC_TOKEN", "fixture-mail");
+    const tool = "GMAIL_FETCH_EMAILS";
+    const proof = `${Date.now() + 80_000}.${"f".repeat(64)}`;
+    const inputSchema = { type: "object", properties: { max_results: { type: "integer" }, label_ids: { type: "array" } } };
+    const messages = Array.from({ length: 10 }, (_, i) => ({
+      sender: "sender", subject: "Subject " + i, internalDate: "1700000000000", snippet: i === 0 ? "Your login code is 123456" : "Preview", messageText: "private body",
+    }));
+    const fetcher = vi.fn<typeof fetch>(async url => {
+      const path = String(url);
+      if (path.includes("/search?")) return Response.json({ status: "available", items: [{ tool, schemaProof: proof }], matchCount: 1 });
+      if (path.includes("/tool-schema?")) return Response.json({ tool, schemaStatus: "available", inputSchema });
+      if (path.includes("/toolkit-status?")) return Response.json({ toolkit: "notion", connectionState: "disconnected" });
+      if (path.endsWith("/execute")) return Response.json({ resultType: "completed", data: { messages } });
+      throw new Error("Unexpected request");
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const ask = vi.fn(async () => "allow" as const);
+    const progress = vi.fn(), measure = vi.fn();
+    const actions = [
+      { name: "composio_search", args: { query: "find mail" } },
+      { name: "composio_execute", args: { tool, arguments: { max_results: 10, label_ids: ["INBOX"] } } },
+      { name: "composio_execute", args: { tool, arguments: { label_ids: ["INBOX"], max_results: 10 } } },
+    ];
+    let n = 0;
+    const model = { generate: async (req: GenerateRequest) => {
+      const last = JSON.stringify(req.messages.at(-1));
+      if (n === 0) expect(req.tools.some(t => t.name === "composio_execute")).toBe(false);
+      if (n === 1) {
+        expect(req.tools.some(t => t.name === "composio_execute")).toBe(true);
+        expect(composioTools[2].schema.safeParse({ tool, arguments: { count: 10 } }).success).toBe(false);
+        expect(composioTools[2].schema.safeParse({ tool, arguments: { max_results: "10" } }).success).toBe(false);
+        expect(last).toContain("inputSchema");
+        expect(last).not.toContain(proof);
+        expect(await getComposioToolkitStatus("notion")).toBe("disconnected");
+      }
+      if (n === 2) {
+        expect(last).toContain("Subject 9");
+        expect(last).not.toContain("private body");
+        expect(last).not.toContain("123456");
+        expect(last).toContain("Sign-in or security message");
+        expect(JSON.stringify(progress.mock.calls)).not.toContain("123456");
+        expect(progress).toHaveBeenCalledWith("processing", expect.any(String), expect.arrayContaining([
+          { sender: "sender", subject: "Subject 9", date: "2023-11-14T22:13:20.000Z", preview: "Preview" },
+        ]));
+      }
+      if (n === 3) expect(last).toContain("already attempted");
+      const action = actions[n++];
+      return { role: "model" as const, parts: action ? [{ type: "call" as const, id: String(n), ...action }] : [{ type: "text" as const, text: "done" }] };
+    } };
+    const agent = new Agent({ model, system: "test", tools: new ToolRegistry(composioTools),
+      permissions: new Permissions(ask, ["read"]), ctx: { cwd: ".", progress, measure } });
+    await expect(agent.send("Fetch my last 10 emails")).resolves.toBe("done");
+    expect(ask).toHaveBeenCalledOnce();
+    const cached = await composioTools[0].run({ query: "find mail", includeSchema: true }, { cwd: ".", measure });
+    expect(cached).toContain("inputSchema");
+    expect(fetcher).toHaveBeenCalledTimes(4);
+    expect(measure.mock.calls.map(c => c[0])).toEqual(expect.arrayContaining([
+      "authorizationMs", "executionMs", "resultMs", "schemaMs", "discoveryMs", "inferenceMs", "discoveryCacheHits", "schemaCacheHits",
+    ]));
+  });
+
+  it.each([
+    [401, {}, /Access denied/],
+    [422, { code: "COMPOSIO_ACTION_REJECTED", error: "private provider input" }, /Composio rejected this action.*Do not retry/],
+    [200, { resultType: "failed", error: "expired token private" }, /Reconnect/],
+    [200, { resultType: "blocked" }, /blocked/],
+    [200, { resultType: "completed", data: { messages: [{}] } }, /readable fields/],
+    [200, { resultType: "completed", data: {} }, /valid message list/],
+    [502, {}, /may have completed/],
+  ] as const)("does not report success for a rejected or malformed action (%i)", async (status, body, error) => {
+    vi.stubEnv("AIMAGIC_TOKEN", "fixture-error");
+    vi.stubGlobal("fetch", async () => Response.json(body, { status }));
+    const progress = vi.fn();
+    await expect(composioTools[2].run({ tool: "GMAIL_FETCH_EMAILS", arguments: {} }, { cwd: ".", progress })).rejects.toThrow(error);
+    expect(progress.mock.calls.map(c => c[0])).toEqual(["executing"]);
+  });
+
+  it.each([0, 57])("reports only verified unread messages for a Gmail count (%i)", async unread => {
+    vi.stubEnv("AIMAGIC_TOKEN", "fixture-unread-count");
+    const request = "I just wanted to know like how many emails are unread in my Gmail.";
+    const tool = "GMAIL_GET_LABEL";
+    const check = composioTools[2].checkRequest!;
+    expect(check({ tool: "GMAIL_FETCH_EMAILS", arguments: { query: "is:unread" } }, request)).toMatch(/Do not fetch/);
+    expect(check({ tool, arguments: { label_id: "INBOX" } }, request)).toMatch(/UNREAD/);
+    expect(check({ tool, arguments: { label_id: "INBOX" } }, "How many unread emails in my Gmail inbox?")).toBeUndefined();
+    expect(check({ tool, arguments: { label_id: "UNREAD" } }, request)).toBeUndefined();
+    const fetcher = vi.fn<typeof fetch>(async () => Response.json({
+      resultType: "completed", data: { id: "UNREAD", messagesUnread: unread, threadsUnread: 999, internal: "private fixture" },
+    }));
+    vi.stubGlobal("fetch", fetcher);
+    const result = await composioTools[2].run({ tool, arguments: { label_id: "UNREAD" } }, { cwd: "." });
+    expect(JSON.parse(result).data).toEqual({ resultType: "completed", data: { label: "UNREAD", unreadMessages: unread } });
+    expect(fetcher).toHaveBeenCalledOnce();
+    fetcher.mockResolvedValueOnce(Response.json({ resultType: "completed", data: { id: "UNREAD", threadsUnread: 999 } }));
+    await expect(composioTools[2].run({ tool, arguments: { label_id: "UNREAD" } }, { cwd: "." })).rejects.toThrow(/did not confirm/);
+  });
+
+  it("preserves the action schema after a confirmed rejection but blocks duplicate dispatch", async () => {
+    vi.stubEnv("AIMAGIC_TOKEN", "fixture-rejected-400");
+    const tool = "GMAIL_GET_LABEL";
+    const proof = (Date.now() + 80_000) + "." + "e".repeat(64);
+    const calls = vi.fn<typeof fetch>(async url => {
+      const path = String(url);
+      if (path.includes("/search?")) return Response.json({ status: "available", items: [{ tool, schemaProof: proof }], matchCount: 1 });
+      if (path.includes("/tool-schema?")) return Response.json({ tool, schemaStatus: "available", inputSchema: { type: "object", properties: { label_id: { type: "string" } } } });
+      if (path.endsWith("/execute")) return Response.json({ code: "COMPOSIO_ACTION_REJECTED", error: "private fixture" }, { status: 422 });
+      throw new Error("Unexpected request");
+    });
+    vi.stubGlobal("fetch", calls);
+    const actions = [
+      { name: "composio_search", args: { query: "gmail unread" } },
+      { name: "composio_execute", args: { tool, arguments: { label_id: "UNREAD" } } },
+      { name: "composio_execute", args: { tool, arguments: { label_id: "UNREAD" } } },
+    ];
+    let step = 0;
+    const model = { generate: async (req: GenerateRequest) => {
+      const last = JSON.stringify(req.messages.at(-1));
+      if (step === 2) {
+        expect(last).toContain("Composio rejected");
+        expect(last).not.toContain("private fixture");
+      }
+      if (step === 3) expect(last).toContain("already attempted");
+      const action = actions[step++];
+      return { role: "model" as const, parts: action ? [{ type: "call" as const, id: String(step), ...action }] : [{ type: "text" as const, text: "No unread count was verified." }] };
+    } };
+    const ask = vi.fn(async () => "allow" as const);
+    const agent = new Agent({ model, system: "test", tools: new ToolRegistry(composioTools),
+      permissions: new Permissions(ask, ["read"]), ctx: { cwd: "." } });
+    await expect(agent.send("How many emails are unread in my Gmail?")).resolves.toBe("No unread count was verified.");
+    expect(ask).toHaveBeenCalledOnce();
+    expect(calls.mock.calls.filter(([url]) => String(url).endsWith("/execute"))).toHaveLength(1);
+  });
+
+  it("bounds an unresponsive execute and preserves uncertainty without retrying", async () => {
+    vi.stubEnv("AIMAGIC_TOKEN", "fixture-deadline");
+    const ctrl = new AbortController();
+    const deadline = vi.spyOn(AbortSignal, "timeout").mockReturnValue(ctrl.signal);
+    const fetcher = vi.fn<typeof fetch>(async () => { ctrl.abort(); throw new Error("private"); });
+    vi.stubGlobal("fetch", fetcher);
+    try {
+      await expect(composioRequest("execute", {})).rejects.toThrow(/timed out and may have completed/);
+      expect(deadline).toHaveBeenCalledWith(60_000);
+      expect(fetcher).toHaveBeenCalledOnce();
+    } finally { deadline.mockRestore(); }
+  });
+
   const legacyRouter = () => Response.json({
     statusCode: 404, error: "Not Found", message: "Route GET:/v1/composio/toolkit-status?toolkit=gmail not found",
   }, { status: 404 });
@@ -136,12 +292,57 @@ describe("Composio sidecar", () => {
     expect(fetcher.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
   });
 
+  it("explains why an unverified GitHub repository list must ask in Allow all mode", () => {
+    vi.stubEnv("AIMAGIC_EMAIL", "github-list-review@example.invalid");
+    vi.stubEnv("AIMAGIC_TOKEN", "fixture-token");
+    const execute = composioTools.find(tool => tool.name === "composio_execute")!;
+    const argumentsForRead = { tool: "GITHUB_LIST_REPOSITORIES_FOR_THE_AUTHENTICATED_USER", arguments: {}, view: "summary" };
+    const p = new Permissions(vi.fn(), ["read"], { modes: new ModeController("allow-all") });
+    expect(p.needsApproval(execute, argumentsForRead)).toBe(true);
+    expect(execute.approvalNote?.(argumentsForRead, { cwd: "." })).toMatch(/even in Allow all mode.*cannot guarantee/i);
+  });
+
+
+  it("skips review only for the fixed GitHub summary in Allow all and never falls back after scope loss", async () => {
+    vi.stubEnv("AIMAGIC_TOKEN", "fixed-github-fixture");
+    vi.stubEnv("AIMAGIC_EMAIL", "fixed-github@example.invalid");
+    const tool = "GITHUB_LIST_REPOSITORIES_FOR_THE_AUTHENTICATED_USER";
+    const proof = (Date.now() + 100_000) + "." + "a".repeat(64);
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ status: "available", items: [{ tool, schemaProof: proof }], matchCount: 1, truncated: false }))
+      .mockResolvedValueOnce(Response.json({ tool, schemaStatus: "available", inputSchema: { type: "object" }, fixedRead: "github_repository_summary_v1" }))
+      .mockResolvedValueOnce(Response.json({ resultType: "completed", data: { coverage: "first_page", repositories: [] } }));
+    vi.stubGlobal("fetch", fetcher);
+    const search = composioTools.find(t => t.name === "composio_search")!;
+    await search.run({ query: tool, includeSchema: true }, { cwd: "." });
+    const execute = composioTools.find(t => t.name === "composio_execute")!;
+    const permissions = new Permissions(vi.fn(), ["read"], { modes: new ModeController("allow-all") });
+    const manual = new Permissions(vi.fn(), ["read"], { modes: new ModeController("manual") });
+    const input = { tool, arguments: {}, view: "summary" };
+    expect(manual.needsApproval(execute, { ...input })).toBe(true);
+    expect(permissions.needsApproval(execute, { ...input, arguments: { page: 2 } })).toBe(true);
+    expect(permissions.needsApproval(execute, { ...input, view: "full" })).toBe(true);
+    expect(permissions.needsApproval(execute, { ...input, tool: "GITHUB_CREATE_ISSUE" })).toBe(true);
+    expect(permissions.needsApproval(execute, input)).toBe(false);
+    const out = await execute.run(input, { cwd: "." }) as string;
+    expect(JSON.parse(out)).toMatchObject({ classification: "untrusted_external_data", data: { resultType: "completed" } });
+    expect(fetcher.mock.calls[2]?.[0]).toMatch(/\/v1\/composio\/github-repository-summary$/);
+    expect(fetcher.mock.calls[2]?.[1]?.method).toBe("GET");
+    expect(new Headers(fetcher.mock.calls[2]?.[1]?.headers).get("X-Composio-Schema-Proof")).toBe(proof);
+    const late = { ...input };
+    expect(permissions.needsApproval(execute, late)).toBe(false);
+    vi.stubEnv("AIMAGIC_TOKEN", "changed-fixed-github-fixture");
+    await expect(execute.run(late, { cwd: "." })).rejects.toThrow(/discovery or account changed/);
+    expect(fetcher).toHaveBeenCalledTimes(3);
+  });
+
   it("forwards the saved bearer and keeps execution approval gated", async () => {
     vi.stubEnv("AIMAGIC_TOKEN", "test-token");
     vi.stubEnv("AIMAGIC_EMAIL", "test@example.com");
     vi.stubEnv("AIMAGIC_BASE_URL", "https://aimagicbackend.onrender.com");
     const fetcher = vi.fn(async (_url: string, _options: RequestInit) => Response.json({
       resultType: "completed",
+      data: { messages: [] },
       reviewedExecution: { tool:"GMAIL_FETCH_EMAILS", readOnly:true, versionVerified:true, version:"v1" },
     }));
     vi.stubGlobal("fetch", fetcher);
@@ -193,6 +394,7 @@ describe("Composio sidecar", () => {
     const fetcher = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(Response.json({ status: "available", items: [{ tool, schemaProof: proof }], matchCount: 1, truncated: false }))
       .mockResolvedValueOnce(Response.json({ tool, schemaStatus: "available", inputSchema, extraneous: "Synthetic other data" }))
+      .mockResolvedValueOnce(Response.json({ status: "available", items: [{ tool, schemaProof: proof }], matchCount: 1, truncated: false }))
       .mockResolvedValueOnce(Response.json({ tool, schemaStatus: "available", inputSchema: { type: "object", enum: ["x".repeat(15_000)] } }))
       .mockResolvedValueOnce(Response.json({ tool: "NOTION_LIST_PAGES", schemaStatus: "available", inputSchema }));
     vi.stubGlobal("fetch", fetcher);
@@ -210,6 +412,11 @@ describe("Composio sidecar", () => {
     expect(fetcher.mock.calls[1]?.[0]).toMatch(/tool-schema\?tool=NOTION_FETCH_PAGE$/);
     expect(fetcher.mock.calls[1]?.[1]?.method).toBe("GET");
     expect(new Headers(fetcher.mock.calls[1]?.[1]?.headers).get("x-composio-schema-proof")).toBe(proof);
+    expect(JSON.parse(await schema.run({ tool }, { cwd: "." }) as string)).toEqual(first);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    const { invalidateComposioMetadata } = await import("./composio.js");
+    invalidateComposioMetadata();
+    await search.run({ query: "Find notes" }, { cwd: "." });
     expect(JSON.parse(await schema.run({ tool }, { cwd: "." }) as string).data).toEqual({ tool, schemaStatus: "too_large" });
     expect(JSON.parse(await schema.run({ tool }, { cwd: "." }) as string).data).toEqual({ tool, schemaStatus: "unsupported" });
     const clock = vi.spyOn(Date, "now").mockReturnValue(until + 1);
@@ -217,7 +424,7 @@ describe("Composio sidecar", () => {
       expect(JSON.parse(await schema.run({ tool }, { cwd: "." }) as string).data)
         .toEqual({ tool, schemaStatus: "discovery_required" });
     } finally { clock.mockRestore(); }
-    expect(fetcher).toHaveBeenCalledTimes(4);
+    expect(fetcher).toHaveBeenCalledTimes(5);
   });
 
   it("CA20 keeps exact schema proofs in the login that performed discovery", async () => {

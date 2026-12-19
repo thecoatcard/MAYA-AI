@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import { mkdtemp, rmdir, unlink } from "node:fs/promises";
+import { mkdtemp, readFile, rmdir, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PDFPage } from "pdf-lib";
-import { createPdf } from "./pdf.js";
+import { PDFDocument, PDFPage } from "pdf-lib";
+import { createPdf, mergePdf } from "./pdf.js";
 import { readDocument } from "./read.js";
 
 async function fixture(run: (cwd: string) => Promise<void>) {
@@ -16,6 +16,20 @@ async function fixture(run: (cwd: string) => Promise<void>) {
 }
 
 describe("PDF code panels and list presentation", () => {
+  it("never overwrites an input when a PDF merge reuses its output filename", () => fixture(async cwd => {
+    const path = "guide.pdf";
+    const merged = join(cwd, "merged.pdf");
+    await createPdf.run(createPdf.schema.parse({ path, blocks: [{ type: "paragraph", text: "Original" }] }), { cwd });
+    const before = await readFile(join(cwd, path));
+    await expect(mergePdf.run({ paths: [path, path], out: path }, { cwd })).rejects.toThrow(/already exists/);
+    expect(await readFile(join(cwd, path))).toEqual(before);
+    try {
+      await mergePdf.run({ paths: [path, path], out: "merged.pdf" }, { cwd });
+      expect((await PDFDocument.load(await readFile(merged))).getPageCount()).toBe(2);
+      await expect(mergePdf.run({ paths: [path], out: "merged.pdf" }, { cwd })).rejects.toThrow(/already exists/);
+    } finally { await unlink(merged).catch((e: NodeJS.ErrnoException) => { if (e.code !== "ENOENT") throw e; }); }
+  }));
+
   it("renders only one opening title and one number per item without removing real numbered text", () => fixture(async cwd => {
     const path = "guide.pdf";
     await createPdf.run(createPdf.schema.parse({ path, title: "Java 21 Cheat Sheet", blocks: [
@@ -31,6 +45,13 @@ describe("PDF code panels and list presentation", () => {
     expect(text.match(/\b1\./g)).toHaveLength(1);
     expect(text.match(/\b2\./g)).toHaveLength(1);
     expect(text).toContain("2024. Keep this date as text");
+  }));
+
+  it("rejects a table row too tall to fit rather than writing a clipped PDF", () => fixture(async cwd => {
+    const path = "guide.pdf";
+    const args = createPdf.schema.parse({ path, blocks: [{ type: "table", rows: [["Heading"], ["long text ".repeat(1200)]] }] });
+    await expect(createPdf.run(args, { cwd })).rejects.toThrow(/table row is too tall.*No PDF was written/);
+    await expect(readFile(join(cwd, path))).rejects.toMatchObject({ code: "ENOENT" });
   }));
 
   it("paints one code background before any glyphs on each page, keeping all baselines inside", () => fixture(async cwd => {

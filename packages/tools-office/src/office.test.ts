@@ -3,6 +3,8 @@ import { mkdtemp, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { officeTools } from "./index.js";
+import ExcelJS from "exceljs";
+import { measureXlsxColumns } from "./xlsx.js";
 
 const tool = (n: string) => officeTools.find((t) => t.name === n)!;
 const call = (n: string, a: unknown, cwd: string) => tool(n).run(tool(n).schema.parse(a), { cwd });
@@ -32,6 +34,23 @@ describe("office tools", () => {
     const m = await call("read_document", { path: "m.pdf" }, d);
     expect(m).toContain("second pdf");
     expect(m).toContain("Alpha");
+  });
+  it("writes explicit literal text starting with equals without changing formula cells", async () => {
+    const d = await mkdtemp(join(tmpdir(), "office-literal-"));
+    await call("create_xlsx", { path: "literal.xlsx", sheets: [{ name: "S", rows: [[{ text: "=example" }, "=1+1", 3]] }] }, d);
+    const book = new ExcelJS.Workbook();
+    await book.xlsx.readFile(join(d, "literal.xlsx"));
+    const sheet = book.getWorksheet("S")!;
+    expect(sheet.getCell("A1").value).toBe("=example");
+    expect(sheet.getCell("A1").formula).toBeUndefined();
+    expect(sheet.getCell("B1").formula).toBe("1+1");
+    expect(sheet.getCell("C1").value).toBe(3);
+  });
+  it("measures wide and tall worksheets without spreading rows into arguments", () => {
+    const rows = new Array<(string | number | null)[]>(180_000).fill(["x"]);
+    rows[179_999] = ["left", "a substantially longer cell", null];
+    expect(measureXlsxColumns(rows)).toEqual([4, 27, 0]);
+    expect(measureXlsxColumns([["a\nlonger"], ["abc"]])).toEqual([6]);
   });
   it("rejects path escape", async () => {
     const d = await mkdtemp(join(tmpdir(), "office-"));

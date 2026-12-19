@@ -12,7 +12,7 @@ import { InspectorEmpty } from "./InspectorParts.js";
 
 type Preview =
   | { kind: "text"; text: string; truncated?: boolean; size?: number }
-  | { kind: "image"; dataUrl: string; mime?: string; size?: number }
+  | { kind: "image"; count?:number; dataUrl: string; mime?: string; size?: number }
   | { kind: "unsupported"; message?: string; reason?: string };
 
 const baseName = (p: string) => p.slice(Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\")) + 1);
@@ -23,6 +23,7 @@ function FilePreview({ path, explicit }: { path: string; explicit: boolean }) {
   const [preview, setPreview] = useState<Preview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [openError, setOpenError] = useState(false);
+  const [index,setIndex]=useState(1);
   const [retry, setRetry] = useState(0);
   const alive = useRef(false);
   const canOpen = typeof window !== "undefined" && !!window.coatcard?.openPath;
@@ -31,12 +32,12 @@ function FilePreview({ path, explicit }: { path: string; explicit: boolean }) {
   useEffect(() => {
     let current = true;
     setError(null);
-    tp.request<Preview>("artifacts.preview", { path }).then(
+    tp.request<Preview>("artifacts.preview", { path,index }).then(
       (result) => { if (current) setPreview(result); },
       (e) => { if (current) setError(String(e?.message ?? e)); },
     );
     return () => { current = false; };
-  }, [tp, path, retry]);
+  }, [tp, path, retry,index]);
 
   const open = async () => {
     const scope = artifactScope();
@@ -62,6 +63,11 @@ function FilePreview({ path, explicit }: { path: string; explicit: boolean }) {
       <h3 title={path}><FileIcon size={16} />{name}</h3>
       {name !== path && <p className="inspector-file-path" title={path}>{path}</p>}
       <p className="pn-dim">{[type, preview && "size" in preview && typeof preview.size === "number" ? formatSize(preview.size) : null].filter(Boolean).join(" · ")}</p>
+      {preview?.kind==="image" && preview.count && <div className="inspector-actions">
+        <button className="btn small" disabled={index<=1} onClick={()=>setIndex(n=>n-1)}>Previous</button>
+        <span aria-live="polite">{path.toLowerCase().endsWith(".pptx")?"Slide layout":"Page"} {index} / {preview.count}</span>
+        <button className="btn small" disabled={index>=preview.count} onClick={()=>setIndex(n=>n+1)}>Next</button>
+      </div>}
     </header>
     <div className="pv-body" data-autofocus tabIndex={-1}>
       {openError && <p className="q-error" role="alert">Could not open this file in its own app.</p>}

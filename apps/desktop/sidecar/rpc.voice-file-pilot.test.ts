@@ -9,6 +9,9 @@ import { Rpc } from "./rpc.js";
 import { voiceFilePilotEnabled } from "./voice-file-pilot.js";
 import { Workspace } from "./workspace.js";
 
+// These RPC fixtures do real Windows I/O, including journal flushes.
+const waitForFilePilot = (assertion: () => void) => vi.waitFor(assertion, { timeout: 10_000 });
+
 const clean: Array<() => Promise<unknown>> = [];
 afterEach(async () => { for (const fn of clean.splice(0).reverse()) await fn(); });
 
@@ -54,7 +57,7 @@ async function setup(flags: NodeJS.ProcessEnv = { COATCARD_NATIVE_DESKTOP: "1", 
   };
   const of = (name: string) => events.filter((event) => event.name === name).map((event) => event.data);
   const request = async (count = 1) => {
-    await vi.waitFor(() => expect(of("permission.request")).toHaveLength(count));
+    await waitForFilePilot(() => expect(of("permission.request")).toHaveLength(count));
     return of("permission.request")[count - 1];
   };
   const edit = (id = "edit", index = 0) => {
@@ -80,7 +83,7 @@ describe("desktop Voice file pilot", () => {
       { id: "legacy", name: "legacy_write", args: {} },
       { id: "read", name: "read_file", args: { path: "note.txt" } },
     ]);
-    await vi.waitFor(() => expect(s.responses).toMatchObject([{ index: 0, result: [
+    await waitForFilePilot(() => expect(s.responses).toMatchObject([{ index: 0, result: [
       { id: "legacy", isError: true }, { id: "read", output: "before\n" },
     ] }]));
     expect(s.legacyRun).not.toHaveBeenCalled();
@@ -93,7 +96,7 @@ describe("desktop Voice file pilot", () => {
     expect(await readFile(s.file, "utf8")).toBe("before\n");
 
     await s.ok("permission.reply", { id: card.id, decision: "allow" });
-    await vi.waitFor(() => expect(s.responses[1]?.result[0]).toMatchObject({ id: "edit", output: expect.stringContaining("Edited note.txt") }));
+    await waitForFilePilot(() => expect(s.responses[1]?.result[0]).toMatchObject({ id: "edit", output: expect.stringContaining("Edited note.txt") }));
     expect(await readFile(s.file, "utf8")).toBe("after\n");
     expect((await s.call("permission.reply", { id: card.id, decision: "allow" })).error).toBeTruthy();
     const receipt = s.of("chat.filePilot.receipt")[0];
@@ -114,13 +117,13 @@ describe("desktop Voice file pilot", () => {
     expect((await s.call("permission.reply", { id: old.id, decision: "allow" })).error).toBeTruthy();
     expect(await readFile(s.file, "utf8")).toBe("before\n");
     expect(s.responses).toEqual([]);
-    await vi.waitFor(() => expect(s.of("voice.reconnect")).toHaveLength(1));
+    await waitForFilePilot(() => expect(s.of("voice.reconnect")).toHaveLength(1));
 
     s.edit("same-provider-id", 1);
     const fresh = await s.request(2);
     expect(fresh.id).not.toBe(old.id);
     await s.ok("permission.reply", { id: fresh.id, decision: "allow" });
-    await vi.waitFor(() => expect(s.responses).toMatchObject([{ index: 1, result: [{ id: "same-provider-id", output: expect.stringContaining("Edited") }] }]));
+    await waitForFilePilot(() => expect(s.responses).toMatchObject([{ index: 1, result: [{ id: "same-provider-id", output: expect.stringContaining("Edited") }] }]));
     expect(await readFile(s.file, "utf8")).toBe("after\n");
   });
 
@@ -143,7 +146,7 @@ describe("desktop Voice file pilot", () => {
     expect(s.of("permission.cancel")).toEqual([{ id: card.id }]);
     await s.ok("mode.set", { mode: "manual" });
     expect((await s.call("permission.reply", { id: card.id, decision: "allow" })).error).toBeTruthy();
-    await vi.waitFor(() => expect(s.responses[0]?.result[0]).toMatchObject({ id: "edit", isError: true }));
+    await waitForFilePilot(() => expect(s.responses[0]?.result[0]).toMatchObject({ id: "edit", isError: true }));
     expect(await readFile(s.file, "utf8")).toBe("before\n");
     expect(s.of("chat.filePilot.receipt")).toEqual([]);
   });
@@ -162,7 +165,11 @@ describe("desktop Voice file pilot", () => {
     s.edit("durable-voice-fixture");
     const card = await s.request();
     await s.ok("permission.reply", { id: card.id, decision: "allow" });
-    await vi.waitFor(() => expect(s.responses[0]?.result[0]).toMatchObject({ id: "durable-voice-fixture" }));
+    // The terminal result follows durable journal flushes and real Windows filesystem I/O.
+    // Wait for the response, rather than using Vitest's one-second polling budget.
+    await waitForFilePilot(() => expect(s.responses).toMatchObject([
+      { index: 0, result: [{ id: "durable-voice-fixture", output: expect.stringContaining("Edited note.txt") }] },
+    ]));
     expect(await readFile(s.file, "utf8")).toBe("after\n");
     const status = await s.ok("chat.filePilot.recovery");
     expect(status).toMatchObject({ enabled: true, blocked: false, attempts: [{ surface: "voice", operation: "edit", status: "applied" }] });

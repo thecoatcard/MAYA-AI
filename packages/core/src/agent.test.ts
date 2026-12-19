@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
-import { Agent, Permissions, ToolRegistry, type Message, type ModelProvider, type Tool } from "./index.js";
+import { Agent, ModeController, Permissions, ToolRegistry, type Message, type ModelProvider, type Tool } from "./index.js";
 
 const echo: Tool = { name: "echo", description: "", risk: "write", schema: z.object({ s: z.string() }), run: async ({ s }) => `got ${s}` };
 
@@ -18,9 +18,138 @@ const mk = (allow: boolean) =>
   new Agent({ model: fake(), tools: new ToolRegistry([echo]), permissions: new Permissions(async () => (allow ? "allow" : "deny")), system: "", ctx: { cwd: "." } });
 
 describe("agent loop", () => {
+  it("applies host tool scope before review", async () => {
+    const run = vi.fn(echo.run);
+    const ask = vi.fn(async () => "allow" as const);
+    const agent = new Agent({ model: fake(), tools: new ToolRegistry([{ ...echo, run }]),
+      permissions: new Permissions(ask), system: "", ctx: { cwd: "." } });
+    expect(await agent.send("request", { validateTool: name => name === "echo" ? "Outside this task." : undefined })).toBe("done:Outside this task.");
+    expect(ask).not.toHaveBeenCalled();
+    expect(run).not.toHaveBeenCalled();
+  });
+
   it("runs a permitted tool and finishes", async () => expect(await mk(true).send("x")).toBe("done:got hi"));
   it("reports denial to the model", async () => expect(await mk(false).send("x")).toBe("done:User denied this action."));
 
+});
+
+describe("authorized checklist execution", () => {
+  const call = (id: string, name: string, args: unknown): Message => ({ role: "model", parts: [{ type: "call", id, name, args }] });
+  const words = (text: string): Message => ({ role: "model", parts: [{ type: "text", text }] });
+  const items = (length: number, done = 0) => Array.from({ length }, (_, i) => ({
+    content: "Step " + (i + 1), status: i < done ? "completed" as const : "pending" as const,
+  }));
+
+  it("executes ten steps in one request, ignores premature replies, and reports completion once", async () => {
+    const run = vi.fn(echo.run);
+    const speech = vi.fn();
+    const completed = vi.fn();
+    const progress = vi.fn();
+    const turns = [call("start", "todo_write", { todos: items(10) })];
+    for (let i = 1; i <= 10; i++) {
+      turns.push(call("work-" + i, "echo", { s: String(i) }), call("check-" + i, "todo_write", { todos: items(10, i) }),
+        words(i < 10 ? "Ready for the next step whenever you are." : "The update is done."));
+    }
+    const seen: string[] = [];
+    const agent = new Agent({
+      model: { async generate(req) { seen.push(req.system); return turns.shift()!; } },
+      tools: new ToolRegistry([{ ...echo, run }]),
+      permissions: new Permissions(async () => "allow"), system: "", ctx: { cwd: ".", progress }, onText: speech,
+    });
+    expect(await agent.send("Implement the ten-step plan", { finishChecklist: "new", onChecklistComplete: completed })).toContain("10 of 10");
+    expect(completed).toHaveBeenCalledExactlyOnceWith(10);
+    expect(run.mock.calls.map(([args]) => args.s)).toEqual(Array.from({ length: 10 }, (_, i) => String(i + 1)));
+    expect(speech).toHaveBeenCalledOnce();
+    expect(progress.mock.calls.filter(call => call[0] === "continuing-checklist")).toHaveLength(9);
+    expect(seen.some(system => system.includes("Host checkpoint: 9 of 10"))).toBe(true);
+    expect(agent.history.flatMap(m => m.parts).some(p => p.type === "text" && p.text.startsWith("Ready for"))).toBe(false);
+  });
+
+  it("does not continue after a denied effect or accept a shortened checklist as completion", async () => {
+    const run = vi.fn(echo.run);
+    const paused = vi.fn();
+    const turns = [call("todo", "todo_write", { todos: items(3) }), call("try", "echo", { s: "write" }),
+      call("invalid", "todo_write", { todos: items(1, 1) }), words("All done.")];
+    const generate = vi.fn(async () => turns.shift()!);
+    const agent = new Agent({ model: { generate }, tools: new ToolRegistry([{ ...echo, run }]),
+      permissions: new Permissions(async () => "deny"), system: "", ctx: { cwd: "." } });
+    expect(await agent.send("Start the plan", { finishChecklist: "new", onChecklistPaused: paused })).toContain("0 of 3");
+    expect(agent.todos).toHaveLength(3);
+    expect(run).not.toHaveBeenCalled();
+    expect(paused).toHaveBeenCalledOnce();
+    expect(generate).toHaveBeenCalledTimes(4);
+  });
+
+  it("pauses when the model repeatedly stops without further work, leaving pending steps", async () => {
+    const pauses = vi.fn();
+    const turns = [call("todo", "todo_write", { todos: items(2) }), words("Ready whenever you are."), words("Ready whenever you are.")];
+    const generate = vi.fn(async () => turns.shift()!);
+    const agent = new Agent({ model: { generate }, tools: new ToolRegistry([]),
+      permissions: new Permissions(async () => "deny"), system: "", ctx: { cwd: "." } });
+    expect(await agent.send("Start now", { finishChecklist: "new", onChecklistPaused: pauses })).toContain("0 of 2");
+    expect(pauses).toHaveBeenCalledOnce();
+    expect(generate).toHaveBeenCalledTimes(3);
+  });
+
+  it("honors Stop at a continuation boundary without starting another step", async () => {
+    const run = vi.fn(echo.run);
+    const complete = vi.fn();
+    const turns = [call("todo", "todo_write", { todos: items(2) }), call("first", "echo", { s: "1" }),
+      call("updated", "todo_write", { todos: items(2, 1) }), words("Ready for the next step."),
+      call("second", "echo", { s: "2" })];
+    const generate = vi.fn(async () => turns.shift()!);
+    const agent = new Agent({ model: { generate }, tools: new ToolRegistry([{ ...echo, run }]),
+      permissions: new Permissions(async () => "allow"), system: "", ctx: { cwd: ".", progress: phase => {
+        if (phase === "continuing-checklist") agent.abort();
+      } } });
+    await expect(agent.send("Start the plan", { finishChecklist: "new", onChecklistComplete: complete })).rejects.toThrow();
+    expect(run).toHaveBeenCalledOnce();
+    expect(complete).not.toHaveBeenCalled();
+    expect(agent.todos.map(t => t.status)).toEqual(["completed", "pending"]);
+  });
+
+  it("waits for plan-mode approval before continuing the saved checklist", async () => {
+    const run = vi.fn(echo.run);
+    const modes = new ModeController("plan");
+    let decide!: () => void;
+    const review = vi.fn(() => new Promise<void>(r => { decide = r; }));
+    const turns = [
+      call("plan", "todo_write", { todos: items(2) }),
+      call("approval", "exit_plan_mode", {}),
+      words("The plan is ready."),
+      call("first", "echo", { s: "1" }),
+      call("progress", "todo_write", { todos: items(2, 1) }),
+      words("Ready for step 2."),
+      call("second", "echo", { s: "2" }),
+      call("finish", "todo_write", { todos: items(2, 2) }),
+      words("All changes are finished."),
+    ];
+    const agent = new Agent({
+      model: { async generate() { return turns.shift()!; } },
+      tools: new ToolRegistry([{ ...echo, run }, { name: "exit_plan_mode", description: "Mock plan approval",
+        schema: z.object({}), risk: "read", async run() {
+          await review();
+          modes.set("manual", "plan-approved");
+          return "Approved";
+        } }]),
+      permissions: new Permissions(async () => "allow", ["read"], { modes }), system: "", ctx: { cwd: "." },
+    });
+    const result = agent.send("Plan and execute", { finishChecklist: "new" });
+    await vi.waitFor(() => expect(review).toHaveBeenCalledOnce());
+    expect(run).not.toHaveBeenCalled();
+    decide();
+    expect(await result).toContain("2 of 2");
+    expect(run).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not auto-run a plan-only request", async () => {
+    const turns = [call("todo", "todo_write", { todos: items(2) }), words("Here is the plan.")];
+    const generate = vi.fn(async () => turns.shift()!);
+    const agent = new Agent({ model: { generate }, tools: new ToolRegistry([]),
+      permissions: new Permissions(async () => "deny"), system: "", ctx: { cwd: "." } });
+    expect(await agent.send("Make a plan only")).toBe("Here is the plan.");
+    expect(generate).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe("agent streaming", () => {

@@ -1,0 +1,146 @@
+name: Maya Windows upgrade verification (no release)
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows-package-smoke:
+    if: github.repository == 'thecoatcard/MAYA-AI' && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa
+        with:
+          version: 9.15.9
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pnpm install --frozen-lockfile
+      - name: Verify offline smoke isolation and same-volume staging
+        run: pnpm exec vitest run apps/desktop/scripts/offline-smoke-env.test.ts apps/desktop/scripts/windows-stage-root.test.ts
+      - name: Build an offline-only 0.2.1 upgrade candidate
+        shell: pwsh
+        run: |
+          node -e "const f=require('node:fs');const p='apps/desktop/package.json';const j=JSON.parse(f.readFileSync(p));if(j.version!=='0.2.0')process.exit(1);j.version='0.2.1';f.writeFileSync(p,JSON.stringify(j,null,2));"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          pnpm --filter @coatcard/desktop package:win --review-installer
+      - name: Verify manifest and upgrade public 0.2.0 in a disposable profile
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+            throw 'Run only on a disposable GitHub-hosted Windows machine'
+          }
+          if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA) { throw 'Checkout does not match triggering commit' }
+          $prefix = Join-Path $env:RUNNER_TEMP ('coatcard-upgrade-' + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $prefix | Out-Null
+          $from = Join-Path $prefix 'Maya-AI-Setup-0.2.0-x64.exe'
+          $target = Join-Path $prefix 'installed'
+          Invoke-WebRequest 'https://github.com/thecoatcard/MAYA-AI/releases/download/v0.2.0/Maya-AI-Setup-0.2.0-x64.exe' -OutFile $from
+          $publishedHash = '53be52e3c400d404b488ceae1a8d8f4692ea881d5ae2d9066ed063e45874ccce'
+          if ((Get-FileHash -LiteralPath $from -Algorithm SHA256).Hash -ne $publishedHash) { throw 'Public 0.2.0 installer SHA-256 mismatch' }
+          $assets = Join-Path $env:GITHUB_WORKSPACE 'apps/desktop/release'
+          $installer = 'Maya-AI-Setup-0.2.1-x64.exe'
+          $to = Join-Path $assets $installer
+          if ((Get-AuthenticodeSignature -LiteralPath $from).Status -ne (Get-AuthenticodeSignature -LiteralPath $to).Status) {
+            throw 'Installer signature status differs from the published baseline'
+          }
+          $blockmap = Get-Item -LiteralPath ($to + '.blockmap')
+          if ($blockmap.Length -le 0) { throw 'Missing blockmap bytes' }
+          $manifest = Get-Content -LiteralPath (Join-Path $assets 'latest.yml') -Raw
+          $hex = (Get-FileHash -LiteralPath $to -Algorithm SHA512).Hash
+          $hash = [Convert]::ToBase64String([Convert]::FromHexString($hex))
+          $size = (Get-Item -LiteralPath $to).Length
+          if ($manifest -notmatch '(?m)^version:\s*0\.2\.1\s*$' -or
+              $manifest -notmatch "(?m)^path:\s*$([regex]::Escape($installer))\s*$" -or
+              $manifest -notmatch "(?m)^\s*sha512:\s*$([regex]::Escape($hash))\s*$" -or
+              $manifest -notmatch "(?m)^\s*size:\s*$size\s*$") {
+            throw 'Manifest must refer to the expected 0.2.1 installer, SHA-512 and byte count'
+          }
+          function Install-ReviewApp($file) {
+            $process = Start-Process -FilePath $file -ArgumentList @('/S', ('/D=' + $target)) -WindowStyle Hidden -Wait -PassThru
+            if ($process.ExitCode -ne 0) { throw "Installer exit $($process.ExitCode)" }
+          }
+          Install-ReviewApp $from
+          $exe = Join-Path $target 'Maya AI.exe'
+          function Get-InstalledAppVersion {
+            $env:COATCARD_QA_RESOURCES = Join-Path $target 'resources'
+            $version = @'
+          import { existsSync, readFileSync } from 'node:fs';
+          import { createRequire } from 'node:module';
+          import { join } from 'node:path';
+          const resources = process.env.COATCARD_QA_RESOURCES;
+          const packageJson = join(resources, 'app', 'package.json');
+          if (existsSync(packageJson)) {
+            console.log(JSON.parse(readFileSync(packageJson, 'utf8')).version);
+          } else {
+            const local = createRequire(join(process.cwd(), 'apps', 'desktop', 'package.json'));
+            const builder = createRequire(local.resolve('electron-builder'));
+            const lib = createRequire(builder.resolve('app-builder-lib'));
+            const asar = lib('@electron/asar');
+            console.log(JSON.parse(asar.extractFile(join(resources, 'app.asar'), 'package.json').toString('utf8')).version);
+          }
+          '@ | node --input-type=module -
+            if ($LASTEXITCODE -ne 0) { throw 'Could not read installed application package version' }
+            return [string]($version | Select-Object -Last 1)
+          }
+          $publishedVersion = Get-InstalledAppVersion
+          $publishedPeVersion = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
+          Write-Host "Pinned public v0.2.0 asset: app package version=$publishedVersion; PE resource version=$publishedPeVersion"
+          if ($publishedVersion -ne '0.2.0') { throw 'Public asset must install packaged application version 0.2.0' }
+          $env:COATCARD_QA_UPGRADE_ROOT = $prefix
+          $env:COATCARD_QA_UPGRADE_EXE = $exe
+          $profile = Join-Path $prefix 'profile'
+          $userData = Join-Path $profile 'userdata'
+          New-Item -ItemType Directory -Path $userData -Force | Out-Null
+          $marker = Join-Path $userData 'upgrade-profile-fixture.txt'
+          [System.IO.File]::WriteAllText($marker, 'isolated profile bytes survive upgrade')
+          $before = (Get-FileHash -LiteralPath $marker -Algorithm SHA256).Hash
+          @'
+          import { join } from 'node:path';
+          import { seedLegacyWorkspace } from './apps/desktop/scripts/legacy-upgrade-fixture.mjs';
+          seedLegacyWorkspace(join(process.env.COATCARD_QA_UPGRADE_ROOT, 'profile', 'workspace'));
+          '@ | node --input-type=module -
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Install-ReviewApp $to
+          $upgradedVersion = Get-InstalledAppVersion
+          $upgradedPeVersion = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
+          Write-Host "Upgraded app package version=$upgradedVersion; PE resource version=$upgradedPeVersion"
+          if ($upgradedVersion -ne '0.2.1') { throw 'Expected packaged application version 0.2.1' }
+          @'
+          import { mkdirSync } from 'node:fs';
+          import { join, dirname } from 'node:path';
+          import { spawnSync } from 'node:child_process';
+          import { offlineSmokeEnv } from './apps/desktop/scripts/offline-smoke-env.mjs';
+          import { UPGRADE_SMOKE_OK } from './apps/desktop/electron/productSmoke.mjs';
+          const { COATCARD_QA_UPGRADE_ROOT: root, COATCARD_QA_UPGRADE_EXE: exe } = process.env;
+          const profile = join(root, 'profile');
+          const dirs = { profile, workspace: join(profile, 'workspace'), appData: join(profile, 'roaming'), localAppData: join(profile, 'local'), temp: join(profile, 'tmp'), userData: join(profile, 'userdata') };
+          for (const dir of Object.values(dirs)) mkdirSync(dir, { recursive: true });
+          const check = spawnSync(exe, ['--user-data-dir=' + dirs.userData], { env: offlineSmokeEnv(process.env, { ...dirs, productOnly: true, legacy: true }), cwd: dirname(exe), encoding: 'utf8', windowsHide: true, timeout: 90000 });
+          if (check.status !== 0 || !check.stdout?.includes(UPGRADE_SMOKE_OK)) throw Error(String(check.error || check.stderr || check.status));
+          console.log('Upgraded 0.2.1 read legacy workspace mode and session through the offline product bridge');
+          '@ | node --input-type=module -
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ((Get-FileHash -LiteralPath $marker -Algorithm SHA256).Hash -ne $before) { throw 'Upgrade modified existing profile fixture' }
+          Write-Host 'Public 0.2.0 -> test 0.2.1 upgrade, profile preservation and manifest SHA-512 passed without live update requests'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: maya-upgrade-test-${{ github.sha }}
+          path: |
+            apps/desktop/release/Maya-AI-Setup-0.2.1-x64.exe
+            apps/desktop/release/Maya-AI-Setup-0.2.1-x64.exe.blockmap
+            apps/desktop/release/latest.yml
+          if-no-files-found: error
+          retention-days: 7

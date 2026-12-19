@@ -39,7 +39,7 @@ export function fitHorizontal(container: number, side: { visible: boolean; size:
   let over = s + r + editorMin - container;
   if (over > 0 && r > 0) { const cut = Math.min(over, r - rl.min); r -= cut; over -= cut; }
   if (over > 0 && r > 0) { over -= r; r = 0; rightAutoHidden = true; }
-  if (over > 0 && s > 0) s = Math.max(Math.min(s, sl.min), s - over);
+  if (over > 0 && s > 0) s = s - over >= sl.min ? s - over : 0;
   return { sideBar: s, rightPanel: r, rightAutoHidden };
 }
 

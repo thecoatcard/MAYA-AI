@@ -22,7 +22,7 @@ const isTextInput = (t: EventTarget | null) => {
 export function livePlaybackNotice(error: unknown): { text: string; retry: boolean } {
   switch ((error as { code?: unknown } | undefined)?.code) {
     case "invalid-audio": return { text: "Live Voice sent audio that couldn’t be read. The transcript is still available.", retry: false };
-    case "backlog": return { text: "Live Voice audio arrived faster than it could play. Some audio was skipped; the transcript is still available.", retry: false };
+    case "backlog": return { text: "Live Voice reached its audio buffer limit. Some audio could not be queued. The transcript is still available.", retry: false };
     case "output-blocked": return { text: "Live Voice couldn’t start local playback. Try audio again to hear the next reply.", retry: true };
     default: return { text: "Live Voice playback stopped on this device. Try audio again to hear the next reply.", retry: true };
   }
@@ -80,7 +80,11 @@ export function useVoice(tp: Transport, onTranscript: (role: "user" | "model", t
     audio.onPlaybackDrained = () => {
       if (liveRef.current) setStatus(status => status === "speaking" ? "listening" : status);
     };
-    audio.onPlaybackFailure = error => reportPlayback(error, sessionEpoch.current);
+    audio.onPlaybackFailure = (error, duringDrain) => {
+      if (duringDrain && !liveRef.current) {
+        notify.push({ tone: "error", key: "voice-playback", text: "Live Voice playback stopped before the queued audio finished. The transcript is still available." });
+      } else reportPlayback(error, sessionEpoch.current);
+    };
     return () => { audio.onPlaybackDrained = undefined; audio.onPlaybackFailure = undefined; };
   }, [audio, reportPlayback]);
 

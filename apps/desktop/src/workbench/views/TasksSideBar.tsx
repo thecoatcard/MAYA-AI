@@ -50,6 +50,7 @@ export function TasksSideBar() {
       </div>
       {!taskStore.available ? <EmptyNote>Tasks are not available in this backend version yet.</EmptyNote>
         : loading ? <SkeletonRows />
+        : tasks.length === 0 && taskStore.listFailed ? <EmptyNote>Could not load tasks. Refresh from the Tasks page.</EmptyNote>
         : tasks.length === 0 ? <EmptyNote>No tasks yet. Describe a job and the assistant works on it in the background.</EmptyNote>
         : shown.length === 0 ? <EmptyNote>No tasks match this filter.</EmptyNote>
         : (

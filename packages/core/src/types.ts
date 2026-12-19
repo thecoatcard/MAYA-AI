@@ -22,6 +22,14 @@ export interface Answer {
 }
 
 export interface ToolContext {
+  artifactOwner?: string;
+  /** A host-owned per-turn scope guard, independent of tool permission mode. */
+  validateTool?: (name: string, input: unknown) => string | undefined;
+  /** Host-only observability. Never serialize this into a provider prompt. */
+  measure?: (stage: string, ms: number) => void;
+  progress?: (phase: string, message: string, rows?: unknown[]) => void;
+  /** Per-send guard for actions whose execution cannot safely be repeated. */
+  dispatched?: Set<string>;
   /** Report each produced path to hosts that index artifacts. */
   reportArtifact?: (path: string) => void;
   cwd: string;
@@ -68,6 +76,12 @@ export interface Tool<T = any> {
   risk: Risk;
   /** Require a human review even when the workspace is in allow-all mode. */
   alwaysReview?: boolean | ((args: T, ctx: ToolContext) => boolean);
+  /** Optional stable identity for an action that should run at most once per send. */
+  executionKey?(args: T): string;
+  /** Temporarily omit a tool from model declarations until its prerequisites exist. */
+  ready?(): boolean;
+  /** Reject an action inconsistent with an explicit user constraint before review. */
+  checkRequest?(args: T, request: string): string | undefined;
   schema: z.ZodType<T>;
   run(args: T, ctx: ToolContext): Promise<string>;
   /** Optional: render what the call would do, shown with the approval prompt. Must never throw (return undefined instead). */
@@ -129,6 +143,7 @@ export interface ToolSpec {
 }
 
 export interface GenerateRequest {
+  measure?: (stage: string, ms: number) => void;
   system: string;
   messages: Message[];
   tools: ToolSpec[];

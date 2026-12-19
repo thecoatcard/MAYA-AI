@@ -1,13 +1,16 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AuthSession } from "../lib/auth.js";
-import { ModelItem } from "./statusItems.js";
+import { projectInfoReader } from "../hooks/useProjectInfo.js";
+import { rejectedBackendState } from "../hooks/useWorkspace.js";
+import { RpcError } from "../transport.js";
+import { BackendItem, copyBranchNotice, ModelItem, recentFolderLabels } from "./statusItems.js";
 
 const mock = vi.hoisted(() => ({
   bridge: true, state: undefined as unknown,
   effect: undefined as (() => () => void) | undefined,
   listener: undefined as ((event: string, data?: unknown) => void) | undefined,
   session: undefined as ((session: AuthSession) => void) | undefined,
-  status: vi.fn(), request: vi.fn(), quota: vi.fn(),
+  status: vi.fn(), request: vi.fn(), quota: vi.fn(), refresh: vi.fn(), notify: vi.fn(),
   transport: {} as { onEvent: (fn: (name: string, data?: unknown) => void) => () => void; request: typeof vi.fn },
 }));
 vi.mock("react", async (original) => ({
@@ -17,6 +20,8 @@ vi.mock("react", async (original) => ({
 }));
 vi.mock("../hooks/useTransport.js", () => ({ useTransport: () => mock.transport }));
 vi.mock("./useWorkbench.js", () => ({ useWorkbench: () => ({}) }));
+vi.mock("./appContext.js", () => ({ useApp: () => ({ ws: { backend: "offline", refreshWorkspace: mock.refresh } }) }));
+vi.mock("../lib/workbench/notify.js", () => ({ notify: { push: mock.notify }, useNotify: () => ({}) }));
 vi.mock("../lib/auth.js", async original => ({ ...await original<typeof import("../lib/auth.js")>(), getAuthApi: () => mock.bridge ? {
   status: mock.status, quota: mock.quota,
   onSessionChanged: (cb: (s: AuthSession) => void) => { mock.session = cb; return () => { mock.session = undefined; }; },
@@ -46,6 +51,47 @@ beforeEach(() => {
   mock.request.mockReset();
   mock.quota.mockReset();
   mock.transport = { request: mock.request, onEvent: (fn) => { mock.listener = fn; return () => { mock.listener = undefined; }; } };
+});
+
+it("reports the checked backend result, not the status captured before refresh", async () => {
+  const held = deferred<string>();
+  mock.refresh.mockReturnValueOnce(held.promise);
+  mock.notify.mockClear();
+  BackendItem().props.onClick();
+  expect(mock.notify).not.toHaveBeenCalled();
+  held.resolve("ready"); await flush();
+  expect(mock.notify).toHaveBeenCalledExactlyOnceWith({ text: "Backend ready.", tone: "ok", key: "backend" });
+});
+
+it("only treats an actual remote rejection as evidence the desktop backend is reachable", () => {
+  for (const code of ["timeout", "not_sent", "delivery_unknown"] as const) expect(rejectedBackendState(new RpcError("fixture", code))).toBe("offline");
+  expect(rejectedBackendState(new Error("local IPC failed"))).toBe("offline");
+  expect(rejectedBackendState(new RpcError("unknown method", "remote"))).toBe("ready");
+});
+
+it("distinguishes recent folders sharing the same display name", () => {
+  const paths = [{ name: "docs", path: "C:/first/docs" }, { name: "Docs", path: "C:/second/docs" }, { name: "other", path: "C:/other" }];
+  expect(recentFolderLabels(paths).map(x => x.label)).toEqual(["docs (C:/first/docs)", "Docs (C:/second/docs)", "other"]);
+});
+
+it("ignores the old project's branch after switching working folders", async () => {
+  const old = deferred<{ cwd: string }>();
+  const current = deferred<{ cwd: string }>();
+  const request = vi.fn().mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise);
+  const publish = vi.fn();
+  const load = projectInfoReader({ request } as never, publish);
+  const earlier = load();
+  const later = load(true);
+  expect(publish).toHaveBeenCalledExactlyOnceWith(null);
+  current.resolve({ cwd: "new" }); await later;
+  old.resolve({ cwd: "old" }); await earlier;
+  expect(publish).toHaveBeenCalledTimes(2);
+  expect(publish).toHaveBeenLastCalledWith(expect.objectContaining({ cwd: "new" }));
+});
+
+it("does not show failed branch copying in the success tone", async () => {
+  await expect(copyBranchNotice("main", async () => false)).resolves.toMatchObject({ tone: "warn", text: "Could not copy the branch name." });
+  await expect(copyBranchNotice("main", async () => true)).resolves.toMatchObject({ tone: "ok", text: 'Copied branch name "main".' });
 });
 
 describe("AiMagic toolbar account sample", () => {

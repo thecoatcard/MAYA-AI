@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import type { ChatItem, ChatMsg } from "../lib/types.js";
 import type { Turn, TurnsState } from "../hooks/useTurns.js";
 import { Markdown } from "../lib/markdown.js";
+import { GeneratedFile } from "./GeneratedFile.js";
 import { MayaMark } from "./MayaMark.js";
 import { APP_NAME } from "../lib/appName.js";
 import { copyText } from "../lib/clipboard.js";
@@ -140,6 +141,17 @@ const TurnRow = memo(function TurnRow({ turn, msgs, prevUser, onRegenerate, ente
     <AssistantBlock turnId={turn.id} text={text} streaming={streaming && !waiting} ts={turn.startedAt} prevUser={prevUser} busyDone={turn.done && !streaming}
       onRegenerate={onRegenerate} waiting={!turn.done && !waiting} enter={enter} cv={cv}>
       <WorkLog turn={turn} waiting={waiting} streaming={streaming} announce={false} />
+      {turn.progress && (!turn.done || turn.progress.phase === "failed") &&
+        <p className="hint" role="status">{turn.progress.message}</p>}
+      {turn.files?.map(file => <GeneratedFile key={file.id} file={file} />)}
+      {turn.messages && <details className="mail-results" open={!turn.done || !text || turn.outcome !== "completed"}>
+        <summary>{turn.messages.length ? `Messages retrieved (${turn.messages.length})` : "No matching messages"}</summary>
+        <ol>{turn.messages.map((row, i) => <li key={i}>
+          <strong>{row.subject || "(No subject)"}</strong>
+          <div>{row.sender || "Sender unavailable"} · {row.date || "Date unavailable"}</div>
+          {row.preview && <p>{row.preview}</p>}
+        </li>)}</ol>
+      </details>}
       {msgs.map((m) => m.text ? <div key={m.id} className="turn-text"><Markdown text={m.text} streaming={m.streaming} className={m.streaming ? "streaming" : ""} /></div> : null)}
 
       <Questions qs={qs} onAnswer={onAnswer} queued={queued} />
@@ -150,6 +162,7 @@ const TurnRow = memo(function TurnRow({ turn, msgs, prevUser, onRegenerate, ente
 const ModelRow = memo(function ModelRow({ msg, prevUser, onRegenerate, enter, cv }: { msg: ChatMsg; prevUser?: ChatMsg; onRegenerate: (message: ChatMsg) => void } & Flags) {
   return (
     <AssistantBlock spoken={msg.via === "voice"} text={msg.text} streaming={!!msg.streaming} ts={msg.ts} prevUser={prevUser} busyDone={!msg.streaming} onRegenerate={onRegenerate} enter={enter} cv={cv}>
+      {msg.files?.map(file=><GeneratedFile key={file.id} file={file} />)}
       {msg.streaming && <TurnActivityPill phase="writing" />}
       <div className="turn-text"><Markdown text={msg.text} streaming={msg.streaming} className={msg.streaming ? "streaming" : ""} /></div>
     </AssistantBlock>

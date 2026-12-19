@@ -10,7 +10,7 @@ it("mounts the actual Composer after initializing its file and image draft state
   const html = renderToStaticMarkup(createElement(Composer, {
     draftScope: "synthetic", value: "saved draft", onChange() {}, busy: false,
     voiceOn: false, voiceLive: false, voiceMicActive: false, voiceStatus: "",
-    onToggleVoice() {}, muted: false, onToggleMute() {}, onSend() {}, onRunTask() {}, onAbort() {}, onNotice() {},
+    onToggleVoice() {}, muted: false, onToggleMute() {}, onSend() {}, async onRunTask() { return false; }, onAbort() {}, onNotice() {},
   }));
   expect(html).toContain("saved draft");
   expect(html).toContain("Send message");

@@ -4,7 +4,7 @@ import { beforeEach, afterEach, expect, it, vi } from "vitest";
 const state = vi.hoisted(() => ({
   hooks: [] as any[], i: 0, fx: [] as (() => void)[],
   handlers: new Set<(event: string, data: any) => void>(),
-  request: vi.fn(), note: vi.fn(),
+  request: vi.fn(), note: vi.fn(), copy: vi.fn(),
   resize: undefined as (() => void) | undefined,
   suggestion: vi.fn(() => false),
 }));
@@ -26,31 +26,38 @@ vi.mock("react", async (original) => {
     const prev = state.hooks[i];
     if (!same(prev?.deps, deps)) state.fx.push(() => { prev?.cleanup?.(); state.hooks[i] = { deps, cleanup: fn() }; });
   };
-  return { ...real, useState, useId: () => `mock-id-${state.i++}`, useEffect, useLayoutEffect: useEffect, useMemo, useCallback: (fn: unknown, deps: unknown[]) => useMemo(() => fn, deps),
+  return { ...real, useState, useSyncExternalStore: (_subscribe: unknown, getSnapshot: () => unknown) => getSnapshot(), useId: () => `mock-id-${state.i++}`, useEffect, useLayoutEffect: useEffect, useMemo, useCallback: (fn: unknown, deps: unknown[]) => useMemo(() => fn, deps),
     useRef: (value: unknown) => { const i = state.i++; return state.hooks[i] ??= { current: value }; },
     useReducer: (fn: (s: unknown, a: unknown) => unknown, init: unknown) => { const [v, set] = useState(init); return [v, (a: unknown) => (set as (x: unknown) => void)((p: unknown) => fn(p, a))]; },
   };
 });
+vi.mock("../lib/clipboard.js", () => ({ copyText: state.copy }));
 vi.mock("../lib/speech.js", () => ({ stopSpeaking() {} }));
 vi.mock("../hooks/useFilePilotRecovery.js", () => ({ useFilePilotRecovery: () => null }));
 vi.mock("../lib/workbench/notify.js", () => ({ notify: { push: state.note } }));
-vi.mock("../hooks/useTransport.js", () => ({ useTransport: () => transport }));
+vi.mock("../hooks/useTransport.js", () => ({ useTransport: () => transport, useEvent() {} }));
 vi.mock("../hooks/useSuggest.js", () => ({ useSuggest: () => ({ state: {}, onKeyDown: state.suggestion }) }));
 vi.mock("../workbench/useWorkbench.js", () => ({ useWorkbench: () => ({ draftScope: "test", conversationSwitching: false, sideBarShown: true }) }));
-vi.mock("./ModeBar.js", () => ({ ModeBar: () => null, usePanelAvailable: () => false }));
+vi.mock("./ModeBar.js", () => ({ ModeBar: () => null, ModePill: () => null, usePanelAvailable: () => false }));
 vi.mock("../hooks/useMotion.js", () => ({ useEnter() {}, useMotionPref: () => "off", useCollapse: () => ({ mounted: false }), usePresence: () => ({ mounted: false }) }));
 
 import { useChat, restoreChatMessage } from "../hooks/useChat.js";
-import { type Transport } from "../transport.js";
+import { RpcError, type Transport } from "../transport.js";
+import { useTaskInbox } from "../hooks/useTasks.js";
+import { useWorkspace } from "../hooks/useWorkspace.js";
 import { composeAttachments } from "../lib/conversationDraft.js";
 import { splitAttachments } from "../lib/message.js";
 import { Composer } from "./Composer.js";
+import { JobRow } from "./JobsList.js";
 import { ChatView } from "./ChatView.js";
+import { activityRefreshNotice, mergeActivity } from "../pages/ActivityPage.js";
+import { Composer as TaskComposer, type TasksStore } from "../pages/TasksPage.js";
 import { ComposioConnectCard } from "./ComposioConnectCard.js";
 import { MessageList } from "./MessageList.js";
 import { QuestionCard, questionAttentionElsewhere } from "./QuestionCard.js";
 import { PlanCard } from "./PlanCard.js";
 import { CodeBlock } from "./CodeBlock.js";
+import { watchRetryCountdown } from "./ErrorCard.js";
 import { onLinkClick, MarkdownTable, parseBlocks } from "../lib/markdown.js";
 import { saveImageToFolder, SentImages } from "./Images.js";
 
@@ -92,12 +99,77 @@ afterEach(() => vi.unstubAllGlobals());
 
 it("CCUI-15 preserves native backward Tab even when suggestions would swallow it", () => {
   state.suggestion.mockReturnValueOnce(true);
-  const ui = mount(() => Composer({ value: "draft", onChange() {}, busy: false, voiceOn: false, voiceLive: false, voiceMicActive: false, voiceStatus: "", onToggleVoice() {}, muted: false, onToggleMute() {}, onSend() {}, onRunTask() {}, onAbort() {}, onNotice() {} }), false);
+  const ui = mount(() => Composer({ value: "draft", onChange() {}, busy: false, voiceOn: false, voiceLive: false, voiceMicActive: false, voiceStatus: "", onToggleVoice() {}, muted: false, onToggleMute() {}, onSend() {}, async onRunTask() { return false; }, onAbort() {}, onNotice() {} }), false);
   const preventDefault = vi.fn();
   find(ui, (e) => e.type === "textarea").props.onKeyDown({ key: "Tab", shiftKey: true, nativeEvent: {}, preventDefault });
   expect(preventDefault).not.toHaveBeenCalled();
   expect(state.suggestion).not.toHaveBeenCalled();
   state.suggestion.mockReset().mockReturnValue(false);
+});
+
+it("keeps the composer draft until Run as task acknowledges that exact revision", async () => {
+  const first = lease(), second = lease(), third = lease();
+  const run = vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise).mockReturnValueOnce(third.promise);
+  const change = vi.fn();
+  const render = (value: string) => mount(() => Composer({ value, onChange: change, busy: false, voiceOn: false, voiceLive: false, voiceMicActive: false, voiceStatus: "", onToggleVoice() {}, muted: false, onToggleMute() {}, onSend() {}, onRunTask: run, onAbort() {}, onNotice() {} }), false);
+  const button = (ui: ReactNode) => find(ui, e => e.props["aria-label"] === "Run as task");
+  const ui = render("original");
+  find(ui, e => e.type === "textarea").props.ref.current = { value: "original" };
+  button(ui).props.onClick();
+  button(ui).props.onClick();
+  expect(run).toHaveBeenCalledOnce();
+  first.finish(false);
+  await flush();
+  expect(change).not.toHaveBeenCalled();
+  button(render("original")).props.onClick();
+  render("new input");
+  second.finish(true);
+  await flush();
+  expect(change).not.toHaveBeenCalled();
+  button(render("new input")).props.onClick();
+  third.finish(true);
+  await flush();
+  expect(change).toHaveBeenCalledExactlyOnceWith("");
+});
+
+it("does not start a task until a picked attachment is staged", async () => {
+  const file = lease();
+  const create = vi.fn(async () => ({ error: "Synthetic no dispatch" }));
+  const render = () => mount(() => TaskComposer({ store: { create } as unknown as TasksStore, onCreated() {}, running: 0, globalMode: "auto-edit" }), false);
+  const ui = render();
+  find(ui, e => e.type === "textarea").props.onChange({ target: { value: "Describe the file" } });
+  const ready = render();
+  const start = find(ready, e => e.type === "button" && e.props.children === "Start");
+  find(ready, e => e.props.type === "file").props.onChange({ target: { files: [{ type: "text/plain", name: "test.txt", size: 4, text: () => file.promise }] } });
+  start.props.onClick();
+  expect(create).not.toHaveBeenCalled();
+  expect(find(render(), e => e.type === "button" && e.props.children === "Preparing attachments...").props.disabled).toBe(true);
+  file.finish("body");
+  await flush();
+  find(render(), e => e.type === "button" && e.props.children === "Start").props.onClick();
+  expect(create.mock.calls).toHaveLength(1);
+  expect(create).toHaveBeenCalledWith(expect.stringContaining("body"), "", true, expect.any(Object));
+  await flush();
+});
+
+it("keeps a newer Tasks draft when an earlier create finishes", async () => {
+  const response = lease();
+  const create = vi.fn(() => response.promise);
+  const onCreated = vi.fn();
+  const render = () => mount(() => TaskComposer({ store: { create } as unknown as TasksStore, onCreated, running: 0, globalMode: "auto-edit" }), false);
+  const change = (ui: ReactNode, value: string) => find(ui, e => e.type === "textarea").props.onChange({ target: { value } });
+  change(render(), "First request");
+  const ready = render();
+  const start = find(ready, e => e.type === "button" && e.props.children === "Start");
+  start.props.onClick();
+  start.props.onClick();
+  expect(create).toHaveBeenCalledOnce();
+  change(render(), "Next request");
+  render();
+  response.finish({ id: "task-1" });
+  await flush();
+  expect(onCreated).toHaveBeenCalledExactlyOnceWith("task-1");
+  expect(find(render(), e => e.type === "textarea").props.value).toBe("Next request");
 });
 
 it("CCUI-16 arrows select one radio without auto-submitting and keep one Tab stop", () => {
@@ -160,6 +232,23 @@ it("CCUI-25 never leaves a rejected send as a submitted bubble", async () => {
   expect(ended.items.at(-1)).toMatchObject({ text: expect.stringContaining("Your draft was kept") });
 });
 
+it("accepts an independent connection check while busy, targets Stop and keeps the primary reply active", async () => {
+  state.request.mockResolvedValue({ ok: true });
+  await chat().send("Fetch my last 10 emails");
+  emit("turn.start", { turnId: "mail" });
+  expect(await chat().send("Send a new email")).toBe(false);
+  expect(await chat().send("Is my Notion connected?")).toBe(true);
+  emit("turn.start", { turnId: "check" });
+  chat().abort();
+  expect(state.request).toHaveBeenLastCalledWith("chat.abort", { turnId: "check" });
+  emit("chat.done", { turnId: "check", outcome: "cancelled" });
+  expect(chat()).toMatchObject({ busy: true, stopping: false });
+  emit("text", { turnId: "mail", text: "Original reply" });
+  emit("chat.done", { turnId: "mail", outcome: "completed" });
+  expect(chat().busy).toBe(false);
+  expect(chat().items.at(-1)).toMatchObject({ turnId: "mail", text: "Original reply" });
+});
+
 it("CCUI-26 waits for actual chat.done instead of treating a stop acknowledgment as completion", async () => {
   state.request.mockResolvedValue({ ok: true });
   await chat().send("fixture");
@@ -216,6 +305,62 @@ it("CCUI-27 keeps permission visible until receipt and never retries a failed de
   expect(chat().perms).toEqual([]);
 });
 
+it("keeps task permission visible on rejection and blocks replay when receipt is uncertain", async () => {
+  const inbox = () => mount(() => useTaskInbox(transport));
+  inbox();
+  const p = { id: "p-task", taskId: "task-1", tool: "fixture", risk: "read", args: {} };
+  emit("permission.request", p);
+  state.request.mockRejectedValueOnce(new RpcError("never sent", "not_sent"));
+  inbox().replyPerm(p, "deny"); await flush();
+  expect(inbox().perms).toEqual([p]);
+  expect(inbox().permissionDelivery?.[p.id]).toBe("not-sent");
+  state.request.mockRejectedValueOnce(new RpcError("receipt lost", "delivery_unknown"));
+  inbox().replyPerm(p, "deny"); await flush();
+  inbox().replyPerm(p, "deny"); await flush();
+  expect(inbox().perms).toEqual([p]);
+  expect(inbox().permissionDelivery?.[p.id]).toBe("uncertain");
+  expect(state.request).toHaveBeenCalledTimes(2);
+  emit("permission.cancel", { id: p.id });
+  expect(inbox().perms).toEqual([]);
+});
+
+it("ignores a stale workspace failure after a newer health response", async () => {
+  const prior = lease(), latest = lease();
+  state.request.mockReturnValueOnce(prior.promise).mockResolvedValueOnce([]).mockReturnValueOnce(latest.promise);
+  const ws = () => mount(() => useWorkspace(transport));
+  const first = ws();
+  void first.refreshWorkspace();
+  latest.finish({ cwd: "C:/fixture", name: "Fixture" }); await flush();
+  expect(ws().backend).toBe("ready");
+  prior.reject(new RpcError("stale timeout", "timeout")); await flush();
+  expect(ws().backend).toBe("ready");
+  expect(ws().workspace?.cwd).toBe("C:/fixture");
+});
+
+it("labels stale Activity results after a failed refresh, not during loading", () => {
+  expect(activityRefreshNotice(true, false, true)).toContain("last available results");
+  expect(activityRefreshNotice(true, true, true)).toBeNull();
+  expect(activityRefreshNotice(false, false, true)).toBeNull();
+  expect(activityRefreshNotice(true, false, false)).toBeNull();
+});
+
+it("does not let an older Activity snapshot erase a live entry or duplicate it later", () => {
+  const prior = { ts: 4, title: "earlier", kind: "task" as const };
+  const live = { ts: 9, title: "live", kind: "task" as const };
+  expect(mergeActivity([prior], [live])).toEqual([live, prior]);
+  expect(mergeActivity([prior, live], [live])).toEqual([live, prior]);
+  expect(mergeActivity([prior, live], [live, live])).toEqual([live, live, prior]);
+});
+
+it("shows an unconfirmed Stop in the job row rather than swallowing the failure", async () => {
+  const onKill = vi.fn().mockRejectedValue(new Error("fixture unavailable"));
+  const render = () => mount(() => JobRow({ job: { id: "fixture", command: "fixture process", status: "running" }, onKill, onRefresh: async () => {} }), false);
+  find(render(), e => e.props["aria-label"] === "Stop fixture process").props.onClick();
+  await flush();
+  expect(has(render(), "Could not confirm that this job stopped. Check its status before trying again.")).toBe(true);
+  expect(onKill).toHaveBeenCalledExactlyOnceWith("fixture");
+});
+
 it("CCUI-28/29 preserves real timestamps and filename only; legacy time stays unknown", () => {
   const current = restoreChatMessage({ role: "user", text: "Read it", createdAt: 1780000000000, attachmentNames: ["fixture.txt"] }, "one");
   const fixture = composeAttachments("", [{ name: "nested.md", text: "# secret fixture\n```\ninternal fence\n```" }], false)!;
@@ -239,7 +384,7 @@ it("CCUI-31/32 shows a question before the first bubble and never reroutes an im
     chat: { ...current, items: [], questions: pending },
     mode: { mode: "ask", unsupported: false, setMode() {} } as any,
     jobs: {} as any,
-    onManage() {}, onNewConversation() {}, voiceOn: false, voiceLive: false, voiceMicActive: false, voiceStatus: "", onToggleVoice() {}, muted: false, onToggleMute() {}, onRunTask() {},
+    onManage() {}, onNewConversation() {}, voiceOn: false, voiceLive: false, voiceMicActive: false, voiceStatus: "", onToggleVoice() {}, muted: false, onToggleMute() {}, async onRunTask() { return false; },
   }), false);
   expect(find(ui, (e) => e.type === MessageList).props.questions.entries[0].req.id).toBe("q1");
 });
@@ -265,6 +410,30 @@ it("CCUI-38/39 names unavailable previews and the language controlled by Wrap", 
   const code = mount(() => ((CodeBlock as any).type as (props: object) => ReactNode)({ lang: "py", code: "print(1)" }), false);
   const button = find(code, (e) => e.props["aria-label"] === "Wrap lines in Python code");
   expect(find(code, (e) => e.type === "pre").props.id).toBe(button.props["aria-controls"]);
+});
+
+it("tells the user if copying a code block fails", async () => {
+  state.copy.mockResolvedValueOnce(false);
+  const render = () => mount(() => ((CodeBlock as unknown as { type: (props: { code: string; lang: string }) => ReactNode }).type)({ code: "fixture", lang: "text" }), false);
+  find(render(), e => e.props["aria-label"] === "Copy code").props.onClick();
+  await flush();
+  expect(has(render(), "Could not copy code. Select the code to copy it manually.")).toBe(true);
+});
+
+it("stops updating a retry countdown after the deadline and cleans up early on unmount", () => {
+  vi.useFakeTimers();
+  try {
+    const now = Date.now();
+    const tick = vi.fn();
+    watchRetryCountdown(now + 1100, tick);
+    vi.advanceTimersByTime(1100);
+    expect(tick.mock.calls.map(([left]) => left)).toEqual([1100, 100, 0]);
+    expect(vi.getTimerCount()).toBe(0);
+    const dispose = watchRetryCountdown(now + 5000, tick);
+    expect(vi.getTimerCount()).toBe(1);
+    dispose();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally { vi.useRealTimers(); }
 });
 
 it("CCUI-40 only adds a named Tab stop for measured table overflow", () => {

@@ -21,7 +21,7 @@ export const PLAN_BLOCKED_MESSAGE = "Plan mode is active: only read-only tools a
 export const MODE_DESCRIPTIONS: Record<PermissionMode, string> = {
   manual: "Read tools run freely; every write or command asks first.",
   "auto-edit": "File edits inside the workspace are auto-approved; commands only when read-only (e.g. git status); everything else asks.",
-  "allow-all": "All tool calls are auto-approved, including external actions and destructive commands. This mode lasts until you switch modes, change folders, or restart.",
+  "allow-all": "Eligible tool calls are auto-approved, including destructive commands. Mandatory reviews, including unverified connected app actions, still apply. This mode lasts until you switch modes, change folders, or restart.",
   plan: "Read-only exploration: writes, commands and external actions are blocked (no prompts) until you approve a plan.",
 };
 
@@ -36,7 +36,7 @@ export function modeNote(mode: PermissionMode): string {
     case "auto-edit":
       return "Mode: auto-edit. File edits inside the working directory and read-only commands run without asking; other commands, deletions and external actions (email, GitHub, Notion) still need the user's approval.";
     case "allow-all":
-      return "Mode: allow-all. All tool calls are approved automatically, including external actions and destructive commands. Stay within the user's request.";
+      return "Mode: allow-all. Eligible tool calls, including destructive commands, run automatically. Mandatory reviews still apply, including unverified connected app actions. Stay within the user's request.";
     default:
       return "Mode: manual. Reads run freely; writes, commands and external actions need the user's approval.";
   }

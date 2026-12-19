@@ -18,7 +18,7 @@ export const kindOf = (name: string) => KINDS[extname(name).toLowerCase()] ?? "f
 
 /** Tools whose successful run produces a file, and the arg holding its path. */
 export const ARTIFACT_TOOLS: Record<string, string> = {
-  write_file: "path", create_pptx: "path", create_docx: "path", edit_docx: "out", create_xlsx: "path", edit_xlsx: "out", create_pdf: "path", assemble_pdf_book: "path", merge_pdf: "out",
+  render_file: "path", write_file: "path", create_pptx: "path", create_docx: "path", edit_docx: "out", create_xlsx: "path", edit_xlsx: "out", create_pdf: "path", assemble_pdf_book: "path", merge_pdf: "out",
 };
 
 const indexFile = (cwd: string) => join(cwd, ".coatcard", "artifacts.json");
@@ -45,7 +45,7 @@ export async function readOfficeArtifactState(cwd: string, path: string): Promis
     const real = await resolveInside(cwd, path);
     const rel = relative(realpathSync.native(cwd), real);
     if (!rel || rel.startsWith("..") || rel.split(sep).some(s => SKIP_DIRS.has(s)) ||
-        ![".docx", ".pdf", ".xlsx", ".pptx"].includes(extname(rel).toLowerCase())) return null;
+        ![".docx", ".pdf", ".xlsx", ".pptx", ".zip", ".txt", ".md", ".html", ".csv", ".json"].includes(extname(rel).toLowerCase())) return null;
     const st = await stat(real).catch((e: NodeJS.ErrnoException) => { if (e.code === "ENOENT") return null; throw e; });
     if (!st) return { path: posix(rel), fingerprint: null, size: 0 };
     if (!st.isFile()) return null;

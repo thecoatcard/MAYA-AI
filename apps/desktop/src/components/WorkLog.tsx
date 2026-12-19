@@ -49,7 +49,7 @@ export function WorkLog({ turn, waiting = false, streaming = false, announce = t
   const [open, setOpen] = useState(false);
   const traceId = useId();
   if (turn.voice) {
-    return turn.steps.length ? <ul className="steps voice" aria-label="Voice tool calls">{turn.steps.map((s) => <StepRow key={s.id} step={s} compact />)}</ul> : null;
+    return turn.steps.length ? <ul className="steps voice" aria-label="Voice tool calls">{turn.steps.map((s) => <StepRow key={s.id} step={s} turnId={turn.id} compact />)}</ul> : null;
   }
 
   const { phase, activity } = readTurnPhase(turn, { waiting, streaming });
@@ -80,7 +80,7 @@ export function WorkLog({ turn, waiting = false, streaming = false, announce = t
       {content}<ChevronRight size={14} className="wl-chev" />
     </button> : <div className="turn-activity">{content}</div>}
     {hasTrace && <div className="wl-body" id={traceId} hidden={!show}>
-      {show && <ul className="steps" aria-label="Recorded steps">{turn.steps.map((step) => <StepRow key={step.id} step={step} staticProgress />)}</ul>}
+      {show && <ul className="steps" aria-label="Recorded steps">{turn.steps.map((step) => <StepRow key={step.id} step={step} turnId={turn.id} staticProgress />)}</ul>}
       {show && stats && <p className="wl-stats muted">{stats}</p>}
     </div>}
     {!hasTrace && stats && <p className="wl-stats muted" aria-label="Model activity">{stats}</p>}

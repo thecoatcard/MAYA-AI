@@ -19,7 +19,7 @@ const tempDir = windowsStageRoot(rootDir, [process.env.RUNNER_TEMP, os.tmpdir()]
   return canonical;
 });
 const stage = mkdtempSync(path.join(tempDir, "coatcard-package-"));
-const releaseDir = path.join(desktopDir, "release");
+const releaseDir = path.join(desktopDir, "release", process.argv.includes("--file-generation-build") ? "file-generation" : ".");
 const directoryOnly = process.argv.includes("--product-only");
 const reviewInstaller = process.argv.includes("--review-installer");
 let succeeded = false;
@@ -53,18 +53,27 @@ function smokePackage(exe, cwd, label, guarded = false) {
   const passed = directoryOnly || reviewInstaller ? result.stdout?.includes(PRODUCT_SMOKE_OK)
     : result.stdout?.includes("SMOKE composio: bridge checked") && result.stdout.includes(expected);
   if (result.error || result.status !== 0 || !passed) {
-    throw new Error(`${label} offline package smoke failed (${result.error?.message ?? result.status}): ${(result.stderr ?? "").slice(-600)}`);
+    const stderr = result.stderr ?? "";
+    const smokeFailure = stderr.split(/\r?\n/).find(line => line.startsWith("SMOKE FAIL:"));
+    const detail = [smokeFailure, stderr.trim().slice(-1500)].filter(Boolean).join("\n");
+    throw new Error(`${label} offline package smoke failed (${result.error?.message ?? result.status}): ${detail}`);
   }
   console.log(`${label}: ${directoryOnly || reviewInstaller ? PRODUCT_SMOKE_OK : expected}`);
 }
 
 try {
   runPnpm(["exec", "tsc", "--noEmit", "-p", "apps/desktop/tsconfig.json"]);
+  const office = path.join(rootDir, "packages/tools-office");
+  if (!(directoryOnly || reviewInstaller) || !process.argv.includes("--reuse-worker")) {
+    const renderer = spawnSync("python", [path.join(office, "worker/bundle.py")], { stdio: "inherit", windowsHide: true });
+    if (renderer.status !== 0) throw renderer.error || new Error("Renderer packaging failed");
+  }
   runPnpm(["--filter", "@coatcard/desktop", "build"]);
   runPnpm(["--filter", "@coatcard/desktop", "--prod", "deploy", stage]);
   for (const name of [".env", ".env.local", "secrets.json"]) {
     if (existsSync(path.join(stage, name))) throw new Error(`Private file copied into package staging: ${name}`);
   }
+  cpSync(path.join(office, "node_modules/.renderer/dist/coat-render"), path.join(stage, "coat-render"), { recursive: true });
   runPnpm(["--filter", "@coatcard/desktop", "exec", "electron-builder", "--projectDir", stage, "--win",
     ...(directoryOnly ? ["--dir"] : ["nsis"]), "--x64", "--publish", "never"]);
 

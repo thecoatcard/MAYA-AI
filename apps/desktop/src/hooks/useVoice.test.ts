@@ -366,7 +366,7 @@ it("primes output before authorization awaits and retries only local output from
 
 it("distinguishes malformed Live audio and a backed-up output without blaming the output device", () => {
   expect(livePlaybackNotice({ code: "invalid-audio" })).toMatchObject({ text: expect.stringContaining("couldn’t be read"), retry: false });
-  expect(livePlaybackNotice({ code: "backlog" })).toMatchObject({ text: expect.stringContaining("faster than it could play"), retry: false });
+  expect(livePlaybackNotice({ code: "backlog" })).toMatchObject({ text: expect.stringContaining("audio buffer limit"), retry: false });
   expect(livePlaybackNotice({ code: "output-blocked" }).retry).toBe(true);
 });
 

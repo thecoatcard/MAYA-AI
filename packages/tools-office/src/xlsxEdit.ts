@@ -1019,7 +1019,7 @@ export const editXlsx: Tool = {
     out: z.string().optional().describe("Optional distinct output .xlsx path. Defaults to <stem>.v2.xlsx / next .vN.xlsx."),
     operations: z.array(xlsxOpSchema).min(1).describe("Ordered list of edits to apply."),
   }),
-  async run({ path, out, operations }, { cwd }) {
+  async run({ path, out, operations }, { cwd,reportArtifact }) {
     const absIn = await resolveSafeDocumentPath(cwd, path);
     await resolveSafePath(cwd, path);
     const st = await stat(absIn);
@@ -1632,6 +1632,7 @@ export const editXlsx: Tool = {
     await writeFile(absOut, outBuf);
 
     const relOut = relative(realpathSync.native(cwd), absOut).split(sep).join("/");
+    reportArtifact?.(relOut);
     const recalcNote = formulasChanged
       ? ' (fullCalcOnLoad="1" set; calcChain cleared for Excel/LibreOffice recalculation)'
       : "";

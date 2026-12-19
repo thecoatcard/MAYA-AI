@@ -263,7 +263,7 @@ export const editDocx: Tool = {
     out: z.string().optional().describe("Optional output .docx path (must differ from input). Defaults to <stem>.v2.docx / next .vN.docx."),
     operations: z.array(docxOpSchema).min(1).describe("Ordered list of XML-level edits to apply to word/document.xml."),
   }),
-  async run({ path, out, operations }, { cwd }) {
+  async run({ path, out, operations }, { cwd,reportArtifact }) {
     const absIn = await resolveSafePath(cwd, path);
     const st = await stat(absIn);
     if (!st.isFile()) throw new Error(`Not a regular file: ${path}`);
@@ -309,6 +309,7 @@ export const editDocx: Tool = {
     await writeFile(absOut, outBuf);
 
     const relOut = relative(realpathSync.native(cwd), absOut).split(sep).join("/");
+    reportArtifact?.(relOut);
     return `Edited ${path} -> ${relOut} (${operations.length} operation(s) applied)`;
   },
 };

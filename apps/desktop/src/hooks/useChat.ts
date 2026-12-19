@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { independentRequest } from "../../shared/independent.js";
 import { getAuthApi } from "../lib/auth.js";
 import { readComposioConnectionRequired, type ComposioConnectionRequired } from "../lib/composioChatConnection.js";
 import { useFilePilotRecovery } from "./useFilePilotRecovery.js";
@@ -18,7 +19,7 @@ import { createDeltaBatcher, type DeltaBatcher } from "../lib/streaming.js";
 import { regenerationNeedsContext, splitAttachments } from "../lib/message.js";
 
 type TextSubmission = { id: string; revision: number; text: string; echo?: { mentions: ChatMsg["mentions"]; images: ImageRef[] } };
-type RestoredMsg = { role: "user" | "model"; text: string; images?: unknown; via?: "voice"; createdAt?: unknown; attachmentNames?: unknown };
+type RestoredMsg = { files?: ChatMsg['files']; role: "user" | "model"; text: string; images?: unknown; via?: "voice"; createdAt?: unknown; attachmentNames?: unknown };
 export function restoreChatMessage(m: RestoredMsg, id: string): ChatMsg {
   const images = normalizeImages(m.images);
   const raw = String(m.text);
@@ -27,7 +28,7 @@ export function restoreChatMessage(m: RestoredMsg, id: string): ChatMsg {
   const names = Array.isArray(m.attachmentNames) ? m.attachmentNames.filter((n): n is string => typeof n === "string" && !!n && n.length <= 512 && !/[\u0000-\u001f\u007f/\\]/.test(n)).slice(0, 100) : [];
   const attachmentNames = [...new Set([...names, ...split.files])];
   const ts = typeof m.createdAt === "number" && Number.isFinite(m.createdAt) && m.createdAt > 0 ? m.createdAt : undefined;
-  return { kind: "msg", id, role: m.role, text: fromUser ? stripAttachments(split.body) : split.body, ...(m.via ? { via: m.via } : {}), ...(images.length ? { images } : {}),
+  return { kind: "msg", id, role: m.role, ...(m.files?.length ? { files:m.files } : {}), text: fromUser ? stripAttachments(split.body) : split.body, ...(m.via ? { via: m.via } : {}), ...(images.length ? { images } : {}),
     ...(attachmentNames.length ? { attachmentNames } : {}), ...(ts !== undefined ? { ts } : {}) };
 }
 import { isDesktopCommand, isRetiredDesktopCommand, stripAttachments, RETIRED_FILE_UNDO_NOTICE } from "../lib/mentions.js";
@@ -62,7 +63,7 @@ export function useChat(tp: Transport) {
   const busyRef = useRef(false);
   busyRef.current = busy;
   const [stopping, setStopping] = useState(false);
-  const stoppingRef = useRef<symbol | null>(null);
+  const stoppingRef = useRef<{ turnId?: string } | null>(null);
   const submission = useRef<TextSubmission | null>(null);
   const voiceDispatch = useRef<{ revision: number } | null>(null);
   const replies = useRef(new Map<string, symbol>());
@@ -84,8 +85,9 @@ export function useChat(tp: Transport) {
   if (!batcher.current) {
     batcher.current = createDeltaBatcher<string | undefined>((turnId, text) => {
       setItems((p) => {
-        const last = p[p.length - 1];
-        if (last?.kind === "msg" && last.role === "model" && last.streaming) return [...p.slice(0, -1), { ...last, text: last.text + text }];
+        const i = p.findLastIndex(m => m.kind === "msg" && m.streaming && m.turnId === turnId);
+        const last = p[i];
+        if (last?.kind === "msg") return [...p.slice(0, i), { ...last, text: last.text + text }, ...p.slice(i + 1)];
         return [...p, { kind: "msg", id: nid(), role: "model", text, streaming: true, turnId, ts: Date.now() }];
       });
     });
@@ -103,7 +105,7 @@ export function useChat(tp: Transport) {
     let d = d0;
     const turn = typeof d?.turnId === "string" && d.turnId ? d.turnId as string : undefined;
     if (typeof d?.sessionId === "string" && sessionRef.current.id !== null && d.sessionId !== sessionRef.current.id &&
-        ["turn.start", "turn.end", "chat.done", "step", "tool", "text", "text.delta", "todos", "error"].includes(ev)) return;
+        ["turn.start", "turn.progress", "turn.end", "chat.done", "step", "tool", "text", "text.delta", "text.reset", "todos", "error"].includes(ev)) return;
     if (turn && !isVoiceTurn(turn)) {
       if (ev === "turn.start") {
         if (endedTurns.current.has(turn)) return;
@@ -116,7 +118,7 @@ export function useChat(tp: Transport) {
         eligibleConnectionTurns.current.delete(turn);
         if (ev === "chat.done") runningTurns.current.delete(turn);
       }
-      if (endedTurns.current.has(turn) && ["text.delta", "text", "todos"].includes(ev)) return;
+      if (endedTurns.current.has(turn) && ["text.delta", "text", "text.reset", "turn.progress", "todos"].includes(ev)) return;
     }
     if (["turn.start", "turn.end", "chat.done", "todos", "sidecar.disconnected"].includes(ev)) setChecklist((state) => reduceChecklist(state, ev, d));
     if (ev !== "text.delta") batcher.current?.flush(); // keep ordering: apply queued text before any other event
@@ -129,7 +131,7 @@ export function useChat(tp: Transport) {
       known.current.add(turnId);
       setItems((p) => [...p, { kind: "work", id: nid(), turnId }]);
     }
-    if (ev === "turn.start" || ev === "step" || ev === "agent.step" || ev === "turn.end" || ev === "chat.done" || (ev === "error" && turn && !d?.taskId)) setTurns((t) => reduceTurns(t, ev, d));
+    if (ev === "turn.start" || ev === "turn.progress" || ev === "step" || ev === "agent.step" || ev === "turn.end" || ev === "chat.done" || (ev === "error" && turn && !d?.taskId)) setTurns((t) => reduceTurns(t, ev, d));
     if (ev === "tool.output" && !d?.taskId) setOutputs((o) => reduceOutputs(o, ev, d));
     if ((ev === "tool" || ev === "step") && (isPlanBlock(d?.error) || isPlanBlock(d?.message) || isPlanBlock(d?.result) || isPlanBlock(d?.detail))) {
       const key = String(d?.turnId ?? "");
@@ -143,10 +145,14 @@ export function useChat(tp: Transport) {
       case "text.delta":
         batcher.current?.push(d?.turnId, String(d?.text ?? ""));
         break;
+      case "text.reset":
+        setItems(p => p.filter(m => m.kind !== "msg" || !m.streaming || m.turnId !== turn));
+        break;
       case "text":
         setItems((p) => {
-          const last = p[p.length - 1];
-          if (last?.kind === "msg" && last.role === "model" && last.streaming) return [...p.slice(0, -1), { ...last, text: String(d?.text ?? last.text), streaming: false }];
+          const i = p.findLastIndex(m => m.kind === "msg" && m.streaming && m.turnId === d?.turnId);
+          const last = p[i];
+          if (last?.kind === "msg") return [...p.slice(0, i), { ...last, text: String(d?.text ?? last.text), streaming: false }, ...p.slice(i + 1)];
           return [...p, { kind: "msg", id: nid(), role: "model", text: String(d?.text ?? ""), turnId: d?.turnId, ts: Date.now() }];
         });
         break;
@@ -244,9 +250,11 @@ export function useChat(tp: Transport) {
       case "chat.done": {
         if (!turn && !d?.command) runningTurns.current.clear(); // legacy terminal event
         const moreRunning = runningTurns.current.size > 0;
-        if (!moreRunning) {
+        if (!moreRunning || (turn && stoppingRef.current?.turnId === turn)) {
           stoppingRef.current = null;
           setStopping(false);
+        }
+        if (!moreRunning) {
           busyRef.current = false;
           setBusy(false);
         }
@@ -270,7 +278,7 @@ export function useChat(tp: Transport) {
       case "error": {
         if (d?.taskId) break;
         const error = toUiError(d);
-        setItems((p) => [...p, { kind: "notice", id: nid(), text: `${error.title}: ${error.message}`, error }]);
+        setItems((p) => [...p, { kind: "notice", id: nid(), turnId: turn, text: `${error.title}: ${error.message}`, error }]);
         break;
       }
     }
@@ -301,7 +309,8 @@ export function useChat(tp: Transport) {
       });
     }
     if (opts.voice && pics.length) { notice("Pictures cannot be sent in Live Voice. Turn voice off or remove them first."); return Promise.resolve(false); }
-    if (submission.current || busyRef.current) return Promise.resolve(false);
+    const independent = !pics.length && !!independentRequest(text);
+    if (submission.current || (busyRef.current && !independent)) return Promise.resolve(false);
     stopSpeaking();
     voiceGroup.current++;
     const builtin = isDesktopCommand(text); // /mode /clear /new: handled by the sidecar, no user bubble, no model turn
@@ -310,7 +319,7 @@ export function useChat(tp: Transport) {
       notice("This message needs text chat. Turn Live Voice off to send it; your draft was kept.");
       return Promise.resolve(false);
     }
-    if (opts.voice && !builtin) {
+    if (opts.voice && !builtin && !independent) {
       const revision = conversationRevision.current;
       if (voiceDispatch.current?.revision === revision) return Promise.resolve(false);
       const owned = { revision };
@@ -365,8 +374,8 @@ export function useChat(tp: Transport) {
       return true;
     }).catch((e) => {
       if (stillOurs()) {
-        busyRef.current = false;
-        setBusy(false);
+        busyRef.current = runningTurns.current.size > 0;
+        setBusy(busyRef.current);
         setItems((p) => p.filter((m) => m.id !== id));
         notice(`Could not confirm the send: ${e?.message ?? e}. Your draft was kept. Check the conversation before retrying.`);
       }
@@ -378,10 +387,11 @@ export function useChat(tp: Transport) {
     if (!busyRef.current || stoppingRef.current) return;
     if (submission.current) { notice("The send is still being confirmed. Stop the reply once it starts."); return; }
     batcher.current?.flush();
-    const token = Symbol();
+    const token = { turnId: [...runningTurns.current].at(-1) };
     stoppingRef.current = token;
     setStopping(true);
-    void tp.request("chat.abort").then((r) => {
+    const stopped = token.turnId ? tp.request("chat.abort", token) : tp.request("chat.abort");
+    void stopped.then((r) => {
       if (r?.ok !== true) throw new Error("The stop request was not confirmed.");
       // Acknowledgment is not completion. Only chat.done/disconnect owns the terminal state.
     }).catch(() => {

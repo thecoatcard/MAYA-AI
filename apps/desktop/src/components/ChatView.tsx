@@ -29,7 +29,7 @@ interface Props {
   workspaceName?: string; onManage: () => void;
   onNewConversation: () => void;
   voiceOn: boolean; voiceLive: boolean; voiceMicActive: boolean; voiceStatus: string; voiceCaption?: { text: string; role: "user" | "model" } | null; onToggleVoice: () => void; muted: boolean; onToggleMute: () => void;
-  onRunTask: (text: string, images?: PendingImage[]) => void;
+  onRunTask: (text: string, images?: PendingImage[]) => Promise<boolean>;
   /** The Chat view stays mounted while another activity is shown. Hidden = no list updates (streaming text keeps accumulating in the store, it is just not rendered). */
   hidden?: boolean;
 }

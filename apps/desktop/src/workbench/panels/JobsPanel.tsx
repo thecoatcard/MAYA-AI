@@ -24,8 +24,9 @@ export function JobsPanel() {
         <button type="button" className="icon-btn small" aria-label="Refresh jobs" title="Refresh jobs" onClick={() => void jobs.reload()}><RefreshIcon size={14} /></button>
       </div>
       <div className="pn-scroll">
+        {jobs.available && jobs.loadError && <p role="alert" className="inline-err">Could not refresh jobs. Showing the last available status.</p>}
         {!jobs.available
-          ? <BottomEmpty title={jobs.checked ? "Jobs unavailable" : "Checking for jobs"} description={jobs.checked ? "This backend version does not report background jobs." : "Maya is checking whether background job information is available."} />
+          ? <BottomEmpty title={jobs.checked ? "Jobs unavailable" : "Checking for jobs"} description={jobs.loadError === "unsupported" ? "This backend version does not report background jobs." : jobs.checked ? "Could not load jobs. Use Refresh jobs to try again." : "Maya is checking whether background job information is available."} />
           : jobs.jobs.length === 0
             ? <BottomEmpty title="No background jobs" description="Long-running commands Maya starts, such as a development server, appear here." />
             : <JobsList jobs={jobs} openRunning />}

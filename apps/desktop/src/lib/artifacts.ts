@@ -24,6 +24,15 @@ const EXT: Record<string, ArtType> = {
   css: "code", scss: "code", html: "code", htm: "code", xml: "code", yml: "code", yaml: "code", toml: "code", sh: "code", ps1: "code", sql: "code", txt: "code", log: "code",
 };
 
+/** Let editable controls handle their own keys, even inside a file row. */
+export function artifactRowShortcut(key: string, editing: boolean, target?: Pick<HTMLElement, "tagName" | "isContentEditable"> | null) {
+  if (editing || target?.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/i.test(target?.tagName ?? "")) return null;
+  return key === "Delete" ? "delete" : key === "F2" ? "rename" : null;
+}
+/** Scope a delayed rename receipt to the editor that submitted it. */
+export function ownsArtifactRename(current: symbol | null, submitted: symbol | null, currentScope: number, submittedScope: number) {
+  return current !== null && current === submitted && currentScope === submittedScope;
+}
 export const extOf = (name: string): string => { const i = name.lastIndexOf("."); return i > 0 ? name.slice(i + 1).toLowerCase() : ""; };
 export const artType = (a: Pick<ArtifactInfo, "name">): ArtType => EXT[extOf(a.name)] ?? "other";
 export const isMarkdown = (name: string) => artType({ name }) === "md";

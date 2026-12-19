@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { rankModel, supportsFunctions } from "./capabilities.js";
 import { assertProviderCalls, isMalformedFunctionCall, isMalformedResponse, redactError, registerSecret, supportRequestId, type GenerateRequest, type Message, type ModelProvider, type StreamDelta } from "@coatcard/core";
 import { AiMagicError, aimagicModel, gatewayFetch, isAiMagicInputRejection, normalizeBaseUrl, receivedAiMagicModel } from "./aimagic.js";
 
@@ -241,7 +242,8 @@ function createFallbackPool(slots: Slot[], o: PoolOptions, gatewayAccount: boole
   };
   const clock = o.clock ?? (() => performance.now());
   const sleep = o.sleep ?? defaultSleep;
-  const maxWait = o.maxWaitMs ?? 30_000;
+  // The gateway already rotates keys. Avoid a second 30s cooldown/replay on the desktop.
+  const maxWait = o.maxWaitMs ?? (gatewayAccount ? 0 : 30_000);
   const maxTotal = o.maxTotalMs ?? 90_000;
   const attemptMs = o.attemptTimeoutMs ?? 60_000;
   const routing = o.routing ?? "priority";
@@ -318,6 +320,13 @@ function createFallbackPool(slots: Slot[], o: PoolOptions, gatewayAccount: boole
 
     const execute = async (signal: AbortSignal) => {
     const req = { ...input, signal };
+    const selecting = clock();
+    const needsTools = gatewayAccount && req.tools.length > 0;
+    const candidates = needsTools ? slots.filter(s => s.model === "auto" || supportsFunctions(s.model)) : slots;
+    if (needsTools && !candidates.length) throw new Error("No configured model has verified native tool support. Check your AiMagic models.");
+    const lastModel = req.messages.findLast(m => m.role === "model");
+    const continuation = needsTools && lastModel?.parts.some(p => p.type === "call") ? receivedAiMagicModel(lastModel) : undefined;
+    const rank = (s: Slot) => s.model === continuation ? -1 : rankModel(s.model, needsTools, !!req.thinking);
     /** Bookkeeping for one failed attempt; throws when the error should surface. */
     const handleFail = (slot: Slot, e: unknown) => {
       sink?.onFail();
@@ -452,7 +461,9 @@ function createFallbackPool(slots: Slot[], o: PoolOptions, gatewayAccount: boole
     for (;;) {
       check(req.signal);
       const t = now();
-      const ready = order(slots.filter((s) => !fatalSlots.has(s) && readyAt(s) <= t), turn);
+      const ready = order(candidates.filter((s) => !fatalSlots.has(s) && readyAt(s) <= t), turn);
+      if (gatewayAccount) ready.sort((a, b) => rank(a) - rank(b));
+      if (waited === 0) req.measure?.("selectionMs", clock() - selecting);
       const used = new Set<Slot>();
       for (;;) {
         check(req.signal);
@@ -464,7 +475,7 @@ function createFallbackPool(slots: Slot[], o: PoolOptions, gatewayAccount: boole
         if (m) return m;
       }
       // Nothing worked (or nothing was ready). Wait for the soonest recovery rather than failing.
-      const next = Math.min(...slots.filter((s) => !fatalSlots.has(s)).map(readyAt));
+      const next = Math.min(...candidates.filter((s) => !fatalSlots.has(s)).map(readyAt));
       const wait = next - now();
       if (!Number.isFinite(next) || waited + wait > maxWait || now() - startedAt + wait > maxTotal) {
         if (lastFatal) throw lastFatal.error;
@@ -534,7 +545,7 @@ export function aimagicPool(
     id: `aimagic:${model}#${idx + 1}`,
     keyId: "aimagic",
     model,
-    provider: aimagicModel({ token, baseUrl: opts.baseUrl, model: model === "auto" ? undefined : model, fetchImpl: opts.fetchImpl }),
+    provider: aimagicModel({ token, baseUrl: opts.baseUrl, model: model === "auto" ? undefined : model, fetchImpl: opts.fetchImpl, verifyTools: true }),
   }));
   return createFallbackPool(slots, pool, true);
 }

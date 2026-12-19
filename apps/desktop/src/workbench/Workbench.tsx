@@ -116,8 +116,9 @@ function Shell() {
   // Effective sizes: stored sizes are never rewritten by the window; they are clamped here so the editor keeps its minimum.
   const sideWanted = !wb.narrow && sb.visible && !!sideView;
   const fit = fitHorizontal(container, { visible: sideWanted, size: sb.size }, { visible: rp.visible && !wb.narrow, size: rp.size });
-  const drawerMax = Math.max(sl.min, Math.min(sl.max, container - 24));
-  const sideSize = wb.narrow ? (wb.drawerOpen && sideView ? clampSize(sb.size, sl.min, drawerMax, container) : 0) : fit.sideBar;
+  const drawerMax = Math.max(0, Math.min(sl.max, container - 24));
+  const drawerMin = Math.min(drawerMax, sl.min);
+  const sideSize = wb.narrow ? (wb.drawerOpen && sideView ? clampSize(sb.size, drawerMin, drawerMax, container) : 0) : fit.sideBar;
   const sideMax = wb.narrow ? drawerMax : Math.max(sl.min, Math.min(sl.max, container - EDITOR_MIN_W - (rp.visible ? rl.min : 0)));
   const rightMax = Math.max(rl.min, Math.min(rl.max, container - EDITOR_MIN_W - fit.sideBar));
   const maxed = bp.visible && bp.maximized;
@@ -141,7 +142,7 @@ function Shell() {
     else layoutStore.setZone("sideBar", { visible: true });
     requestSearchFocus((v) => v + 1);
   };
-  const drawer = wb.narrow && wb.drawerOpen && !!sideView;
+  const drawer = wb.narrow && wb.drawerOpen && !!sideView && sideSize > 0;
   const closeDrawer = useCallback(() => wb.setDrawerOpen(false), [wb.setDrawerOpen]);
   useLayoutEffect(() => {
     if (!drawer) return;

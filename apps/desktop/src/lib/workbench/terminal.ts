@@ -23,7 +23,8 @@ export function stripAnsi(s: string): string {
 
 const num = (v: unknown, d: number) => (typeof v === "number" && Number.isFinite(v) ? v : d);
 const isBash = (tool: unknown) => typeof tool === "string" && /^(bash|sh|shell|powershell|pwsh|cmd|exec)$/i.test(tool);
-const keyOf = (id: string, taskId?: string) => (taskId ? `${taskId}/${id}` : id);
+export const terminalTurnKey = (id: string, turnId?: string) => turnId ? "chat:" + JSON.stringify([turnId, id]) : id;
+const keyOf = (id: string, taskId?: string, turnId?: string) => taskId ? `${taskId}/${id}` : terminalTurnKey(id, turnId);
 
 /** Append `add` to `text` keeping at most TERM_MAX_CHARS, cutting at a line boundary when one is near. */
 export function appendCapped(text: string, add: string, max = TERM_MAX_CHARS): { text: string; truncated: boolean } {
@@ -56,7 +57,7 @@ export function reduceTerminal(s: TermState, ev: string, d: any, now = Date.now(
   }
   if (ev === "step" && d?.kind !== "thinking" && isBash(d?.tool) && typeof d?.id === "string") {
     if (typeof d.turnId === "string" && s.closedTurns?.includes(d.turnId)) return s;
-    const key = d.id as string;
+    const key = terminalTurnKey(d.id, typeof d.turnId === "string" ? d.turnId : undefined);
     const status = stepStatus(d.status);
     const cmd = typeof d.detail === "string" ? d.detail : "";
     const prev = s.items.find((c) => c.id === key);
@@ -80,7 +81,7 @@ export function reduceTerminal(s: TermState, ev: string, d: any, now = Date.now(
     const id = typeof d?.id === "string" ? d.id : "";
     const raw = typeof d?.text === "string" ? d.text : "";
     if (!id || !raw || (!d.taskId && typeof d.turnId === "string" && s.closedTurns?.includes(d.turnId))) return s;
-    const key = keyOf(id, typeof d.taskId === "string" ? d.taskId : undefined);
+    const key = keyOf(id, typeof d.taskId === "string" ? d.taskId : undefined, typeof d.turnId === "string" ? d.turnId : undefined);
     const add = stripAnsi(raw);
     const err = d?.stream === "stderr";
     const prev = s.items.find((c) => c.id === key);

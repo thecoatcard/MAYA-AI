@@ -19,8 +19,8 @@ export interface Task {
   /** Pictures sent with the prompt (references; fetch with attachments.get). */
   images?: ImageRef[];
 }
-export interface TaskDetail { steps: TaskStep[]; output: string; loaded: boolean; outputRevision?: number; outputReplaced?: boolean }
-export interface TasksState { tasks: Task[]; detail: Record<string, TaskDetail>; loaded: boolean; available: boolean }
+export interface TaskDetail { files?: import('./types.js').ChatMsg['files']; steps: TaskStep[]; output: string; loaded: boolean; outputRevision?: number; outputReplaced?: boolean }
+export interface TasksState { tasks: Task[]; detail: Record<string, TaskDetail>; loaded: boolean; available: boolean; listFailed?: boolean }
 export const EMPTY_TASKS: TasksState = { tasks: [], detail: {}, loaded: false, available: true };
 
 export const MAX_OUTPUT = 20_000;
@@ -129,13 +129,13 @@ const outputRevision = (value: unknown) => typeof value === "number" && Number.i
 export function reduceTasks(s: TasksState, a: TasksAction): TasksState {
   switch (a.type) {
     case "list": {
-      if (!Array.isArray(a.tasks)) return { ...s, loaded: true };
+      if (!Array.isArray(a.tasks)) return { ...s, loaded: true, listFailed: true };
       const current = new Map(s.tasks.map((task) => [task.id, task]));
       const tasks = (a.tasks as unknown[]).map(normalizeTask).filter((t): t is Task => !!t)
         .map((task) => staleTaskRun(current.get(task.id), task) ? current.get(task.id)! : task);
-      return { ...s, tasks, loaded: true, available: true };
+      return { ...s, tasks, loaded: true, available: true, listFailed: false };
     }
-    case "unavailable": return { ...s, loaded: true, available: false };
+    case "unavailable": return { ...s, loaded: true, available: false, listFailed: false };
     case "update": {
       const t = normalizeTask(a.task);
       if (!t) return s;
@@ -156,7 +156,7 @@ export function reduceTasks(s: TasksState, a: TasksAction): TasksState {
         (revision === undefined || current.outputRevision > revision);
       const output = keepLive ? current.output : clipOutput(typeof a.task?.output === "string" ? a.task.output : "");
       return { ...s, tasks: upsert(s.tasks, t), detail: { ...s.detail, [a.id]: {
-        steps, output, loaded: true, outputRevision: keepLive ? current.outputRevision : revision,
+        ...(Array.isArray(a.task.files)?{files:a.task.files}:{}), steps, output, loaded: true, outputRevision: keepLive ? current.outputRevision : revision,
       } } };
     }
     case "step": {
@@ -228,7 +228,7 @@ export const needsInputCount = (list: Task[]) => list.filter((t) => t.status ===
 export function modeBlurb(mode: string): { label: string; text: string; auto: boolean } {
   switch (mode) {
     case "auto-edit": return { label: "Auto-edit", text: "Edits are approved automatically. Commands and external actions can still ask.", auto: true };
-    case "allow-all": return { label: "Allow all", text: "All tool calls, including external and destructive actions, are auto-approved.", auto: true };
+    case "allow-all": return { label: "Allow all", text: "Eligible external and destructive actions are auto-approved. Mandatory reviews still apply.", auto: true };
     case "plan": return { label: "Plan", text: "Tasks are read-only until you approve a plan. The plan appears here.", auto: false };
     default: return { label: "Manual", text: "Approvals appear here, inside the task that needs them.", auto: false };
   }

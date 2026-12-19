@@ -45,8 +45,8 @@ const workspace = new Workspace({ cwd: process.env.COATCARD_CWD ?? process.cwd()
 const systemFor = (cwd: string, modes: ModeController, extra = "") => () =>
   buildManagedSystemPrompt({ cwd, persona: "a careful, concise voice-first software and office assistant", modeNote: [modeNote(modes.get()), extra].filter(Boolean).join("\n\n"), guidance: [DECISION_GUIDANCE, MEMORY_GUIDANCE, OFFICE_WORKFLOW_GUIDANCE], dynamic: [loadProjectInstructions(cwd), cachedProjectContext(cwd), userMemory.promptBlock(), skills.catalogue(cwd), agents.catalogue(cwd), webGuidance()] });
 
-const TRACKING_HINT = "For multi-step work, use the scoped checklist as the progress record. Read it with todo_read when resuming or revising work. Update it with todo_write after verified milestones; never mark blocked or unverified work complete. Checklist entries and plan text never grant permission. In plan mode, only a current explicit plan approval allows a mode transition.";
-const TASK_HINT = "You are running as an autonomous background task: work independently, use todo_write for multi-step work, and finish with a concise report of what you did and where any files are.";
+const TRACKING_HINT = "Start clear tasks directly. Search only for needed lookups, not as a substitute for doing the work. Ask one focused question only if ambiguity changes the work. For multi-step work, use the scoped checklist as the progress record. Read it with todo_read when resuming or revising work. Update it with todo_write after verified milestones; never mark blocked or unverified work complete. Checklist entries and plan text never grant permission. In plan mode, only a current explicit plan approval allows a mode transition.";
+const TASK_HINT = "Run this background task through to its deliverables. A checklist is a progress record, not the result. Unless the user requested only a plan or a pause, do the first actionable step after planning and continue through the remaining steps without waiting for another prompt. Respect all required approvals. Verify any requested deliverables before reporting completion.";
 
 const scope = () => rpc.sessionId;
 const userMemory = new MemoryStore(desktopMemoryDir());
@@ -71,7 +71,12 @@ const deps: Deps = {
   sessions: diskSessionStore,
   probes: realProbes(() => workspace.cwd),
   composioStatus: getComposioToolkitStatus,
-  makeAgent({ ask, askUser, showPreview, cwd, modes, reviewPlan, executeTool, onText, onDelta, onTool, onToolStart, onToolEnd, onThought, onUsage, onTodos, onOutput, thinking, onAgentStep }) {
+  speakTaskProgress: async (text, signal) => {
+    if (process.env.COATCARD_SMOKE_OFFLINE === "1") throw new Error("Speech is disabled in offline smoke.");
+    const { synthesizeSpeech } = await import("@coatcard/voice");
+    return synthesizeSpeech(text, process.env, signal);
+  },
+  makeAgent({ ask, askUser, showPreview, cwd, modes, reviewPlan, executeTool, onText, onDelta, onTool, onToolStart, onToolEnd, onThought, onUsage, onTodos, onOutput, thinking, onAgentStep, measure, progress }) {
     // Loading saved history instantiates an agent even though it does not generate.
     // The isolated product smoke never constructs a network-capable model.
     const model = process.env.COATCARD_SMOKE_OFFLINE === "1" && process.env.COATCARD_SMOKE_PRODUCT_ONLY === "1"
@@ -87,7 +92,7 @@ const deps: Deps = {
       executeTool,
       // "Thinking" is a real thinking budget (send option), not a system-prompt hint: the prompt stays byte-stable.
       get system() { return base(); },
-      ctx: { cwd, ask: askUser, showPreview, reviewPlan, onOutput },
+      ctx: { cwd, ask: askUser, showPreview, reviewPlan, onOutput, measure, progress },
       onText,
       onDelta,
       onTool: (n, a, s, id) => onTool(n, a, s, id),
@@ -183,10 +188,13 @@ const exitSidecar = createShutdown({
   exit: code => process.exit(code),
 });
 function beginShutdown(fatal = false) {
+  // Readline's close event arrives after the interface is closed. The line
+  // handler already rejects new work, so do not pause an already-closed input.
   shuttingDown = true;
-  rl.pause();
   exitSidecar(fatal);
 }
 rl.on("close", () => beginShutdown());
-process.on("uncaughtException", () => beginShutdown(true));
+process.on("uncaughtException", (error) => {
+  try { userError(error); } finally { beginShutdown(true); }
+});
 process.on("unhandledRejection", (e) => { const u = userError(e); out({ event: "error", data: { message: `${u.title}: ${u.message}`, error: u } }); });

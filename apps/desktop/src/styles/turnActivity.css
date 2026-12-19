@@ -46,3 +46,8 @@ html[data-motion="full"] :is([data-turn-phase="preparing"], [data-turn-phase="th
 @media (prefers-reduced-motion: reduce) {
   html[data-motion="full"] :is([data-turn-phase="preparing"], [data-turn-phase="thinking"], [data-turn-phase="working"], [data-turn-phase="writing"]) .turn-activity-mark i { animation: none; }
 }
+.mail-results { margin-block: .75rem; overflow-wrap: anywhere; }
+.mail-results summary { cursor: pointer; font-weight: 600; }
+.mail-results ol { padding-inline-start: 1.6rem; }
+.mail-results li { padding-block: .5rem; border-bottom: 1px solid color-mix(in srgb, currentColor 12%, transparent); }
+.mail-results li div, .mail-results li p { margin: .2rem 0; font-size: .92em; opacity: .85; }

@@ -33,6 +33,14 @@ export const SbButton = forwardRef<HTMLButtonElement, BtnProps>(function SbButto
 
 /* ---------------- left ---------------- */
 
+export function recentFolderLabels<T extends { path: string; name?: string }>(recent: readonly T[]) {
+  const names = new Map<string, number>();
+  const key = (entry: T) => (entry.name || entry.path).trim().toLowerCase();
+  for (const entry of recent) names.set(key(entry), (names.get(key(entry)) ?? 0) + 1);
+  return recent.map(entry => ({ entry, label: (names.get(key(entry)) ?? 0) > 1
+    ? (entry.name || entry.path) + " (" + entry.path + ")" : entry.name || entry.path }));
+}
+
 export function WorkspaceItem() {
   const { ws } = useApp();
   const wb = useWorkbench();
@@ -43,7 +51,7 @@ export function WorkspaceItem() {
     const r = btn.current!.getBoundingClientRect();
     const recent = (ws.workspace?.recent ?? []).slice(0, 8);
     menu.openAt(r.left, r.top - 4, [
-      ...recent.map((x) => ({ id: `r:${x.path}`, label: x.name || x.path, icon: x.path === ws.workspace?.cwd ? <CheckIcon size={14} /> : undefined, onSelect: () => { if (x.path !== ws.workspace?.cwd) wb.pickWorkspace(x.path); } })),
+      ...recentFolderLabels(recent).map(({ entry: x, label }) => ({ id: `r:${x.path}`, label, icon: x.path === ws.workspace?.cwd ? <CheckIcon size={14} /> : undefined, onSelect: () => { if (x.path !== ws.workspace?.cwd) wb.pickWorkspace(x.path); } })),
       ...(recent.length ? [{ id: "sep", separator: true as const }] : []),
       { id: "browse", label: "Choose another folder…", icon: <FolderIcon size={14} />, onSelect: wb.openWorkspace },
       { id: "index", label: "Workspace index settings", onSelect: () => openSettingsSection(wb, "files") },
@@ -57,6 +65,11 @@ export function WorkspaceItem() {
   );
 }
 
+export async function copyBranchNotice(branch: string, copy = copyText) {
+  const copied = await copy(branch).catch(() => false);
+  return { text: copied ? 'Copied branch name "' + branch + '".' : "Could not copy the branch name.", tone: copied ? "ok" as const : "warn" as const, key: "copy-branch" };
+}
+
 export function BranchItem() {
   const info = useProjectInfo();
   const g = info?.git;
@@ -64,7 +77,8 @@ export function BranchItem() {
   const dirty = gitDirty(g);
   const parts = [g.staged ? `${g.staged} staged` : "", g.modified ? `${g.modified} modified` : "", g.untracked ? `${g.untracked} untracked` : "", g.deleted ? `${g.deleted} deleted` : "", g.conflicts ? `${g.conflicts} conflicts` : ""].filter(Boolean);
   const detail = dirty ? parts.join(", ") || "uncommitted changes" : "clean";
-  const copy = async () => { notify.push({ text: (await copyText(g.branch!)) ? `Copied branch name “${g.branch}”.` : "Could not copy the branch name.", tone: "ok", key: "copy-branch" }); };
+  const branch = g.branch;
+  const copy = async () => { notify.push(await copyBranchNotice(branch)); };
   return (
     <SbButton label={`Git branch ${g.branch}, ${detail}. Click to copy the name`} tip={`Branch ${g.branch} (${detail})\nClick to copy the branch name`} tone={g.conflicts ? "bad" : undefined} onClick={() => void copy()}>
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="2.2" /><circle cx="6" cy="18" r="2.2" /><circle cx="18" cy="8" r="2.2" /><path d="M6 8.2v7.6M18 10.2c0 4-6 3-11 6.3" /></svg>
@@ -128,8 +142,13 @@ export function BackendItem() {
   const { ws } = useApp();
   const st = ws.backend;
   const text = st === "ready" ? "Backend ready" : st === "offline" ? "Backend not responding" : "Connecting to backend";
+  const refresh = async () => {
+    const checked = await ws.refreshWorkspace();
+    if (!checked) return;
+    notify.push({ text: checked === "ready" ? "Backend ready." : "Backend not responding.", tone: checked === "ready" ? "ok" : "warn", key: "backend" });
+  };
   return (
-    <SbButton label={`${text}. Click to check again`} tone={st === "ready" ? "ok" : st === "offline" ? "bad" : "warn"} onClick={() => { ws.refreshWorkspace(); notify.push({ text: `${text}.`, tone: st === "ready" ? "ok" : "warn", key: "backend" }); }}>
+    <SbButton label={`${text}. Click to check again`} tone={st === "ready" ? "ok" : st === "offline" ? "bad" : "warn"} onClick={() => void refresh()}>
       {st === "ready" ? <CheckCircleIcon size={14} /> : st === "offline" ? <AlertIcon size={14} /> : <SpinnerIcon size={14} className="spin" />}
       <span className="sb-text">{st === "ready" ? "Ready" : st === "offline" ? "Offline" : "Connecting"}</span>
     </SbButton>

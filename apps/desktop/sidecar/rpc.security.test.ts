@@ -107,7 +107,7 @@ describe("voice lifecycle", () => {
     await call(s.rpc, "voice.stop");
     await st;
     expect(s.sessions[0].close).toHaveBeenCalled();
-    expect((await call(s.rpc, "voice.text", { text: "hi" })).error).toMatch(/not started/);
+    expect((await call(s.rpc, "voice.text", { text: "hi" })).result).toEqual({ ok: false, code: "unavailable" });
   });
   it("stale session events are ignored after restart", async () => {
     const s = setup();

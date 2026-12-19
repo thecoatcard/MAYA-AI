@@ -314,6 +314,11 @@ export const createPptx: Tool = {
             if (chunk.length) slide.addText(runsFor(chunk, size, font, ink), { x, y: BODY_TOP + 0.5, w: cw, h: hh, valign: "top", fit: "shrink" });
           });
         }
+        if (items.length || s.table?.length || hasVisual) {
+          // The columns used all available space. Preserve the remaining
+          // accepted content on continuation slides rather than dropping it.
+          slides.splice(idx + 1, 0, { ...s, title: s.title + " (continued)", layout: "content", columns: undefined, notes: undefined });
+        }
         continue;
       }
 

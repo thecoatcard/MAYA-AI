@@ -1,6 +1,6 @@
 /** Tool name -> human label and icon key. One place; unknown tools are prettified. */
 const LABELS: Record<string, string> = {
-  create_pptx: "Creating PowerPoint", create_docx: "Creating Word document", create_xlsx: "Creating spreadsheet", create_pdf: "Creating PDF",
+  render_file: "Generating and verifying file", create_pptx: "Creating PowerPoint", create_docx: "Creating Word document", create_xlsx: "Creating spreadsheet", create_pdf: "Creating PDF",
   merge_pdf: "Merging PDFs", read_document: "Reading document", read_file: "Reading file", write_file: "Writing file", edit_file: "Editing file",
   glob: "Listing files", bash: "Running command", gmail_search: "Searching Gmail", gmail_read: "Reading Gmail",
   gmail_preview: "Previewing email", gmail_send: "Sending email", gmail_draft: "Saving email draft", decide: "Making a decision", spawn_agent: "Running sub-agent", todo_write: "Updating plan", ask_user: "Asking you", web_search: "Searching the web", web_fetch: "Reading web page",

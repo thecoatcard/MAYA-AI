@@ -29,7 +29,7 @@ describe("error events", () => {
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       const fetchImpl = vi.fn<typeof fetch>(async () => new Response(null, { status: 503, headers: { "x-request-id": requestId } }));
-      const model = aimagicPool({ token: "fixture-gateway-token", models: ["test"], fetchImpl }, { maxWaitMs: 0 });
+      const model = aimagicPool({ token: "fixture-gateway-token", models: ["gemini-3.5-flash-lite"], fetchImpl }, { maxWaitMs: 0 });
       const s = setup(null, model);
       await s.rpc.handle({ method: "chat.send", params: { text: "fixture" } });
       await until(() => s.events.some(e => e.event === "chat.done"));

@@ -145,7 +145,7 @@ export function AgentsSection() {
             ))}
           </div>
         )}
-        <p className="set-hint">Manual, Auto-edit and Plan are remembered for each folder. Allow all auto-approves every tool call and resets when the app restarts or you switch folders.</p>
+        <p className="set-hint">Manual, Auto-edit and Plan are remembered for each folder. Allow all runs eligible tools without asking, but mandatory reviews still apply. It resets when you restart or switch folders.</p>
         {mode.error && <p className="inline-err" role="alert">{mode.error}</p>}
       </Group>
       <Group title="Plan mode">

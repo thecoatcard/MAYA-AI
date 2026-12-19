@@ -1,0 +1,53 @@
+# Maya agent execution audit
+17 December 2026 · Desktop baseline `4a9174e` · AiMagicBackend [1440fc3](https://github.com/thecoatcard/AiMagicBackend/commit/1440fc322d48aa56778df1d5d3161d889785dd79)
+
+## Findings from the reproduction
+
+**Fact.** The initial Gmail request took **71.54 seconds** to finish with no email list. The actual execute request took **1.87 seconds** and returned HTTP 502. No usable messages came back in that run. The request was marked completed after the model answered. The desktop did not show an intermediate result.
+
+| Baseline observation | Elapsed or duration |
+| --- | ---: |
+| First model stream headers | 2.29 s |
+| Action search | 3.66 s |
+| Second model request to headers | 12.37 s |
+| Schema read | 1.13 s |
+| Third model request to headers | 10.92 s |
+| Failed action finished | 32.35 s elapsed |
+| Final reply visible | 71.54 s elapsed |
+
+**Fact.** A fresh account check showed Gmail and Notion disconnected. Both the exact status route and the app catalogue agreed. The old 1.25 s preflight could expire before an actual status response. It also missed the conversational wording in the example. The old search coalesced concurrent reads and discarded the promise when complete. Each subsequent search or schema request could cost another network call and another model turn. The desktop allowed a further 30 s of cooldown waiting after gateway retries. See baseline `apps/desktop/sidecar/rpc.ts:854`, `packages/tools-agent/src/composio.ts:113-120` and `packages/models/src/pool.ts:244`.
+
+**Fact.** Text input refused another send while busy, RPC serialized the mutable conversation including save, and Live refused work while chat was active. See baseline `apps/desktop/src/hooks/useChat.ts:304` and `apps/desktop/sidecar/rpc.ts:908,1282`. Independent read tools in one model reply already had bounded concurrency. The issue across user requests was separate.
+
+**Unconfirmed.** The original incident has no captured provider payload in this audit. The current account state cannot establish why that historical request failed. The baseline 502 alone cannot identify the upstream failure or prove that Gmail ran.
+
+## What changed
+
+1. **Routing and planning.** `packages/core/src/prompt.ts:223` and `packages/core/src/agent.ts:190-251` skip tools for short greetings and simple definition questions in a text-only conversation. Complex work can raise thinking. The normal loop continues through dependent actions, with the existing 25-step default and bounded parallel reads. Dynamic risks and reviewed actions run in order (`agent.ts:333-376`).
+2. **Model compatibility.** The desktop used a general pool, without a separate verified tool route. Its settings defaults (`apps/desktop/sidecar/env.ts:5`) are not proof of which model served a request. With no model override, the gateway chooses. The observed automatic model was Gemini 3.5 Flash Lite. It returned native calls, as did Gemini 3.1 Flash Lite in an explicit test. The connected account did not demonstrate a chat-only model causing the failure. `packages/models/src/capabilities.ts:1` and `pool.ts:246,324-329,465,548` rank eligible configured models and remove the extra desktop cooldown wait. `aimagic.ts:405-415,445,492` checks the actual returned model before accepting a tool turn, including before streaming text. A continuation can use the same signed caller. Fallback across models uses portable history. Models outside the reviewed list fail closed for tool work. An automatic route still depends on server availability.
+3. **Live.** The verified Gemini 3.8 Live path uses the native `maya_chat` handoff to the desktop agent. Live and text share tool permissions. The earlier production test used a synthetic lookup value. Spoken independent checks require a matching user transcript (`apps/desktop/sidecar/rpc.ts:1366-1377`). See Google's [function calling](https://ai.google.dev/gemini-api/docs/function-calling) and [Live tools](https://ai.google.dev/gemini-api/docs/live-tools) documentation.
+4. **Discovery and scope.** `packages/tools-agent/src/composio.ts:95,126-187,258-346` keeps at most 24 compact searches for 60 s and 64 receipts with schemas bounded by the broker proof expiry. Cache ownership includes login and endpoint. Connection changes, permissions and failed actions invalidate metadata. A disconnected app drops its own cached receipts. Same-owner reads share pending requests. The first candidate can include its schema. Another candidate can be selected by exact name. Account status and message contents are never cached as metadata.
+5. **Authorization and execution.** `packages/core/src/types.ts:24,77-81`, `tool-executor.ts:31-84` and `packages/tools-agent/src/composio.ts:284,358-401` gate execution on discovery, check basic schema consistency, retain permission prompts and prevent repeat dispatch of the same action and arguments within a send. The server remains responsible for full validation. Discovery grants no permission. Older catalogues without proofs retain compatibility. Metadata and execution deadlines are 20 s and 60 s. A timeout after dispatch leaves the outcome uncertain. Maya does not automatically repeat that action.
+6. **Results.** `packages/tools-agent/src/connectorResults.ts:5-65` checks explicit inbox scope and count for recognized recent-mail requests, rejects failed or malformed results including failures within HTTP 200, and normalizes sender, subject, date and preview. The model chooses the action and parameters. An empty list is a valid result. List summaries avoid full bodies, and a full view remains available. The desktop receives up to ten rows as plain React text before final inference. See [Composio Gmail](https://docs.composio.dev/toolkits/gmail).
+7. **Concurrency.** `apps/desktop/shared/independent.ts:3`, `sidecar/composio.ts:11` and `sidecar/rpc.ts:838-882,911-955,1032-1046` under `apps/desktop` allow two independent metadata checks alongside one conversation. Each has a turn ID, cancellation owner, account guard and deadline. Status reads use the broker directly. A connection is never described as proof of content access. Progress questions during a main turn read the latest real event. The transcript append waits for the agent to release history. Arbitrary writes, attached prompts and ambiguous follow-ups stay serialized.
+8. **Progress and ownership.** `apps/desktop/sidecar/server.ts:74-95`, `turn.ts:68-75,135-144,222-224` and `rpc.ts:520,710-717` send milestones through the existing event channel. No extra model generates updates. Connector activity labels exclude arguments. Under `apps/desktop/src`, see `components/Composer.tsx:147,198`, `hooks/useChat.ts:108-153,249-281,312,393`, `hooks/useTurns.ts:79`, `components/MessageList.tsx:143-154`, `styles/turnActivity.css`, `lib/types.ts:9` and `lib/message.ts:27-37`. Stop targets the most recent active turn. Deltas, resets, retry targets and terminal events keep their original owner. A failed summary leaves available rows expanded.
+
+## Timings and tests
+
+The local Electron harness used the existing signed-in gateway, the real RPC, Agent, permission and model code, and an in-memory conversation. The initial reproduction used a connector-only registry. The final automatic-model run used 31 desktop tools with unrelated actions disabled. This was a sidecar integration check plus a separate React static-render test. It did not operate a packaged desktop window. Measurements are individual runs, not averages.
+
+| Scenario | Observed result |
+| --- | --- |
+| A. Explain Java | Baseline failed at 27.59 s. Final run completed at 4.38 s with one Gemini 3.5 Flash Lite turn, zero calls. |
+| B. Last 10 received emails, real account | Baseline 71.54 s with a 502. Updated run returned a connection prompt at 2.20 s, with no inference or mailbox execution. This measures time to a useful disconnected result. A successful real-mail fetch remains unverified. |
+| B. Controlled mailbox | Real gateway, discovery and schema. The harness supplied connected status and ten synthetic messages in place of executing Gmail. Gemini 3.5 Flash Lite selected the inbox label and count 10, rows arrived at 18.15 s and a ten-row table finished at 30.03 s. A separate 3.1 Flash Lite run showed rows by 10.87 s and finished at 29.48 s. |
+| C and D. Parallel Notion check | Started at 0.38 s during Gmail. Notion independently reported disconnected in 1.83 s. Both finished by 2.21 s under separate turn IDs. No Notion content operation was attempted. |
+| E. Failure handling | Live 502 and intermittent gateway 503s observed. A 503 after rows arrived did not repeat the action. Controlled cases covered permission denial, expired access, 401, blocked actions, malformed lists, an empty inbox, timeouts, stale account state and cancellation. |
+
+For the 31-tool synthetic run, initialization took 6 ms, queue 3 ms, selection rounded to 0 ms, inference 26,653 ms across three calls, search 2,240 ms, schema 1,018 ms, automated review 4 ms, synthetic execution 2 ms and processing 1 ms. Sidecar total was 29,972 ms. Harness wall time includes request setup. Real mailbox and human review latency were not measured. Inference includes transport, stream consumption and retries. Tool totals overlap their component timings. The numeric `turn.end.timings` envelope also reports cache hit counters when applicable. See `packages/core/src/agent.ts:287,476` and `apps/desktop/sidecar/turn.ts:222`.
+
+**Verification.** The focused suite passed 812 tests in 77 files with 2 skipped. It includes core, models, sidecar, renderer ownership and actual server-rendered mailbox rows. Important cases are in `packages/models/src/aimagic.test.ts:15-42`, `apps/desktop/sidecar/composio.test.ts:8-108`, `rpc.features.test.ts:585-624`, `apps/desktop/src/components/connectorRows.test.tsx:5`, `chatUx.test.tsx:163` and `hooks/useTurns.test.ts:7`. Existing fixtures were aligned with current voice receipts, rejected provider finishes, model verification, cached schemas and retry message objects.
+
+The wider run recorded 3,083 passing, 3 skipped and 3 failing assertions in unchanged areas (`packages/tools-web/src/html.test.ts`, `apps/desktop/electron/openPolicy.test.ts`, `apps/desktop/src/chatCanvas.test.ts`). Windows also held a temporary directory open during `packages/tools-fs/src/fs.test.ts:22` cleanup. All 14 assertions in that file passed on an isolated rerun, with the cleanup error still present. The focused run was repeated after the final scope and rendering checks were added.
+
+**Release status.** The earlier backend fix is on Render and GitHub main. The desktop changes are local. No credentials, mailbox contents or temporary live-test harness are included in this report or patch.

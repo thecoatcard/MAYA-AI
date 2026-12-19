@@ -16,16 +16,17 @@ import type { LivePilotTools } from "@coatcard/voice";
 import type { FilePilotEffects } from "@coatcard/tools-fs";
 import { WorkspaceRunLedger } from "./workspace-run-ledger.js";
 import { guardedWorkerStatus } from "./guarded-workers.js";
-import type { AgentOptions } from "@coatcard/core";
+import type { AgentOptions, AgentSendOptions } from "@coatcard/core";
 import { LiveStartFailure } from "../shared/liveAvailability.js";
 import { RagManager, type RagApi } from "./rag.js";
 import { redactSecrets, jobOutput, killJob, listJobsFor, onJobEvent, shutdownJobs, stripAttachments } from "@coatcard/tools-fs";
 import { splitAttachments } from "../shared/inlineAttachments.js";
+import { independentRequest, appLabel } from "../shared/independent.js";
 import { ActivityLog, summarizeArgs } from "./activity.js";
 import { listArtifacts } from "./artifacts.js";
-import { deleteArtifact, previewArtifact, renameArtifact, revealArtifact } from "./artifactOps.js";
+import { renderedFiles, downloadRender, deleteArtifact, previewArtifact, renameArtifact, revealArtifact } from "./artifactOps.js";
 import { CONNECTION_IDS, TEST_TIMEOUT_MS, connectionStatus, testConnection, type Probes } from "./connections.js";
-import { COMPOSIO_MANUAL_STATUS_MS, composioRequest, connectorIntent, reviewedComposioActions, setComposioReadTrust,
+import { COMPOSIO_MANUAL_STATUS_MS, composioRequest, connectorIntent, invalidateComposioMetadata, reviewedComposioActions, setComposioReadTrust,
   type ConnectorToolkit, type ToolkitConnectionStatus } from "./composio.js";
 import { SECRETS_UNAVAILABLE, SecretsApplier } from "./secrets.js";
 import { settingsFromEnv } from "./env.js";
@@ -33,6 +34,7 @@ import { memoryGet, memorySet, MEMORY_FILE, MEMORY_MAX_BYTES } from "./memory.js
 import { autoTitle, memorySessionStore, type SessionStore } from "./sessions.js";
 import { TaskManager, TASK_LIMITS, type TaskAgentHandlers as TaskManagerHandlers, type TaskAgentLike, type TaskTodo } from "./tasks.js";
 import { TurnTracker, VoiceSteps, type TurnOutcome } from "./turn.js";
+import { VoiceTaskProgress, voiceTaskFollowUp, voiceTaskIntent, voiceConnectorScope, validateVoiceConnector, voiceChecklistIntent, voiceChecklistShouldPause } from "./voiceTaskProgress.js";
 import { Workspace } from "./workspace.js";
 import { handleSkills, isSkillsMethod, skillSchemas } from "./skills.js";
 import { AgentManager, type ModelProvider, type ToolInfo } from "@coatcard/core";
@@ -75,7 +77,7 @@ export type VoiceAudioEndReceipt = { ok: true; state: "queued" | "no_audio" } | 
 export interface VoiceSessionLike { sendAudio(p: Uint8Array): boolean | void; endAudio?(): VoiceAudioEndReceipt | void; sendText(t: string): VoiceTextReceipt | void; close(): void; closeGracefully?(): void }
 export type DeltaLike = { type: "text"; text: string } | { type: "thought"; text: string } | { type: "reset" };
 export interface TextAgentLike {
-  send(text: string, opts?: { thinking?: boolean; images?: ImagePart[] }): Promise<string>;
+  send(text: string, opts?: AgentSendOptions): Promise<string>;
   abort?(): void;
   /** Live conversation history (the real Agent exposes it); needed for sessions. */
   history?: Message[];
@@ -100,6 +102,8 @@ export interface AgentHandlers {
   onDelta(d: DeltaLike): void;
   onTool(n: string, a: unknown, s: string, callId?: string): void;
   onToolStart(n: string, a: unknown, callId: string): void;
+  measure?(stage: string, ms: number): void;
+  progress?(phase: string, message: string, rows?: unknown[]): void;
   onToolEnd(n: string, a: unknown, info: { ok: boolean; ms: number; error?: string; denied?: boolean; revised?: boolean; feedback?: string; approvedBy?: ApprovedBy }, callId?: string): void;
   /** Thought summary of the current reply (cumulative text); final=true once with the full text. */
   onThought(text: string, final: boolean): void;
@@ -153,6 +157,7 @@ export interface Deps {
   env?: NodeJS.ProcessEnv;
   probes?: Probes;
   composioStatus?: (toolkit: string, signal: AbortSignal) => Promise<ToolkitConnectionStatus>;
+  speakTaskProgress?: (text: string, signal: AbortSignal) => Promise<SpeechAudio>;
   /** Codebase indexing (@coatcard/rag). Absent = rag.status reports "disabled". */
   rag?: RagApi;
   /** Persistent per-user memory (default: <COATCARD_USER_DATA | ~/.coatcard-desktop>/memory.json). */
@@ -201,7 +206,7 @@ const modeEnum = z.enum(PERMISSION_MODES as unknown as [PermissionMode, ...Permi
 const taskScope = (id: string) => `task-${id}`;
 const schemas = {
   "chat.send": z.object({ text: z.string().max(LIMITS.chatText), thinking: z.boolean().optional(), images: imagesInput.optional(), submissionId: z.string().regex(/^[a-z0-9-]{1,64}$/i).optional() }).refine((v) => v.text.length >= 1 || (v.images?.length ?? 0) > 0, { message: "text must not be empty" }),
-  "chat.abort": empty,
+  "chat.abort": z.object({ turnId: z.string().min(1).max(64).optional() }).strict().default({}),
   "workspace.get": empty,
   "workspace.set": z.object({ path: z.string().min(1).max(LIMITS.path) }),
   "sessions.list": empty,
@@ -227,7 +232,8 @@ const schemas = {
   "artifacts.rename": z.object({ path: z.string().min(1).max(LIMITS.path), newName: z.string().max(200) }),
   "artifacts.delete": z.object({ path: z.string().min(1).max(LIMITS.path) }),
   "artifacts.reveal": z.object({ path: z.string().min(1).max(LIMITS.path) }),
-  "artifacts.preview": z.object({ path: z.string().min(1).max(LIMITS.path) }),
+  "artifacts.downloadRender": z.object({ id:z.string().uuid(), sha256:z.string().regex(/^[0-9a-f]{64}$/) }),
+  "artifacts.preview": z.object({ index:z.number().int().min(1).max(10000).optional(), path: z.string().min(1).max(LIMITS.path) }),
   "jobs.list": empty,
   "jobs.kill": z.object({ id: z.string().min(1).max(100) }),
   "jobs.output": z.object({ id: z.string().min(1).max(100), since: z.number().int().min(0).optional() }),
@@ -322,10 +328,13 @@ export class Rpc {
   private instagramDraft?: AbortController;
   private chatQueue: Promise<unknown> = Promise.resolve();
   private voiceTranscript: Message[] = [];
+  private voiceInput?: { utterance: number; text: string; typed?: boolean; handedOff?: boolean };
   private voiceUtterance = 0;
   private voiceEpochs = new WeakMap<Message, number>();
   private voiceSaveTimer?: ReturnType<typeof setTimeout>;
   private chatsInFlight = 0;
+  private checks = new Map<string, AbortController>();
+  private preflight?: AbortController;
   private thinkingOn = false;
   private voiceThinking = false;
   readonly modes: ModeController;
@@ -388,8 +397,8 @@ export class Rpc {
       newSession: async () => { this.assertIdle("start a new session"); await this.closeConversationVoice("new session"); this.resetConversation(); this.sid = this.newId(); this.emitSession(); return { id: this.sid }; },
     });
     this.plans = new PlanBroker(this.emit, {
-      onAsked: (_id, tid) => { this.activity.push("tool", "exit_plan_mode: waiting for plan approval", "waiting"); this.refreshWaiting(tid); },
-      onSettled: (_id, decision, tid) => { this.activity.push("tool", `exit_plan_mode: ${decision}`, decision); this.refreshWaiting(tid); },
+      onAsked: (_id, tid) => { if (!tid) this.turn?.progress("waiting-input", "Please review the plan before I continue."); this.activity.push("tool", "exit_plan_mode: waiting for plan approval", "waiting"); this.refreshWaiting(tid); },
+      onSettled: (_id, decision, tid) => { if (!tid) this.turn?.progress("resumed", "Checking what can continue after the plan decision."); this.activity.push("tool", `exit_plan_mode: ${decision}`, decision); this.refreshWaiting(tid); },
     });
     // Mode changes are surfaced (event + activity) and persisted per workspace (never allow-all, never the startup load itself).
     this.modes.subscribe((mode, reason, prev) => {
@@ -406,8 +415,9 @@ export class Rpc {
       if (prev === "plan" && reason === "user") this.plans.cancel("text");
     });
     this.questions = new QuestionBroker(this.emit, {
-      onAsked: (i) => { this.activity.push("tool", `ask_user: ${i.question.replace(/\s+/g, " ")}`, "waiting"); this.refreshWaiting(i.taskId); },
+      onAsked: (i) => { if (!i.taskId) this.turn?.progress("waiting-input", "I need your answer before I continue."); this.activity.push("tool", `ask_user: ${i.question.replace(/\s+/g, " ")}`, "waiting"); this.refreshWaiting(i.taskId); },
       onSettled: (i) => {
+        if (!i.taskId) this.turn?.progress("resumed", "Checking what can continue after your response.");
         this.activity.push("tool", `ask_user: ${i.question.replace(/\s+/g, " ")}`, i.outcome);
         this.refreshWaiting(i.taskId);
       },
@@ -450,7 +460,12 @@ export class Rpc {
 
   /** Keys/tokens changed (secrets.apply): new tasks/sessions pick them up at once; the chat agent is rebuilt (history kept) before its next turn. */
   secretsChanged(names: string[] = []) {
-    if (!names.length || names.some(n => n === "AIMAGIC_TOKEN" || n === "AIMAGIC_EMAIL" || n === "AIMAGIC_BASE_URL")) this.connectorScopeRevision++;
+    if (!names.length || names.some(n => n === "AIMAGIC_TOKEN" || n === "AIMAGIC_EMAIL" || n === "AIMAGIC_BASE_URL")) {
+      this.connectorScopeRevision++;
+      invalidateComposioMetadata();
+      for (const task of this.checks.values()) task.abort();
+      if (this.turn) this.abortChat();
+    }
     this.agentStale = true;
     this.emit("connections.changed", { names });
   }
@@ -507,6 +522,7 @@ export class Rpc {
     if (this.pending.size >= LIMITS.pendingPermissions) return Promise.resolve("deny" as Decision);
     const id = randomUUID();
     const turnId = origin === "voice" ? "voice" : origin === "text" ? this.turn?.id : undefined;
+    if (origin === "text") this.turn?.progress("authorization", "Please review the action before I continue.");
     this.emit("permission.request", { id, ...(turnId ? { turnId } : {}), tool: tool.name, risk: info?.risk ?? tool.risk, args, ...(info?.prefix ? { prefix: info.prefix } : {}), ...approvalNoteField(tool, args, this.workspace.cwd), ...(tool.editable?.length && preview ? { editable: tool.editable } : {}), ...previewField(preview), ...(taskId ? { taskId } : {}) });
     return new Promise<Decision | DecisionDetail>((resolve) => { this.pending.set(id, { resolve, origin, taskId, tool, args, cwd: this.workspace.cwd, patch: {} }); this.refreshWaiting(taskId); });
   };
@@ -561,7 +577,7 @@ export class Rpc {
   }
 
   private assertIdle(what: string) {
-    if (this.chatsInFlight > 0) throw new Error(`Cannot ${what} while a chat is running. Stop it first.`);
+    if (this.chatsInFlight > 0 || this.checks.size) throw new Error(`Cannot ${what} while a chat is running. Stop it first.`);
     if (this.tasks.runningCount() > 0) throw new Error(`Cannot ${what} while a task is running. Cancel it first.`);
   }
   private fail(err: unknown, owner?: { turnId: string; sessionId: string }) {
@@ -686,7 +702,7 @@ export class Rpc {
       thinking: () => this.thinkingOn,
       onText: (text) => { this.turnEmitted = true; this.turn?.addChars(text.length); this.emit("text", { text, turnId: this.turn?.id }); },
       onDelta: (d) => {
-        if (d.type === "reset") { this.deltaBuf = ""; this.turn?.discardReplyEstimate(); this.emit("text.reset", {}); return; }
+        if (d.type === "reset") { this.deltaBuf = ""; this.turn?.discardReplyEstimate(); this.emit("text.reset", { turnId: this.turn?.id }); return; }
         if (d.type === "thought") { this.turn?.thought(d.text, false); return; }
         this.deltaBuf += d.text;
         this.turn?.addChars(d.text.length);
@@ -695,20 +711,27 @@ export class Rpc {
       onTool: (name, args, status, callId) => {
         this.flushText(); // a tool call ends the streamed reply that preceded it
         this.turn?.toolStart(name, args, callId); // no-op when onToolStart already opened the step
+        if (status === "run") this.voiceProgress?.running(name);
         this.emit("tool", { name, args, status, turnId: this.turn?.id });
-        this.activity.push("tool", `${name} ${summarizeArgs(args)}`.trim(), status);
+        this.activity.push("tool", name.startsWith("composio_") ? name : `${name} ${summarizeArgs(args)}`.trim(), status);
       },
       onToolStart: (name, args, callId) => { this.turn?.toolStart(name, args, callId); },
+      measure: (stage, ms) => this.turn?.measure(stage, ms),
+      progress: (phase, message, rows) => this.turn?.progress(phase, message, rows),
       onToolEnd: (name, args, info, callId) => {
         this.turn?.toolEnd(name, args, info, callId);
-        if (info.ok && !info.revised) this.activity.push("tool", `${name} ${summarizeArgs(args)}`.trim(), "done");
+        if (info.ok && !info.revised) this.activity.push("tool", name.startsWith("composio_") ? name : `${name} ${summarizeArgs(args)}`.trim(), "done");
       },
       onThought: (text, final) => { this.turn?.thought(text, final); },
       onUsage: (u, info) => {
         if (info.interrupted) this.turn?.recordInterruptedUsage(u);
         else this.turn?.usage(u, info.ms, info.ttftMs);
       },
-      onTodos: (todos) => this.emit("todos", { todos: normalizeTodos(todos), turnId: this.turn?.id }),
+      onTodos: (todos) => {
+        const update = { todos: normalizeTodos(todos), turnId: this.turn?.id };
+        this.emit("todos", update);
+        this.voiceProgress?.observe("todos", update);
+      },
       onOutput: (c, id) => { if (id) this.emit("tool.output", { turnId: this.turn?.id, id, stream: c.stream, text: c.text }); },
       onAgentStep: (s) => this.emit("agent.step", agentStepEvent(s, { turnId: this.turn?.id })),
       onNotice: (message) => this.emit("notice", { level: "warn", message }),
@@ -729,6 +752,7 @@ export class Rpc {
     const a = this.agent;
     if (a?.history) a.history.length = 0;
     if (a && Array.isArray(a.todos)) a.todos.length = 0;
+    this.voiceTaskBrief = undefined;
     this.sid = undefined; this.sTitle = ""; this.sRenamed = false;
   }
 
@@ -787,6 +811,7 @@ export class Rpc {
   }
 
   private stopVoice(reason: string) {
+    this.voiceProgress?.stop();
     const v = this.voice;
     this.voice = undefined;
     this.voiceGen++;
@@ -820,16 +845,82 @@ export class Rpc {
     finally { signal.removeEventListener("abort", finish); }
   }
 
+  // Metadata reads have no model context, approval cards or effects. Only the
+  // transcript append waits for the active agent to finish mutating history.
+  private lastChatOutcome?: { sid: string; cwd: string; current: () => boolean; outcome: TurnOutcome };
+  private voiceProgress?: VoiceTaskProgress;
+  private voiceTaskBrief?: { text: string; sid: string; cwd: string; current: () => boolean; expires: number };
+
+  private previousChatOutcome() {
+    const last = this.lastChatOutcome;
+    return last && last.sid === this.sid && last.cwd === this.workspace.cwd && last.current() ? last.outcome : undefined;
+  }
+
+  private async independent(text: string, request: NonNullable<ReturnType<typeof independentRequest>>, voice?: AbortSignal) {
+    if (!this.sid) { this.sid = this.newId(); this.emitSession(); }
+    const sid = this.sid, cwd = this.workspace.cwd, current = this.connectorScope();
+    const ctrl = new AbortController();
+    const signal = voice ? AbortSignal.any([voice, ctrl.signal]) : ctrl.signal;
+    const turn = new TurnTracker(randomUUID().slice(0, 12), this.emit, Date.now, sid);
+    this.checks.set(turn.id, ctrl);
+    let outcome: TurnOutcome = "cancelled";
+    try {
+      let answer: string;
+      if (request.kind === "progress") {
+        const previous = this.previousChatOutcome();
+        answer = this.turn?.canCancel
+          ? this.voiceProgress?.summary || this.turn.update || "I'm still working. No step has finished yet."
+          : previous === "failed" ? "The previous request failed. It isn't still running."
+          : previous === "connection-required" ? "The previous request stopped because the app needs to be connected."
+          : previous === "cancelled" ? "The previous request was cancelled."
+          : previous === "completed" ? "The previous request finished. Its result is in chat."
+          : "There is no active chat task.";
+      } else {
+        const app = appLabel(request.toolkit);
+        turn.progress("checking", this.turn ? `I'll check the ${app} connection separately while the other task continues.` : `I'll check the ${app} connection.`);
+        const status = await this.toolkitStatus(request.toolkit, COMPOSIO_MANUAL_STATUS_MS, signal);
+        turn.measure("connectionMs", Date.now() - turn.startedAt);
+        signal.throwIfAborted();
+        answer = status === "connected" ? `${app} has an active connection. I haven't tested access to specific content.` :
+          status === "disconnected" ? `${app} isn't connected. Connect it in Settings under Connected Apps.` :
+          `I couldn't verify the ${app} connection. Check your sign-in or try again.`;
+        if (status === "unknown") outcome = "failed";
+      }
+      if (signal.aborted || !current() || this.sid !== sid) throw new DOMException("Cancelled", "AbortError");
+      if (outcome !== "failed") outcome = "completed";
+      this.emit("text", { text: answer, turnId: turn.id, sessionId: sid });
+      if (!voice && request.kind === "status") {
+        const pair: Message[] = [
+          { role: "user", createdAt: turn.startedAt, parts: [{ type: "text", text }] },
+          { role: "model", createdAt: Date.now(), parts: [{ type: "text", text: answer }] },
+        ];
+        this.chatQueue = this.chatQueue.then(async () => {
+          if (this.sid !== sid || !current() || this.workspace.cwd !== cwd) return;
+          const agent = this.getAgent();
+          (agent.history ??= []).push(...pair);
+          await this.autosave(agent, sid, cwd);
+        }).catch(() => this.fail(new Error("Could not save the connection check.")));
+      }
+      return answer;
+    } finally {
+      this.checks.delete(turn.id);
+      turn.end(outcome);
+      this.emit("chat.done", { sessionId: sid, turnId: turn.id, outcome });
+    }
+  }
+
   // Speech and typed turns use one agent, queue, tool registry and approval UI.
   // A model-supplied request is never interpreted as a slash command or an @file expansion.
-  private queueChat(text: string, thinking: boolean, imageParts: ImagePart[], voice?: { gen: number; signal: AbortSignal }, toolkit?: ConnectorToolkit) {
+  private queueChat(text: string, thinking: boolean, imageParts: ImagePart[], voice?: { gen: number; signal: AbortSignal; connector?: string; checklist?: "new" | "resume"; planOnly?: boolean }, toolkit?: ConnectorToolkit) {
     const cwd = this.workspace.cwd;
     const connectorCurrent = this.connectorScope();
     const abort = () => {
       if (turn && this.turn === turn) this.abortChat();
     };
     this.refreshAgentIfStale();
+    const initializing = Date.now();
     const agent = this.getAgent();
+    const initializationMs = Date.now() - initializing;
     void this.flushVoiceTranscript();
     // The session is created lazily with the first message; later turns keep appending to it.
     if (!this.sid) { this.sid = this.newId(); this.sTitle = ""; this.sRenamed = false; this.emitSession(); }
@@ -838,20 +929,59 @@ export class Rpc {
     this.chatsInFlight++;
     let turn: TurnTracker | undefined;
     let outcome: TurnOutcome = "interrupted";
+    let narration: VoiceTaskProgress | undefined;
     // Background + serialized: UI stays responsive while a permission card is open, and the agent is never re-entered.
     const run = this.chatQueue
       .then(async () => {
-        if (voice?.signal.aborted || (voice && voice.gen !== this.voiceGen)) throw new Error("Voice cancelled");
+        if (voice?.signal.aborted || (voice && voice.gen !== this.voiceGen) ||
+            this.sid !== sid || this.workspace.cwd !== cwd || !connectorCurrent()) {
+          throw new DOMException("Conversation changed or cancelled", "AbortError");
+        }
         this.turnEmitted = false;
         this.deltaBuf = "";
-        turn = this.turn = new TurnTracker(randomUUID().slice(0, 12), this.emit, Date.now, sid);
+        const previous = this.voiceTaskBrief;
+        const brief = !imageParts.length && voiceTaskFollowUp(text) && previous && previous.sid === sid &&
+          previous.cwd === cwd && previous.current() && previous.expires > Date.now() ? previous : undefined;
+        const prompt = brief
+          ? "Continue or revise the same task in this conversation. Verify saved work and the current checklist before changing anything. Do not restart, repeat completed effects, or treat this as new permission. Original task: " +
+            JSON.stringify(brief.text) + ". Current user follow-up: " + JSON.stringify(text)
+          : text;
+        if (brief) brief.expires = Date.now() + 20 * 60_000;
+        else if (!voiceTaskFollowUp(text)) {
+          if (voice && voiceTaskIntent(text) && text.length <= 4000) {
+            this.voiceTaskBrief = { text, sid, cwd, current: connectorCurrent, expires: Date.now() + 20 * 60_000 };
+          } else if (!/^Continue the pending PDF task\b/.test(text)) this.voiceTaskBrief = undefined;
+        }
+        turn = this.turn = new TurnTracker(randomUUID().slice(0, 12), (event, data) => {
+          this.emit(event, data);
+          narration?.observe(event, data);
+        }, Date.now, sid);
+        turn.measure("initializationMs", initializationMs);
+        turn.measure("queueMs", turn.startedAt - initializing - initializationMs);
         if (voice) {
+          narration = this.voiceProgress = new VoiceTaskProgress({
+            signal: voice.signal,
+            isCurrent: () => this.turn === turn && this.sid === sid && this.workspace.cwd === cwd &&
+              voice.gen === this.voiceGen && connectorCurrent(),
+            synthesize: this.deps.speakTaskProgress,
+            publishAudio: (pcmBase64) => this.emit("voice.audio", { pcmBase64, source: "task-progress" }),
+          });
           this.emit("voice.work", {});
+          narration.start();
           voice.signal.addEventListener("abort", abort, { once: true });
         }
         try {
           if (toolkit) {
-            const status = connectorCurrent() ? await this.toolkitStatus(toolkit, 1_250, voice?.signal) : "unknown";
+            const app = appLabel(toolkit);
+            turn.progress("checking", `I'll check your ${app} connection before retrieving anything.`);
+            const checking = Date.now();
+            this.preflight = new AbortController();
+            // Explicit inbox retrieval should wait for the authoritative account
+            // result. A tentative app mention only gets a short preflight.
+            const budget = /\b(?:emails?|mails?|inbox)\b/i.test(text) ? COMPOSIO_MANUAL_STATUS_MS : 2600;
+            const status = connectorCurrent() ? await this.toolkitStatus(toolkit, budget, this.preflight.signal) : "unknown";
+            this.preflight = undefined;
+            turn.measure("connectionMs", Date.now() - checking);
             if (this.sid !== sid || this.workspace.cwd !== cwd || !connectorCurrent() || turn.cancelled ||
                 voice?.signal.aborted || (voice && voice.gen !== this.voiceGen)) {
               throw new DOMException("Conversation changed or cancelled", "AbortError");
@@ -869,21 +999,39 @@ export class Rpc {
               this.emit("chat.connection-required", { sessionId: sid, turnId: turn.id, toolkit, ...(voice ? { via: "voice" } : {}) });
               return guidance;
             }
+            turn.progress("planning", status === "connected" ? `${app} is connected. I'll find the right action.` :
+              `I couldn't verify ${app} yet. I'll check which actions are available.`);
+          } else if (text.length > 100 || thinking) {
+            turn.progress("planning", "I'll work through the request and check which tools are needed.");
           }
-          const out = await agent.send(text, { thinking, ...(imageParts.length ? { images: imageParts } : {}) });
+          let checklistPaused = false;
+          let checklistComplete: number | undefined;
+          const out = await agent.send(prompt, { thinking, ...(imageParts.length ? { images: imageParts } : {}),
+            ...(voice ? { validateTool: (name, input) => voice.planOnly &&
+              !["todo_read", "todo_write", "ask_user", "read_file", "list_files", "list_directory", "grep", "glob", "read_document"].includes(name)
+                ? "This voice request is for a plan only. Do not apply the proposed changes."
+                : validateVoiceConnector(voice.connector, name, input),
+              finishChecklist: voice.checklist, onChecklistPaused: () => { checklistPaused = true; },
+              onChecklistComplete: count => { checklistComplete = count; } } : {}) });
           this.flushText();
           if (!this.turnEmitted && out) this.emit("text", { text: out, turnId: turn?.id });
-          outcome = turn.cancelled || voice?.signal.aborted ? "cancelled" : "completed";
-          return out;
+          outcome = turn.cancelled || voice?.signal.aborted ? "cancelled" : turn.toolFailed || checklistPaused ? "failed" : "completed";
+          return voice && outcome === "completed" && checklistComplete !== undefined
+            ? "I completed all " + checklistComplete + " checklist steps. The full results are in chat."
+            : out;
         } finally {
+          narration?.stop();
+          if (this.voiceProgress === narration) this.voiceProgress = undefined;
           voice?.signal.removeEventListener("abort", abort);
           this.flushText(); // partial text of an aborted/failed reply still closes its bubble
           turn.closeExecution();
+          if (outcome !== "interrupted") this.lastChatOutcome = { sid, cwd, current: connectorCurrent, outcome };
         }
       })
       .catch((error) => {
         outcome = turn?.cancelled || voice?.signal.aborted || (voice && voice.gen !== this.voiceGen) ||
           (error instanceof Error && error.name === "AbortError") ? "cancelled" : "failed";
+        this.lastChatOutcome = { sid, cwd, current: connectorCurrent, outcome };
         if (outcome === "failed") this.fail(error, turn ? { turnId: turn.id, sessionId: sid } : undefined);
         throw error;
       });
@@ -910,8 +1058,10 @@ export class Rpc {
   }
 
   private abortChat() {
+    this.preflight?.abort();
     if (this.turn && !this.turn.canCancel) return; // saving a settled result is not a running model turn
     if (this.turn) {
+      this.voiceProgress?.stop();
       this.turn.markCancelled();
       this.chatFilePilot?.cancelRun(this.turn.id);
     }
@@ -950,14 +1100,21 @@ export class Rpc {
             assertCurrent();
           }
         }
+        const independent = !imageParts.length && !prep.mentions?.length && independentRequest(p.text);
+        if (independent && this.checks.size >= 2) throw new Error("Two checks are already running. Wait for one to finish.");
         this.emit("chat.user", { text: prep.display, mentions: prep.mentions, ...(p.submissionId ? { submissionId: p.submissionId } : {}), ...(imageParts.length ? { images: imageRefs({ role: "user", parts: imageParts }) } : {}) });
+        if (independent) {
+          void this.independent(p.text, independent).catch(() => {});
+          return { ok: true };
+        }
         for (const w of prep.warnings) this.emit("notice", { level: "warn", message: redactSecrets(w).slice(0, 300) });
         const toolkit = !imageParts.length && !prep.mentions?.length ? connectorIntent(p.text) : undefined;
         void this.queueChat((prep.send ?? p.text) || "See the attached image.", p.thinking === true, imageParts, undefined, toolkit);
         return { ok: true };
       });
       case "chat.abort":
-        this.abortChat();
+        if (!p.turnId || this.turn?.id === p.turnId) this.abortChat();
+        for (const [id, task] of this.checks) if (!p.turnId || p.turnId === id) task.abort();
         return { ok: true };
       case "workspace.get":
         return this.workspace.info();
@@ -1030,6 +1187,12 @@ export class Rpc {
               ...(m.via === "voice" ? { via: m.via } : {}), ...(images.length ? { images } : {}) };
           })
           .filter((m) => m.text.trim() || m.images || m.attachmentNames);
+        const files=await renderedFiles(cwd,s.id);
+        if(files.length) {
+          const last=[...messages].reverse().find(m=>m.role==="model");
+          if(last) Object.assign(last,{files});
+          else messages.push(Object.assign({role:"model" as const,text:"Saved files"},{files}));
+        }
         return { id: s.id, title: this.sTitle, messages, todos };
       }
       case "sessions.delete": {
@@ -1057,8 +1220,12 @@ export class Rpc {
         return { ok: true };
       case "tasks.list":
         return this.tasks.list();
-      case "tasks.get":
-        return this.tasks.get(p.id);
+      case "tasks.get": {
+        const task=await this.tasks.get(p.id);
+        if(!task) return task;
+        const files=await renderedFiles(cwd,"task-"+p.id);
+        return files.length ? {...task,files} : task;
+      }
       case "tasks.create": {
         if (retiredFileCommand(p.prompt)) throw new Error("This command is no longer available.");
         if (p.mode === "allow-all" && p.confirmAllowAll !== true) throw new Error("allow-all needs the user's confirmation: pass confirmAllowAll: true after they confirmed.");
@@ -1125,8 +1292,10 @@ export class Rpc {
       }
       case "artifacts.reveal":
         return revealArtifact(cwd, p.path);
+      case "artifacts.downloadRender":
+        return downloadRender(cwd,p.id,p.sha256);
       case "artifacts.preview":
-        return previewArtifact(cwd, p.path);
+        return previewArtifact(cwd, p.path,p.index);
       case "jobs.list":
         return { jobs: await listJobsFor(cwd) };
       case "jobs.kill": {
@@ -1244,7 +1413,7 @@ export class Rpc {
         this.voiceStarting = start;
         const gen = ++this.voiceGen;
         this.voiceUtterance++;
-        let input: { utterance: number; text: string; handedOff?: boolean } | undefined;
+        this.voiceInput = undefined;
         let pdfBrief: { text: string; sessionId: string | undefined; expires: number; sameAccount: () => boolean } | undefined;
         const isBriefReply = (text: string) => /^(?:yes(?:[, ]+please)?|yeah|sure|go ahead|continue|carry on)[.!?]*$/i.test(text);
         const current = this.workspacePilotCurrent(cwd);
@@ -1271,38 +1440,77 @@ export class Rpc {
                 if (gen !== this.voiceGen) return;
                 if (role === "user") {
                   const epoch = this.voiceUtterance;
-                  if (input?.utterance !== epoch) input = { utterance: epoch, text: "" };
-                  input.text = (input.text ? `${input.text} ${text}` : text).slice(0, 4001);
+                  if (this.voiceInput?.utterance !== epoch) this.voiceInput = { utterance: epoch, text: "" };
+                  const input = this.voiceInput;
+                  if (!input.typed) input.text = (input.text ? `${input.text} ${text}` : text).slice(0, 4001);
                 }
                 this.recordVoiceTranscript(role, text);
                 this.emit("voice.transcript", { text, role });
               },
-              onChatRequest: async (request, signal) => {
+              onChatRequest: async (_request, signal) => {
                 if (gen !== this.voiceGen || signal.aborted || !current()) throw new Error("Voice cancelled");
-                if (this.chatsInFlight) return "Chat is already working. Wait for it to finish.";
+                const input = this.voiceInput;
                 const owned = input?.utterance === this.voiceUtterance ? input : undefined;
-                const toolkit = owned && connectorIntent(owned.text);
                 const spoken = owned?.text.trim() ?? "";
+                const connector = voiceConnectorScope(spoken);
+                const intent = connectorIntent(spoken);
+                const toolkit = connector === intent ? intent : undefined;
+                const independent = independentRequest(spoken);
+                if (independent && owned && !owned.handedOff) {
+                  if (this.checks.size >= 2) return "Two connection checks are already running.";
+                  owned.handedOff = true;
+                  return this.independent(spoken, independent, signal);
+                }
+                const checklistIntent = voiceChecklistIntent(spoken);
+                const brief = this.voiceTaskBrief;
+                const openChecklist = normalizeTodos(this.agent?.todos).some(t => t.status !== "completed");
+                const scopedFollowUp = voiceTaskFollowUp(spoken) && brief && brief.sid === this.sid &&
+                  brief.cwd === cwd && brief.current() && brief.expires > Date.now();
+                if (this.chatsInFlight && !(this.chatsInFlight === 1 && scopedFollowUp && owned && !owned.handedOff)) {
+                  return this.voiceProgress?.summary || this.turn?.update || "The current task is still active. I can check its progress.";
+                }
                 const shortFollowUp = isBriefReply(spoken);
                 const continuing = Boolean(shortFollowUp && pdfBrief && pdfBrief.sessionId === this.sid &&
                   pdfBrief.expires > Date.now() && pdfBrief.sameAccount());
                 const isPdf = spoken.length <= 4000 && /\bpdf\b/i.test(spoken) &&
                   /\b(?:book|guide|notes|chapters|manuscript)\b/i.test(spoken) &&
                   /\b(?:make|create|write|generate|build|draft|compile)\b/i.test(spoken);
-                const ownWork = Boolean(toolkit || isPdf || continuing);
+                const ownWork = Boolean(connector || toolkit || isPdf || continuing || checklistIntent || voiceTaskIntent(spoken) || voiceTaskFollowUp(spoken));
                 if (owned?.handedOff) return "This spoken request was already handed off. Ask again if you want to continue.";
-                if (ownWork && owned) owned.handedOff = true;
-                const text = continuing && pdfBrief
+                if (owned) owned.handedOff = true;
+                if (/^(?:please )?(?:do it|do this|check this|do the task)[.!?]*$/i.test(spoken) && !pdfBrief && !this.voiceTaskBrief) {
+                  return "What exactly would you like me to work on?";
+                }
+                if (voiceTaskFollowUp(spoken) && !scopedFollowUp && !continuing) {
+                  return "Which task should I continue or change?";
+                }
+                if (!owned || spoken.length > 4000 || !ownWork) {
+                  if (owned && !shortFollowUp) pdfBrief = undefined;
+                  return "I didn’t catch a clear task. Could you repeat what you want me to do? I didn’t open any connected apps.";
+                }
+                if (!connector && /\b(?:gmail|outlook|inbox|emails?|notion|github)\b/i.test(spoken) && !isPdf) {
+                  pdfBrief = undefined;
+                  return "Which connected app should I use, and what should I do there? I didn’t open any connected apps.";
+                }
+                if (checklistIntent === "resume" && !openChecklist && !continuing) {
+                  return "I don’t see an unfinished checklist in this chat. Tell me which task you want to continue.";
+                }
+                const text = checklistIntent === "plan"
+                  ? spoken + "\n\nPlanning only: save the proposed steps as a checklist and show the plan. Do not make the proposed changes until the user asks to start."
+                  : continuing && pdfBrief
                   ? "Continue the pending PDF task from the last successful chapter checkpoint. Verify existing progress before writing; do not repeat completed actions or infer permission for anything new. If it is already complete, report the verified output. The current spoken reply was " + JSON.stringify(spoken) + ". Original spoken brief: " + JSON.stringify(pdfBrief.text)
-                  : request;
+                  : spoken;
                 if (!continuing && spoken && owned) pdfBrief = isPdf
                   ? { text: spoken, sessionId: this.sid, expires: Date.now() + 5 * 60_000, sameAccount: this.connectorScope() } : undefined;
-                const result = await this.queueChat(text, this.voiceThinking, [], { gen, signal }, toolkit);
+                const checklist = connector || checklistIntent === "plan" || voiceChecklistShouldPause(spoken) ? undefined
+                  : (checklistIntent === "start" || checklistIntent === "resume" || scopedFollowUp || continuing) && openChecklist ? "resume" : "new";
+                const result = await this.queueChat(text, this.voiceThinking, [], { gen, signal, connector, checklist, planOnly: checklistIntent === "plan" }, toolkit);
                 return redactSecrets(result || "No result was returned.").slice(0, 8000);
               },
               onCaption: (text, role) => { if (gen === this.voiceGen) this.emit("voice.caption", { text: text.slice(0, 500), role }); },
               onTurnComplete: () => {
                 if (gen !== this.voiceGen) return;
+                const input = this.voiceInput;
                 // A newer unrelated spoken turn may not need a desktop handoff at all.
                 if (input?.utterance === this.voiceUtterance && !input.handedOff && !isBriefReply(input.text.trim())) {
                   pdfBrief = undefined;
@@ -1310,7 +1518,7 @@ export class Rpc {
                 this.voiceUtterance++;
                 this.emit("voice.turnComplete", {});
               },
-              onInterrupted: () => { if (gen === this.voiceGen) { this.voiceUtterance++; this.emit("voice.interrupted", {}); } },
+              onInterrupted: () => { if (gen === this.voiceGen) { this.voiceProgress?.silence(); this.voiceUtterance++; this.emit("voice.interrupted", {}); } },
               onToolStatus: (name, status) => {
                 if (gen !== this.voiceGen) return;
                 vsteps.status(name, status);
@@ -1328,6 +1536,7 @@ export class Rpc {
               onSessionDeadline: (expiresAt) => { if (gen === this.voiceGen) this.emit("voice.sessionDeadline", { expiresAt }); },
               onClose: (reason, code) => {
                 if (gen !== this.voiceGen) return; // stale session
+                this.voiceProgress?.stop();
                 this.voiceGen++; // invalidate callbacks and a start resolving after close
                 this.voice = undefined;
                 void this.flushVoiceTranscript();
@@ -1371,7 +1580,7 @@ export class Rpc {
         {
           const receipt = this.voice.sendText(p.text);
           if (receipt && !receipt.ok) return receipt;
-          this.voiceUtterance++;
+          this.voiceInput = { utterance: ++this.voiceUtterance, text: p.text, typed: true };
           this.recordVoiceTranscript("user", p.text, false);
           return { ok: true };
         }
@@ -1457,6 +1666,7 @@ export class Rpc {
         }
         this.pending.delete(p.id);
         this.refreshWaiting(r.taskId);
+        if (r.origin === "text") this.turn?.progress("resumed", "Checking what can continue after the action decision.");
         if (p.decision === "allow" || p.decision === "allow-always" || p.decision === "allow-prefix") {
           const detail: DecisionDetail = { decision: p.decision, ...(Object.keys(r.patch).length ? { patch: r.patch } : {}), ...(p.decision === "allow-prefix" && p.prefix ? { prefix: p.prefix } : {}) };
           r.resolve(Object.keys(detail).length > 1 ? detail : p.decision);
@@ -1528,6 +1738,8 @@ export class Rpc {
 
   /** Renderer went away (window closed / last bridge client left): nothing may stay approvable. */
   clientGone() {
+    this.preflight?.abort();
+    for (const task of this.checks.values()) task.abort();
     this.instagramDraft?.abort();
     for (const id of this.speechRequests.keys()) this.cancelSpeech(id);
     if (this.voice || this.voiceStarting) this.stopVoice("client closed");
@@ -1537,6 +1749,8 @@ export class Rpc {
   }
 
   shutdown() {
+    this.preflight?.abort();
+    for (const task of this.checks.values()) task.abort();
     this.instagramDraft?.abort();
     for (const id of this.speechRequests.keys()) this.cancelSpeech(id);
     this.voiceGen++;

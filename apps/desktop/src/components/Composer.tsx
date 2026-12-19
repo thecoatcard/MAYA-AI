@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, type DragEvent, type KeyboardEvent, type ReactNode } from "react";
 import { MuteButton } from "./MuteButton.js";
+import { independentRequest } from "../../shared/independent.js";
 import { ComposeChips } from "./MentionChips.js";
 import { ComposerVoiceMeter } from "./ComposerVoiceMeter.js";
 import { useMotionPref } from "../hooks/useMotion.js";
@@ -27,7 +28,7 @@ interface Props {
   /** Kept for callers; the working folder line now lives in the empty state and the status bar. */
   workspaceName?: string; onManage?: () => void;
   busy: boolean; stopping?: boolean; /** a question is pending */ waitingForAnswer?: boolean; /** ...and accepts a typed answer */ answering?: boolean; voiceOn: boolean; voiceLive: boolean; voiceMicActive: boolean; voiceStatus: string; onToggleVoice: () => void; muted: boolean; onToggleMute: () => void;
-  onSend: (text: string, thinking: boolean, images: PendingImage[]) => void | Promise<boolean>; onRunTask: (text: string, images: PendingImage[]) => void; onAbort: () => void;
+  onSend: (text: string, thinking: boolean, images: PendingImage[]) => void | Promise<boolean>; onRunTask: (text: string, images: PendingImage[]) => Promise<boolean>; onAbort: () => void;
   /** Why pictures cannot be attached right now (voice mode): the attach button is disabled with this tooltip. */
   imagesBlocked?: string | null;
   onNotice: (text: string) => void;
@@ -42,6 +43,8 @@ export function Composer(p: Props) {
   const [thinking, setThinking] = useState(false);
   const scope = p.draftScope ?? "default";
   const pendingVoiceSend = useRef(false);
+  const pendingTask = useRef(false);
+  const [taskSubmitting, setTaskSubmitting] = useState(false);
   const [stagedFiles, setStagedFiles] = useState<Record<string, Attachment[]>>({});
   const files = stagedFiles[scope] ?? [];
   const setFiles = (update: (files: Attachment[]) => Attachment[]) =>
@@ -141,9 +144,9 @@ export function Composer(p: Props) {
     return true;
   };
   const send = () => {
-    if (pendingVoiceSend.current || p.submissionBlocked || p.stopping || staging || tray.isBusy() || retireCommand()) return;
+    if (pendingVoiceSend.current || pendingTask.current || p.submissionBlocked || p.stopping || staging || tray.isBusy() || retireCommand()) return;
     const t = compose();
-    if (t === null || (p.busy && !p.answering)) return;
+    if (t === null || (p.busy && !p.answering && !independent)) return;
     if (p.answering && (files.length || okImages(tray.items).length)) {
       p.onNotice("That question accepts a text answer only. Remove the attachments before answering; your draft was kept.");
       return;
@@ -160,7 +163,31 @@ export function Composer(p: Props) {
           latest.images.length === saved.images.length && latest.images.every((item, i) => item === saved.images[i]) && ta.current) clear();
     }).catch(() => {}).finally(() => { pendingVoiceSend.current = false; });
   };
-  const task = () => { if (p.submissionBlocked || staging || tray.isBusy() || retireCommand()) return; const t = compose(); if (!t) return; p.onRunTask(t, okImages(tray.items)); p.onChange(""); clearFiles(); tray.clear(true); };
+  const task = async () => {
+    if (pendingTask.current || pendingVoiceSend.current || p.submissionBlocked || p.stopping || staging || tray.isBusy() || retireCommand()) return;
+    const text = compose();
+    if (!text) return;
+    const saved = currentDraft.current;
+    pendingTask.current = true;
+    setTaskSubmitting(true);
+    try {
+      const accepted = await p.onRunTask(text, okImages(tray.items));
+      const latest = currentDraft.current;
+      if (accepted && latest.scope === saved.scope && latest.value === saved.value && !latest.staging &&
+          latest.files.length === saved.files.length && latest.files.every((item, i) => item === saved.files[i]) &&
+          latest.images.length === saved.images.length && latest.images.every((item, i) => item === saved.images[i]) && ta.current) {
+        hist.current = HIST_START;
+        p.onChange("");
+        clearFiles();
+        tray.clear();
+      }
+    } catch {
+      if (currentDraft.current.scope === saved.scope) p.onNotice("Could not confirm creation. Your draft is still here. Check Tasks before retrying.");
+    } finally {
+      pendingTask.current = false;
+      setTaskSubmitting(false);
+    }
+  };
 
   const attach = async (list: FileList | null) => {
     const version = fileVersions.current.get(scope) ?? 0;
@@ -194,7 +221,8 @@ export function Composer(p: Props) {
     if (rest.length) { const dt = new DataTransfer(); rest.forEach((f) => dt.items.add(f)); void attach(dt.files); }
     else if (file.current) file.current.value = "";
   };
-  const stopping = p.busy && !(p.answering && hasText);
+  const independent = !p.waitingForAnswer && !hasPics && !files.length && !!independentRequest(p.value);
+  const stopping = p.busy && !(p.answering && hasText) && !independent;
   const hint = p.waitingForAnswer
     ? (p.answering ? "The assistant is waiting for your answer. Typing here sends it as your answer." : "The assistant is waiting for your answer.")
     : null;
@@ -233,7 +261,7 @@ export function Composer(p: Props) {
             {showMeter ? <ComposerVoiceMeter /> : <WaveformIcon size={16} />}
           </button>
           <button className={`send${stopping ? " stop" : ""}`} aria-label={stopping ? "Stop generating" : "Send message"}
-            title={stopping ? "Stop generating" : "Send (Enter)"} disabled={p.submissionBlocked || p.stopping || (!stopping && (!canSend || staging))} onClick={stopping ? p.onAbort : send}>
+            title={stopping ? "Stop the most recent active request" : "Send (Enter)"} disabled={p.submissionBlocked || p.stopping || (!stopping && (!canSend || staging || taskSubmitting))} onClick={stopping ? p.onAbort : send}>
             {stopping ? <StopIcon size={14} /> : <ArrowUpIcon size={16} />}
           </button>
         </div>
@@ -244,7 +272,7 @@ export function Composer(p: Props) {
             <div className="spatial-composer-group" role="group" aria-label="Permissions and jobs">{p.toolbar}</div>
             <div className="spatial-composer-group" role="group" aria-label="Response tools">
               <button className={`icon-btn think-btn ${thinking ? "on" : ""}`} aria-pressed={thinking} aria-label="Thinking mode" title={thinking ? "Thinking: on" : "Thinking: off"} onClick={() => setThinking((t) => !t)}><BrainIcon size={16} /></button>
-              <Button variant="ghost" size="sm" className="task-btn" iconLeading={<TasksIcon size={14} />} disabled={p.submissionBlocked || p.stopping || staging || !hasText} aria-label="Run as task" title={hasPics ? "The text and pictures are sent as a task" : "Run this message as a background task"} onClick={task}>Run as task</Button>
+              <Button variant="ghost" size="sm" className="task-btn" iconLeading={<TasksIcon size={14} />} disabled={p.submissionBlocked || p.stopping || staging || taskSubmitting || !hasText} aria-label="Run as task" title={hasPics ? "The text and pictures are sent as a task" : "Run this message as a background task"} onClick={() => void task()}>{taskSubmitting ? "Creating task…" : "Run as task"}</Button>
             </div>
             {p.voiceOn && p.voiceLive && <MuteButton muted={p.muted} voiceOn={p.voiceOn} onToggle={p.onToggleMute} />}
           </div>

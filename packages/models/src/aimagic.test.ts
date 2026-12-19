@@ -10,6 +10,37 @@ const sse = (text: string) => new Response(text, { headers: { "Content-Type": "t
 
 afterEach(() => vi.unstubAllGlobals());
 
+describe("native function routing", () => {
+  const tools = [{ name: "lookup", description: "lookup", parameters: { type: "object" } }];
+  it("ranks capable models for tools and fast models for plain conversation", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async (_, init) => Response.json({ model: JSON.parse(String(init?.body)).model, text: "ok" }));
+    const model = aimagicPool({ token, baseUrl, models: ["chat-only", "gemini-3.5-flash-lite", "gemini-2.5-flash"], fetchImpl });
+    await model.generate(req);
+    await model.generate({ ...req, tools });
+    expect(fetchImpl.mock.calls.map(c => JSON.parse(String(c[1]?.body)).model)).toEqual(["gemini-3.5-flash-lite", "gemini-2.5-flash"]);
+  });
+  it("rejects unsupported configuration and a downgraded stream before any text is shown", async () => {
+    const delta = vi.fn();
+    const fetchImpl = vi.fn<typeof fetch>(async () => new Response(chunk("bad", "STOP"), { headers: { "X-Model-Used": "chat-only" } }));
+    await expect(aimagicPool({ token, models: ["chat-only"], fetchImpl }).generate({ ...req, tools })).rejects.toThrow(/native tool/);
+    expect(fetchImpl).not.toHaveBeenCalled();
+    await expect(aimagicPool({ token, fetchImpl }).stream!({ ...req, tools }, delta)).rejects.toMatchObject({ code: "UNVERIFIED_TOOL_MODEL" });
+    expect(delta).not.toHaveBeenCalled();
+  });
+  it("pins auto continuation to the actual signed function caller", async () => {
+    const model = "gemini-3.5-flash-lite";
+    const part = { functionCall: { name: "lookup", id: "c", args: {} }, thoughtSignature: "signed" };
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ model, parts: [part], finishReason: "STOP" }))
+      .mockResolvedValueOnce(Response.json({ model, text: "done" }));
+    const pool = aimagicPool({ token, fetchImpl });
+    const reply = await pool.generate({ ...req, tools });
+    await pool.generate({ ...req, tools, messages: [{ ...reply }, { role: "user", parts: [{ type: "result", name: "lookup", id: "c", output: "ok" }] }] });
+    const payload = JSON.parse(String(fetchImpl.mock.calls[1][1]?.body));
+    expect(payload.model).toBe(model);
+    expect(payload.history[0].parts).toEqual([part]);
+  });
+});
+
 describe("legacy generation request limits", () => {
   it("rejects overlong instructions before transport without falling back to another model", async () => {
     const fetchImpl = vi.fn<typeof fetch>();
@@ -274,6 +305,31 @@ describe("AiMagic app-session Text Chat", () => {
     expect(pool.stats().models).not.toHaveProperty("fixture-a");
     await pool.stream!({ ...req, messages: [...req.messages, prior, { role: "user", parts: [{ type:"text", text:"Follow up" }] }] }, vi.fn());
     expect(JSON.parse(String(fetchImpl.mock.calls[1]?.[1]?.body)).history.at(-1).parts).toEqual([{text:"First"}]);
+  });
+
+  it("keeps synthetic tool IDs unique across JSON and stream replies in the same millisecond", async () => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(1700000000000);
+    try {
+      const parts = [
+        { functionCall: { name: "fixture_read" } },
+        { functionCall: { id: "native-provider-id", name: "fixture_write" } },
+      ];
+      const frame = "data: " + JSON.stringify({ candidates: [{ content: { parts }, finishReason: "STOP" }] }) + "\n\n";
+      const jsonFetch = vi.fn<typeof fetch>(async () => Response.json({ parts, finishReason: "STOP" }));
+      const streamFetch = vi.fn<typeof fetch>(async () => sse(frame));
+      const json = aimagicModel({ token, baseUrl, fetchImpl: jsonFetch });
+      const stream = aimagicModel({ token, baseUrl, fetchImpl: streamFetch });
+      const replies = await Promise.all([json.generate(req), json.generate(req), stream.stream!(req, vi.fn()), stream.stream!(req, vi.fn())]);
+      const ids = replies.map(reply => {
+        const calls = reply.parts.filter(part => part.type === "call");
+        expect(calls).toHaveLength(2);
+        expect(calls[1].id).toBe("native-provider-id");
+        return calls[0].id;
+      });
+      expect(new Set(ids).size).toBe(4);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("TX25 uses the same portable ID on an id-less provider call and its result", async () => {

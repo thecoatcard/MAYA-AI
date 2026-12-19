@@ -61,6 +61,19 @@ export class TurnTracker {
   private ended = false;
   private stopRequested = false;
   private executionClosed = false;
+  private timings: Record<string, number> = {};
+  private latest = "";
+  private recentFailure = false;
+  get update() { return this.latest; }
+  get toolFailed() { return this.recentFailure; }
+  measure(stage: string, ms: number) {
+    if (!this.ended && Number.isFinite(ms)) this.timings[stage] = (this.timings[stage] ?? 0) + Math.max(0, Math.round(ms));
+  }
+  progress(phase: string, message: string, rows?: unknown[]) {
+    if (this.ended || this.cancelled || (!rows && this.latest === message)) return;
+    this.latest = message;
+    this.emit("turn.progress", { turnId: this.id, sessionId: this.sessionId, phase, message, ...(rows ? { rows } : {}) });
+  }
 
   constructor(readonly id: string, private emit: Emit, private now: () => number = Date.now, private sessionId?: string) {
     this.startedAt = this.lastMark = now();
@@ -113,13 +126,23 @@ export class TurnTracker {
     const have = this.steps.get(id);
     if (have) return have;
     this.closeThinking();
-    const detail = stepDetail(args);
+    const detail = name.startsWith("composio_") ? undefined : stepDetail(args);
     const s: Step = { turnId: this.id, id, kind: "tool", tool: name, title: name, ...(detail ? { detail } : {}), status: "running", startedAt: this.now() };
     this.put(s);
     return s;
   }
 
   toolEnd(name: string, args: unknown, info: { ok: boolean; ms: number; error?: string; denied?: boolean; revised?: boolean; feedback?: string; approvedBy?: Step["approvedBy"] }, callId?: string): Step {
+    if (name.startsWith("composio_")) {
+      this.recentFailure = !info.ok;
+      if (!info.ok) this.progress("failed", info.denied ? "You declined this action. I didn't run it." :
+        info.error?.includes("may have completed") ? "The app didn't confirm the outcome. Check it before retrying." :
+        /Composio rejected this action/i.test(info.error ?? "") ? "Composio rejected the action; no result was confirmed." :
+        /timed out/i.test(info.error ?? "") ? "The connected app took too long to respond." :
+        /expired|access denied|reconnect/i.test(info.error ?? "") ? "I couldn't verify access. Check your sign-in and connected app permissions." :
+        /invalid message|unreadable/i.test(info.error ?? "") ? "The app returned data I couldn't read." :
+        "I couldn't complete that connected app step.");
+    }
     const s = this.steps.get(callId ?? "") ?? this.toolStart(name, args, callId);
     if (info.approvedBy) s.approvedBy = info.approvedBy;
     s.status = info.denied || info.revised ? "denied" : info.ok ? "done" : "error";
@@ -197,7 +220,9 @@ export class TurnTracker {
     const secs = this.modelMs / 1000;
     const tokensPerSec = outcome === "completed" && outputTokenSource === "reported" && !this.hasUntimedReply && secs > 0
       ? Math.round((outputTokens / secs) * 10) / 10 : 0;
-    this.emit("turn.end", { turnId: this.id, ...(this.sessionId ? { sessionId: this.sessionId } : {}), outcome, endedAt, steps: this.steps.size, turns: this.turns, outputTokens, outputTokenSource, tokensPerSec, ...(this.ttftMs !== undefined ? { ttftMs: this.ttftMs } : {}), ...(this.cachedTokens !== undefined ? { cachedTokens: this.cachedTokens } : {}), ...(hasInterruptedUsage ? { interruptedUsage: { ...this.interruptedUsage } } : {}), ...(this.observedInputTokens !== undefined ? { observedInputTokens: this.observedInputTokens } : {}), ...(this.observedThoughtTokens !== undefined ? { observedThoughtTokens: this.observedThoughtTokens } : {}) });
+    const totalMs = Math.max(0, endedAt - this.startedAt) + (this.timings.queueMs ?? 0) + (this.timings.initializationMs ?? 0);
+    const timings = { ...this.timings, modelMs: this.modelMs, totalMs };
+    this.emit("turn.end", { turnId: this.id, ...(this.sessionId ? { sessionId: this.sessionId } : {}), outcome, endedAt, timings, steps: this.steps.size, turns: this.turns, outputTokens, outputTokenSource, tokensPerSec, ...(this.ttftMs !== undefined ? { ttftMs: this.ttftMs } : {}), ...(this.cachedTokens !== undefined ? { cachedTokens: this.cachedTokens } : {}), ...(hasInterruptedUsage ? { interruptedUsage: { ...this.interruptedUsage } } : {}), ...(this.observedInputTokens !== undefined ? { observedInputTokens: this.observedInputTokens } : {}), ...(this.observedThoughtTokens !== undefined ? { observedThoughtTokens: this.observedThoughtTokens } : {}) });
   }
 }
 

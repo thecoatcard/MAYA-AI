@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TaskManager } from "./tasks.js";
 import { readOfficeArtifactReceipt } from "./artifacts.js";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { MemoryStore, ModeController } from "@coatcard/core";
+import { Agent, MemoryStore, ModeController, Permissions, ToolRegistry, type Message } from "@coatcard/core";
+import { z } from "zod";
 import { Rpc, type Deps } from "./rpc.js";
 import { Workspace } from "./workspace.js";
 
@@ -126,6 +127,109 @@ it("retracts only discarded stream text from the task log and its saved copy", a
   } finally { await s.rpc.shutdown(); }
 });
 
+describe("background checklist completion", () => {
+  const todos = (completed = 0) => Array.from({ length: 19 }, (_, i) => ({
+    content: i === 18 ? "Assemble and verify the PDF" : "Draft section " + (i + 1),
+    status: i < completed ? "completed" as const : "pending" as const,
+  }));
+  const prompt = "# Master Prompt: Complete Java Programming Notes\nDevelop the lessons and examples.\n\n" +
+    "Where file-generation capabilities are available, export the main notes into:\n\n- Professionally formatted PDF\n- Editable Word document";
+
+  it("reaches 19/19 through Tasks Start and verifies the generated file after a plan-only reply", async () => {
+    const work = vi.fn<(step: number) => void>();
+    const calls = (id: string, name: string, args: Record<string, unknown>): Message => ({
+      role: "model", parts: [{ type: "call", id, name, args }],
+    });
+    const words = (text: string): Message => ({ role: "model", parts: [{ type: "text", text }] });
+    const replies = [calls("plan", "todo_write", { todos: todos() }), words("The plan is ready. Waiting to start.")];
+    for (let i = 1; i <= 19; i++) {
+      replies.push(calls("work-" + i, "write_section", { step: i }), calls("todo-" + i, "todo_write", { todos: todos(i) }),
+        words(i < 19 ? "I finished this step. Ready to proceed." : "All chapters were assembled."));
+    }
+    const generate = vi.fn(async () => replies.shift()!);
+    const s = await setup(h => new Agent({
+      model: { generate }, permissions: new Permissions(h.ask), system: "", ctx: { cwd: h.cwd },
+      tools: new ToolRegistry([{
+        name: "write_section", description: "Synthetic fixture writer", risk: "read", schema: z.object({ step: z.number() }),
+        async run({ step }) {
+          work(step);
+          if (step === 19) {
+            for (const name of ["finished-notes.pdf", "finished-notes.docx"]) {
+              await writeFile(join(h.cwd, name), "synthetic artifact for the receipt test");
+              h.onOfficeArtifact((await readOfficeArtifactReceipt(h.cwd, name))!);
+            }
+          }
+          return "Fixture section processed";
+        },
+      }]),
+      onTodos: h.onTodos, onText: h.onText, onToolStart: h.onToolStart, onToolEnd: h.onToolEnd,
+    }));
+    try {
+      const { id } = await s.ok("tasks.create", { prompt });
+      await s.ok("tasks.start", { id });
+      await until(() => s.rpc.tasks.runningCount() === 0);
+      const task = await s.ok("tasks.get", { id });
+      expect(task).toMatchObject({ status: "done", todos: todos(19),
+        officeOutput: { verified: ["finished-notes.pdf", "finished-notes.docx"], missing: [] } });
+      expect(task.result).toContain("19 of 19");
+      expect(task.output).not.toContain("Waiting to start");
+      expect(work.mock.calls.map(([step]) => step)).toEqual(Array.from({ length: 19 }, (_, i) => i + 1));
+      expect(s.of("task.update").filter(e => e.task.id === id && e.task.status === "done")).toHaveLength(1);
+    } finally { await s.rpc.shutdown(); }
+  });
+
+  it("keeps pending items and reports missing Office files even if a task agent claims success", async () => {
+    const send = vi.fn();
+    const s = await setup(h => ({ send: send.mockImplementation(async () => {
+      h.onTodos(todos());
+      return "The PDF is done!";
+    }) }));
+    try {
+      const { id } = await s.ok("tasks.create", { prompt });
+      await s.ok("tasks.start", { id });
+      await until(() => s.rpc.tasks.runningCount() === 0);
+      const task = await s.ok("tasks.get", { id });
+      expect(task).toMatchObject({ status: "failed", todos: todos(),
+        officeOutput: { verified: [], missing: ["PDF", "DOCX"] } });
+      expect(task.result).toContain("0 of 19");
+      expect(send).toHaveBeenCalledOnce();
+    } finally { await s.rpc.shutdown(); }
+  });
+
+  it("leaves explicit plan-only tasks alone but repairs an older false Done label", async () => {
+    const cwd = await tmp();
+    const storage = join(cwd, ".coatcard");
+    await mkdir(storage);
+    const saved = (id: string, text: string) => ({
+      id, title: id, prompt: text, status: "done", mode: "allow-all", finishedAt: "2026-01-01T00:00:08Z",
+      createdAt: "2026-01-01T00:00:00Z", output: "original notes", todos: todos(), steps: [],
+    });
+    await writeFile(join(storage, "tasks.json"), JSON.stringify({ tasks: [saved("execute", prompt), saved("plan", "Make a 19-step plan for a Java book")] }));
+    const send = vi.fn();
+    const tasks = new TaskManager({ cwd, makeAgent: () => ({ send }), emit: () => {} });
+    await tasks.load(cwd);
+    expect(tasks.get("execute")).toMatchObject({ status: "failed", todos: todos(), output: "original notes",
+      finishedAt: "2026-01-01T00:00:08Z", result: expect.stringContaining("0 of 19") });
+    expect(tasks.get("plan").status).toBe("done");
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("respects an explicit stop after planning rather than automatically running the next step", async () => {
+    const send = vi.fn();
+    const s = await setup(h => ({ send: send.mockImplementation(async () => {
+      h.onTodos(todos());
+      return "Plan ready for review";
+    }) }));
+    try {
+      const { id } = await s.ok("tasks.create", { prompt: "Create the Java book, but stop after the first planning step." });
+      await s.ok("tasks.start", { id });
+      await until(() => s.rpc.tasks.runningCount() === 0);
+      expect(await s.ok("tasks.get", { id })).toMatchObject({ status: "failed", todos: todos() });
+      expect(send).toHaveBeenCalledExactlyOnceWith(expect.any(String), undefined);
+    } finally { await s.rpc.shutdown(); }
+  });
+});
+
 describe("requested Office task outputs", () => {
   it("marks a model-only completion unverified even when a preexisting file has the requested name", async () => {
     const send = vi.fn(async () => "I created brief.pdf.");
@@ -215,7 +319,7 @@ describe("background task required context", () => {
     expect(send).not.toHaveBeenCalled();
     tasks.start(t.id);
     await until(() => tasks.runningCount() === 0);
-    expect(send).toHaveBeenCalledExactlyOnceWith("describe both images", { images: parts });
+    expect(send).toHaveBeenCalledExactlyOnceWith("describe both images", expect.objectContaining({ images: parts }));
     expect(tasks.get(t.id)).toMatchObject({ status: "done", result: "done" });
     expect(tasks.get(t.id).preflight).toBeUndefined();
   });
@@ -235,7 +339,7 @@ describe("background task required context", () => {
       expect(send).not.toHaveBeenCalled();
       await s.ok("tasks.start", { id });
       await until(() => s.rpc.tasks.runningCount() === 0);
-      expect(send).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("Synthetic restored notes"));
+      expect(send).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("Synthetic restored notes"), expect.objectContaining({ finishChecklist: "new" }));
       expect(await s.ok("tasks.get", { id })).toMatchObject({ status: "done", prompt: original });
     } finally { await s.rpc.shutdown(); }
   });

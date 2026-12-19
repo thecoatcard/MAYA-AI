@@ -1,10 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Transport } from "../transport.js";
-import { isUnsupported } from "../transport.js";
+import { RpcError } from "../transport.js";
 import type { SessionInfo, Workspace } from "../lib/types.js";
 
 export type BackendState = "connecting" | "ready" | "offline";
 export type HistoryState = "loading" | "ready" | "unavailable";
+
+export function rejectedBackendState(error: unknown): BackendState {
+  // A remote rejection came from the sidecar. Local IPC failures do not prove it is reachable.
+  return error instanceof RpcError && error.code === "remote" ? "ready" : "offline";
+}
 
 /** Workspace folder, conversation list and backend liveness. All calls degrade gracefully on older backends. */
 export function useWorkspace(tp: Transport) {
@@ -18,8 +23,9 @@ export function useWorkspace(tp: Transport) {
   const [historyState, setHistoryState] = useState<HistoryState>("loading");
 
   const answered = useCallback((e?: unknown) => {
-    // Any reply (even "unknown method") proves the sidecar is alive; only a timeout means it is not.
-    setBackend(e && !isUnsupported(e) && (e as any).code === "timeout" ? "offline" : "ready");
+    const state: BackendState = e === undefined ? "ready" : rejectedBackendState(e);
+    setBackend(state);
+    return state;
   }, []);
 
   const refreshSessions = useCallback(() => {
@@ -27,16 +33,14 @@ export function useWorkspace(tp: Transport) {
     setHistoryState("loading");
     void tp.request<SessionInfo[]>("sessions.list").then((r) => {
       if (id !== historyId.current) return;
-      if (!Array.isArray(r)) { setHistoryState("unavailable"); answered(); return; }
+      if (!Array.isArray(r)) { setHistoryState("unavailable"); return; }
       setSessions(r);
       setHistoryState("ready");
-      answered();
-    }, (e) => {
+    }, () => {
       if (id !== historyId.current) return;
       setHistoryState("unavailable");
-      answered(e);
     });
-  }, [tp, answered]);
+  }, [tp]);
 
   const changedFolder = useCallback((cwd: string) => {
     if (folder.current === cwd) return;
@@ -50,13 +54,14 @@ export function useWorkspace(tp: Transport) {
 
   const refreshWorkspace = useCallback(() => {
     const id = ++refreshId.current;
-    tp.request<Workspace>("workspace.get").then((r) => {
-      if (id === refreshId.current && r && typeof r.cwd === "string") {
+    return tp.request<Workspace>("workspace.get").then((r) => {
+      if (id !== refreshId.current) return;
+      if (r && typeof r.cwd === "string") {
         changedFolder(r.cwd);
         setWorkspace(r);
       }
-      answered();
-    }, answered);
+      return answered();
+    }, (e) => id === refreshId.current ? answered(e ?? new Error("Unconfirmed workspace response")) : undefined);
   }, [tp, answered, changedFolder]);
 
   useEffect(() => {
@@ -66,9 +71,10 @@ export function useWorkspace(tp: Transport) {
   }, [refreshWorkspace, refreshSessions]);
   useEffect(() => tp.onEvent((ev, d) => {
     if (ev === "session") refreshSessions();
-    if (ev === "text") setBackend("ready");
+    if (ev === "text") { refreshId.current++; setBackend("ready"); }
     if (ev === "workspace" && d && typeof d.cwd === "string") {
       refreshId.current++;
+      setBackend("ready");
       changedFolder(d.cwd);
       setWorkspace((prev) => ({ ...(prev ?? {}), cwd: d.cwd, name: String(d.name ?? prev?.name ?? ""), ...(typeof d.trusted === "boolean" ? { trusted: d.trusted } : {}) }));
     }

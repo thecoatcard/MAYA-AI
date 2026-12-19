@@ -8,20 +8,23 @@ const LABEL: Record<string, string> = { ts: "TypeScript", typescript: "TypeScrip
 /** Fenced code: language label, wrap toggle, copy button, lightweight highlighting. */
 export const CodeBlock = memo(function CodeBlock({ lang, code, closed = true, pending = false }: { lang: string; code: string; closed?: boolean; pending?: boolean }) {
   const [wrap, setWrap] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const [copyStatus, setCopyStatus] = useState<"idle" | "copied" | "failed">("idle");
+  const copied = copyStatus === "copied";
+  const copyRevision = useRef(0);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
-  useEffect(() => () => clearTimeout(timer.current), []);
+  useEffect(() => () => { copyRevision.current++; clearTimeout(timer.current); }, []);
   // While the fence grows, avoid repeatedly tokenizing and remounting an entire code block.
   const tokens = useMemo(() => pending ? undefined : highlight(code, lang), [code, lang, pending]);
   const l = normalizeLang(lang);
   const label = LABEL[l] ?? (l || "text");
   const block = useId();
   const copy = async () => {
-    const ok = await copyText(code);
-    if (!ok) return;
-    setCopied(true);
+    const revision = ++copyRevision.current;
     clearTimeout(timer.current);
-    timer.current = setTimeout(() => setCopied(false), 1600);
+    const ok = await copyText(code).catch(() => false);
+    if (revision !== copyRevision.current) return;
+    setCopyStatus(ok ? "copied" : "failed");
+    if (ok) timer.current = setTimeout(() => setCopyStatus("idle"), 1600);
   };
   return (
     <div className={`md-codeblock${closed ? "" : " open"}`}>
@@ -34,6 +37,7 @@ export const CodeBlock = memo(function CodeBlock({ lang, code, closed = true, pe
           </button>
         </span>
       </div>
+      {copyStatus === "failed" && <p className="inline-err" role="status">Could not copy code. Select the code to copy it manually.</p>}
       <pre id={block} className={`md-pre${wrap ? " wrap" : ""}`} data-lang={hasGrammar(l) ? l : undefined} aria-label={`${label} code`} tabIndex={0}>
         <code>{tokens ? tokens.map((t, i) => (t.c ? <span key={i} className={`tok-${t.c}`}>{t.v}</span> : t.v)) : code}</code>
       </pre>

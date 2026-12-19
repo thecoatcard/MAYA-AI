@@ -114,7 +114,7 @@ function createSidecar() {
   }
   const c = spawn(executable, ["--import", "tsx", "sidecar/server.ts"], {
     cwd: desktopDir,
-    env: { ...env, ...(app.isPackaged ? { ELECTRON_RUN_AS_NODE: "1" } : {}), COATCARD_USER_DATA: app.getPath("userData"), COATCARD_NATIVE_DESKTOP: "1", COATCARD_DESKTOP_DURABLE_PILOT: isDurablePilotLaunch ? "1" : "0" }, // recent-folders list lives there
+    env: { ...env, ...(app.isPackaged ? { ELECTRON_RUN_AS_NODE: "1", COATCARD_RENDER_BINARY: path.join(process.resourcesPath, "coat-render", "coat-render.exe") } : {}), COATCARD_USER_DATA: app.getPath("userData"), COATCARD_NATIVE_DESKTOP: "1", COATCARD_DESKTOP_DURABLE_PILOT: isDurablePilotLaunch ? "1" : "0" }, // recent-folders list lives there
     stdio: ["pipe", "pipe", "inherit"],
     windowsHide: true,
     shell: false,

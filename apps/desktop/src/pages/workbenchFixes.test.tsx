@@ -57,7 +57,7 @@ vi.mock("../hooks/useTransport.js", () => ({
   }),
 }));
 vi.mock("../hooks/useSuggest.js", () => ({ useSuggest: () => ({ state: {}, onKeyDown: () => false }) }));
-vi.mock("../hooks/useImageTray.js", () => ({ useImageTray: () => ({ items: [], clear() {}, onDropFiles() { return false; } }) }));
+vi.mock("../hooks/useImageTray.js", () => ({ useImageTray: () => ({ items: [], isBusy() { return false; }, clear() {}, onDropFiles() { return false; } }) }));
 vi.mock("../lib/sidebar/intents.js", () => ({ useIntents: () => m.intent, useDataRev: () => 0, bumpData() {}, intents: { takeComposerFocus: () => false } }));
 vi.mock("../workbench/artifactFilter.js", () => ({ useArtifactTypes: () => [m.types, vi.fn()] }));
 vi.mock("../workbench/usePageIntents.js", () => ({ flash() {}, useScrollIntent() {} }));
@@ -100,7 +100,7 @@ const mode = "ask" as Mode;
 beforeEach(() => { m.slots = []; m.effects = []; m.workspace = undefined; m.intent = {}; m.types = new Set(); m.io = undefined; m.scopes = 0; m.preview.mockClear(); m.request.mockReset(); });
 
 it("CX34 enables the Start click with only a synthetic text attachment", async () => {
-  const create = vi.fn(async () => ({}));
+  const create = vi.fn(async () => ({ id: "fixture-task" }));
   const page = () => run(() => Composer({ store: { create } as unknown as TasksStore, onCreated() {}, running: 0, globalMode: mode }));
   const start = (p: ReactNode) => find(p, (el) => el.props.children === "Start");
   expect(start(page()).props.disabled).toBe(true);

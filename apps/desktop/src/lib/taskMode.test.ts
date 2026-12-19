@@ -37,7 +37,7 @@ describe("helper text follows the SELECTED task mode", () => {
     expect(taskModeLine("manual")).toMatch(/^Manual for this task: /);
     expect(taskModeLine("auto-edit")).toMatch(/^Auto-edit for this task: Edits are approved automatically/);
     expect(taskModeLine("plan")).toMatch(/^Plan for this task: .*read-only/);
-    expect(taskModeLine("allow-all")).toMatch(/^Allow all for this task: .*external and destructive actions.*auto-approved/);
+    expect(taskModeLine("allow-all")).toMatch(/^Allow all for this task: .*external and destructive actions.*auto-approved.*Mandatory reviews/);
     expect(taskModeLabel(undefined)).toBe("Manual");
     expect(taskModeLabel("plan")).toBe("Plan");
   });

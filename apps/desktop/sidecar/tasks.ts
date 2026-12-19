@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { redactSecrets } from "@coatcard/tools-fs";
 import { webStepSummary } from "@coatcard/tools-web";
-import { describeError, isPermissionMode, supportRequestId, normalizeTodos, type ApprovedBy, type ImagePart, type PermissionMode, type UserError } from "@coatcard/core";
+import { describeError, isPermissionMode, supportRequestId, normalizeTodos, type AgentSendOptions, type ApprovedBy, type ImagePart, type PermissionMode, type UserError } from "@coatcard/core";
 import { atomicWriteFile, KeyedQueue } from "./fsutil.js";
 import { readOfficeArtifactReceipt, type OfficeArtifactReceipt } from "./artifacts.js";
 import { matchesOfficeOutput, requestedOfficeOutputs } from "./taskArtifacts.js";
@@ -45,7 +45,7 @@ export interface Task {
 /** What task.update / tasks.list carry: the task without the bulky log. */
 export type TaskSummary = Omit<Task, "steps" | "output"> & { stepCount: number; outputLength: number };
 
-export interface TaskAgentLike { send(text: string, opts?: { images?: ImagePart[] }): Promise<string>; abort?(): void }
+export interface TaskAgentLike { send(text: string, opts?: AgentSendOptions): Promise<string>; abort?(): void }
 export interface TaskAgentHandlers {
   taskId: string;
   cwd: string;
@@ -115,6 +115,29 @@ function taskFailure(error: unknown): UserError {
   };
 }
 
+// Honor explicit plan-only and stepwise instructions without treating a request
+// to plan and execute as an instruction to stop after planning.
+function taskChecklistPolicy(prompt: string): "execute" | "pause" | "plan-only" {
+  const clean = prompt.replace(/^\s*[\x60~]{3,}[^\r\n]*\r?\n[\s\S]*?^\s*[\x60~]{3,}\s*$/gm, "");
+  if (/\b(?:wait for (?:me|my (?:approval|confirmation|go.ahead))|(?:pause|stop) after (?:the )?(?:each|first|next|step\b)|(?:ask|check) (?:me|with me) before (?:continuing|the next step))\b/i.test(clean)) return "pause";
+  const planningOnly = /^(?:please )?(?:(?:only|just) (?:make|create|write|draft|show|give me)|(?:make|create|write|draft|show|give me))\s+(?:an? |the )?(?:\d+[- ]step )?(?:plan|outline|checklist)\b/i;
+  if (planningOnly.test(clean.trim()) &&
+      !/\b(?:(?:then|and)(?:\s+also)?\s+(?:start|execute|implement|apply|create|write|generate|produce|export|deliver|save)|work through|carry out|complete (?:each|all))\b/i.test(clean)) return "plan-only";
+  return "execute";
+}
+
+function unfinishedChecklist(task: Task) {
+  const completed = task.todos.filter(item => item.status === "completed").length;
+  return completed < task.todos.length ? { completed, total: task.todos.length } : undefined;
+}
+
+function incompleteChecklistMessage(task: Task) {
+  const progress = unfinishedChecklist(task);
+  return progress
+    ? "The task stopped with " + progress.completed + " of " + progress.total + " checklist items complete. The unfinished items are still in the checklist."
+    : "The task stopped before its checklist could be verified.";
+}
+
 export class TaskManager {
   private tasks: Task[] = [];
   private live = new Map<string, TaskRun>();
@@ -162,6 +185,12 @@ export class TaskManager {
     for (const t of this.tasks) {
       delete t.waitingForUser;
       if (ACTIVE.has(t.status)) { t.status = "failed"; t.finishedAt = new Date().toISOString(); t.result = t.result ?? ORPHAN; changed = true; }
+      else if (t.status === "done" && unfinishedChecklist(t) && taskChecklistPolicy(t.prompt) !== "plan-only") {
+        // Repair old false Done labels; preserve the original plan, tool log, and timestamps.
+        t.status = "failed";
+        t.result = incompleteChecklistMessage(t);
+        changed = true;
+      }
     }
     if (changed) await this.persist();
   }
@@ -287,7 +316,8 @@ export class TaskManager {
     this.o.activity?.("task", `Task started: ${task.title}`, "running");
     const cwd = this.cwd;
     let confirmedOutput = task.output;
-    const expectedOffice = requestedOfficeOutputs(task.prompt);
+    const policy = taskChecklistPolicy(task.prompt);
+    const expectedOffice = policy === "plan-only" ? [] : requestedOfficeOutputs(task.prompt);
     const officeReceipts = new Map<string, OfficeArtifactReceipt>();
     const stepOf = (callId: string) => task.steps.find((s) => s.id === callId);
     (async () => {
@@ -367,8 +397,15 @@ export class TaskManager {
         if (!current()) return;
         this.admitted.add(state);
         let out: string;
+        let paused = false;
         try {
-          out = await (images.length ? state.agent.send(text, { images }) : state.agent.send(text));
+          const options: AgentSendOptions = {
+            ...(images.length ? { images } : {}),
+            ...(policy === "execute" ? {
+              finishChecklist: "new", onChecklistPaused: () => { paused = true; },
+            } : {}),
+          };
+          out = await state.agent.send(text, Object.keys(options).length ? options : undefined);
         } finally {
           this.admitted.delete(state);
           if (hasModelReply) notifyGeneration?.();
@@ -385,9 +422,15 @@ export class TaskManager {
             .map(expectation => expectation.path ?? expectation.extension.toUpperCase());
           task.officeOutput = { verified: verified.map(path => redactSecrets(path)), missing: missing.map(path => redactSecrets(path)) };
           if (missing.length) {
-            task.result = "The task ended without verifying all requested files. Review the recorded work and files before deciding what to do next. Nothing was restarted.";
+            task.result = "The task ended without verifying all requested files. " +
+              (unfinishedChecklist(task) ? incompleteChecklistMessage(task) : "Review the recorded work and files before deciding what to do next.") +
+              " Nothing was restarted.";
             return this.finish(task, state, "failed");
           }
+        }
+        if (paused || (policy !== "plan-only" && unfinishedChecklist(task))) {
+          task.result = incompleteChecklistMessage(task);
+          return this.finish(task, state, "failed");
         }
         task.result = redactSecrets(out || "(no output)").slice(0, TASK_LIMITS.result);
         this.finish(task, state, "done");

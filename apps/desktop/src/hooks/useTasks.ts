@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
-import { isUnsupported, type Transport } from "../transport.js";
+import { isUnsupported, RpcError, type Transport } from "../transport.js";
 import type { Perm } from "../lib/types.js";
 import { EMPTY_TASKS, reduceTasks, friendlyTaskError, type Task } from "../lib/tasks.js";
 import { EMPTY_QUESTIONS, normalizeRequest, reduceQuestions, type QAnswer, type QEntry } from "./useQuestions.js";
@@ -65,7 +65,7 @@ export function useTasks(tp: Transport) {
     }
   }, [tp]);
 
-  const create = useCallback(async (prompt: string, title?: string, start = true, extra: TaskModeParams & { images?: { name: string; mime: string; dataBase64: string }[] } = {}): Promise<{ task?: Task; error?: string; warnings?: string[] }> => {
+  const create = useCallback(async (prompt: string, title?: string, start = true, extra: TaskModeParams & { images?: { name: string; mime: string; dataBase64: string }[] } = {}): Promise<{ id?: string; task?: Task; error?: string; warnings?: string[] }> => {
     try {
       const params: Record<string, unknown> = { prompt: prompt.trim() };
       if (title?.trim()) params.title = title.trim();
@@ -73,7 +73,8 @@ export function useTasks(tp: Transport) {
       if (extra.confirmAllowAll) params.confirmAllowAll = true;
       if (extra.images?.length) params.images = extra.images;
       const r = await tp.request("tasks.create", params);
-      const id = String(r?.id ?? r?.task?.id ?? "");
+      const id = r?.id ?? r?.task?.id;
+      if (typeof id !== "string" || !id) return { error: "Task creation could not be confirmed. Check Tasks before retrying." };
       const warnings: string[] = Array.isArray(r?.warnings) ? r.warnings.map(String) : []; // dry-run problems with @ mentions in the prompt
       if (r?.task) dispatch({ type: "update", task: r.task });
       if (start && id) {
@@ -83,10 +84,10 @@ export function useTasks(tp: Transport) {
         } catch (e) {
           // Created but could not start (for example the 3-task cap): keep it as a queued task the user can start later.
           void reload();
-          return { task: r?.task, error: friendlyTaskError(e), warnings };
+          return { id, task: r?.task, error: "Task created. Check its status before retrying Start. " + friendlyTaskError(e), warnings };
         }
       }
-      return { task: r?.task, warnings };
+      return { id, task: r?.task, warnings };
     } catch (e) { return { error: friendlyTaskError(e) }; }
   }, [tp, reload]);
 
@@ -130,6 +131,7 @@ export function useTasks(tp: Transport) {
 
 export interface TaskInbox {
   perms: Perm[];
+  permissionDelivery?: Record<string, "sending" | "uncertain" | "not-sent">;
   questions: QEntry[];
   plans: PlanEntry[];
   /** pending approvals per task id (permissions + questions + plans) */
@@ -157,25 +159,46 @@ export function useTaskInbox(tp: Transport): TaskInbox {
   const [ps, dp] = useReducer(reducePlans, EMPTY_PLANS);
   const [error, setError] = useState<string | null>(null);
   const inflight = useRef(new Set<string>());
+  const permissionReplies = useRef(new Map<string, symbol | "uncertain">());
+  const [permissionDelivery, setPermissionDelivery] = useState<Record<string, "sending" | "uncertain" | "not-sent">>({});
+  const clearPermission = useCallback((id: string) => {
+    permissionReplies.current.delete(id);
+    setPerms(p => p.filter(x => x.id !== id));
+    setPermissionDelivery(previous => { const next = { ...previous }; delete next[id]; return next; });
+  }, []);
 
   useEffect(() => tp.onEvent((ev, d) => {
     switch (ev) {
       case "permission.request": if (d?.taskId && d?.id) setPerms((p) => (p.some((x) => x.id === d.id) ? p : [...p, d as Perm])); break;
-      case "permission.cancel": if (typeof d?.id === "string") setPerms((p) => p.filter((x) => x.id !== d.id)); break;
+      case "permission.cancel": if (typeof d?.id === "string") clearPermission(d.id); break;
       case "question.request": { const r = normalizeRequest(d); if (r?.taskId) dq({ type: "request", req: r }); break; }
       case "question.cancel": if (typeof d?.id === "string") dq({ type: "cancel", id: d.id }); break;
       case "plan.request": { const r = normalizePlan(d); if (r?.taskId) dp({ type: "request", req: r }); break; }
       case "plan.resolved": { const trace = normalizePlanTrace(d); if (d?.taskId && trace) dp(trace); break; }
       case "plan.cancel": if (typeof d?.id === "string") dp({ type: "cancel", id: d.id }); break;
-      case "workspace": setPerms([]); dq({ type: "reset" }); dp({ type: "reset" }); break;
+      case "workspace": permissionReplies.current.clear(); setPermissionDelivery({}); setPerms([]); setError(null); dq({ type: "reset" }); dp({ type: "reset" }); break;
     }
-  }), [tp]);
+  }), [tp, clearPermission]);
 
   const replyPerm = useCallback((p: Perm, decision: string) => {
-    tp.request("permission.reply", decision === "allow-prefix" && p.prefix ? { id: p.id, decision, prefix: p.prefix } : { id: p.id, decision })
-      .catch((e) => setError(friendlyTaskError(e)));
-    setPerms((x) => x.filter((y) => y.id !== p.id));
-  }, [tp]);
+    if (permissionReplies.current.has(p.id)) return;
+    const token = Symbol(p.id);
+    permissionReplies.current.set(p.id, token);
+    setError(null);
+    setPermissionDelivery(previous => ({ ...previous, [p.id]: "sending" }));
+    const params = decision === "allow-prefix" && p.prefix ? { id: p.id, decision, prefix: p.prefix } : { id: p.id, decision };
+    void tp.request("permission.reply", params).then(receipt => {
+      if (permissionReplies.current.get(p.id) !== token) return;
+      if (receipt?.ok !== true) throw new Error("The decision was not confirmed.");
+      clearPermission(p.id);
+    }).catch(error => {
+      if (permissionReplies.current.get(p.id) !== token) return;
+      const notSent = error instanceof RpcError && error.code === "not_sent";
+      if (notSent) permissionReplies.current.delete(p.id);
+      else permissionReplies.current.set(p.id, "uncertain");
+      setPermissionDelivery(previous => ({ ...previous, [p.id]: notSent ? "not-sent" : "uncertain" }));
+    });
+  }, [tp, clearPermission]);
   const previewPerm = useCallback(async (id: string, patch: unknown) => (await tp.request("permission.preview", { id, patch }))?.preview, [tp]);
   const revisePerm = useCallback(async (p: Perm, feedback: unknown) => {
     await tp.request("permission.reply", { id: p.id, decision: "revise", feedback });
@@ -204,5 +227,5 @@ export function useTaskInbox(tp: Transport): TaskInbox {
       .finally(() => inflight.current.delete(id));
   }, [tp]);
 
-  return { perms, questions: qs.entries, plans: ps.entries, counts: countsByTask(perms, qs.entries, ps.entries), replyPerm, previewPerm, revisePerm, answerQuestion, replyPlan, error };
+  return { perms, permissionDelivery, questions: qs.entries, plans: ps.entries, counts: countsByTask(perms, qs.entries, ps.entries), replyPerm, previewPerm, revisePerm, answerQuestion, replyPlan, error };
 }

@@ -25,7 +25,7 @@ function StatusMark({ status }: { status: Step["status"] }) {
 }
 
 /** One line per step: icon, title, outcome, duration, then the detail cut to one line. Output and sub-agent steps open below the line. */
-export function StepRow({ step, compact, fresh = false, staticProgress = false }: { step: Step; compact?: boolean; fresh?: boolean; staticProgress?: boolean }) {
+export function StepRow({ step, turnId, compact, fresh = false, staticProgress = false }: { step: Step; turnId?: string; compact?: boolean; fresh?: boolean; staticProgress?: boolean }) {
   const li = useRef<HTMLLIElement>(null);
   useEnter(li, "fadeUp", fresh);
   const thinking = step.kind === "thinking";
@@ -33,7 +33,7 @@ export function StepRow({ step, compact, fresh = false, staticProgress = false }
   const title = thinking ? "Model processing" : toolStepLabel(step.tool);
   const dur = step.endedAt !== undefined ? fmtDuration(step.endedAt - step.startedAt) : "";
   const detail = thinking ? undefined : step.detail?.trim();
-  const output = useStepOutput(step.id);
+  const output = useStepOutput(step.id, turnId);
   const chip = approvalChip(step.approvedBy);
   return (
     <li ref={li} className={`step ${step.status} ${compact ? "compact" : ""}`} aria-busy={step.status === "running" || undefined}>

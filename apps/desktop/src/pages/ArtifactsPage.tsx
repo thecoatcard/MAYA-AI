@@ -6,7 +6,7 @@ import { ConfirmDialog } from "../components/ConfirmDialog.js";
 import { formatSize, timeAgo } from "../lib/format.js";
 import { getFlip, gsap, prefersReducedMotion } from "../lib/motion.js";
 import { startPathDrag } from "../lib/dragPath.js";
-import { ART_COLOR, ART_KIND, ART_LABEL, ART_TYPES, artType, filterByTypes, renamedPath, searchArtifacts, sortArtifacts, trashNote, typeCounts, validateName, withRenamed, withoutPath, type ArtType, type SortKey } from "../lib/artifacts.js";
+import { ART_COLOR, ART_KIND, ART_LABEL, ART_TYPES, artType, artifactRowShortcut, ownsArtifactRename, filterByTypes, renamedPath, searchArtifacts, sortArtifacts, trashNote, typeCounts, validateName, withRenamed, withoutPath, type ArtType, type SortKey } from "../lib/artifacts.js";
 import { useRequest, useTransport } from "../hooks/useTransport.js";
 import type { ArtifactInfo } from "../lib/types.js";
 import { bumpData, intents, useDataRev, useIntents } from "../lib/sidebar/intents.js";
@@ -49,11 +49,12 @@ function ArtifactItem({ a, view, editing, error, onPreview, onOpen, onStartRenam
     const el = input.current;
     if (el) { el.focus(); const dot = a.name.lastIndexOf("."); el.setSelectionRange(0, dot > 0 ? dot : a.name.length); }
   }, [editing, a.name]);
-  const commit = () => { if (done.current) return; done.current = true; onRename(name); };
+  const commit = () => { if (!done.current) onRename(name); };
   const key = (e: KeyboardEvent<HTMLLIElement>) => {
-    if (editing || (e.target as HTMLElement).tagName === "INPUT") return;
-    if (e.key === "F2") { e.preventDefault(); onStartRename(); }
-    else if (e.key === "Delete") { e.preventDefault(); onDelete(); }
+    const action = artifactRowShortcut(e.key, editing, e.target as HTMLElement);
+    if (!action) return;
+    e.preventDefault();
+    if (action === "rename") onStartRename(); else onDelete();
   };
   return (
     <li className={`card artifact art-${view}${selected ? " selected" : ""}`} data-path={a.path} style={{ ["--art" as string]: ART_COLOR[t] }} onKeyDown={key} draggable={!editing} onDragStart={(e) => startPathDrag(e, a.path)}>
@@ -62,7 +63,7 @@ function ArtifactItem({ a, view, editing, error, onPreview, onOpen, onStartRenam
         {editing ? (
           <>
             <input ref={input} className="art-rename" aria-label={`New name for ${a.name}`} aria-invalid={!!error} aria-describedby={error ? `err-${a.path}` : undefined} value={name} maxLength={200}
-              onChange={(e) => setName(e.target.value)} onBlur={commit}
+              onChange={(e) => setName(e.target.value)} onBlur={() => { if (!error) commit(); }}
               onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); commit(); } if (e.key === "Escape") { e.stopPropagation(); done.current = true; onCancelRename(); } }} />
             {error && <span id={`err-${a.path}`} className="art-err" role="alert">{error}</span>}
           </>
@@ -88,12 +89,13 @@ function ArtifactTableRow({ a, editing, error, onPreview, onOpen, onStartRename,
   const t = artType(a), Icon = ICON[t];
   const [name, setName] = useState(a.name);
   const input = useRef<HTMLInputElement>(null);
-  useEffect(() => { if (editing) { setName(a.name); input.current?.focus(); } }, [editing, a.name]);
-  const commit = () => { if (name.trim() === a.name) onCancelRename(); else onRename(name); };
+  const cancelled = useRef(false);
+  useEffect(() => { if (editing) { cancelled.current = false; setName(a.name); input.current?.focus(); } }, [editing, a.name]);
+  const commit = () => { if (cancelled.current) return; if (name.trim() === a.name) onCancelRename(); else onRename(name); };
   return (
-    <tr data-path={a.path} className={selected ? "selected" : undefined} style={{ ["--art" as string]: ART_COLOR[t] }} onKeyDown={(e) => { if (e.key === "F2") { e.preventDefault(); onStartRename(); } else if (e.key === "Delete") { e.preventDefault(); onDelete(); } }}>
+    <tr data-path={a.path} className={selected ? "selected" : undefined} style={{ ["--art" as string]: ART_COLOR[t] }} onKeyDown={(e) => { const action = artifactRowShortcut(e.key, editing, e.target as HTMLElement); if (!action) return; e.preventDefault(); if (action === "rename") onStartRename(); else onDelete(); }}>
       <td><div className="art-table-name"><Icon size={16} aria-hidden="true" />{editing
-        ? <span><Input ref={input} aria-label={`New name for ${a.name}`} value={name} maxLength={200} invalid={!!error} onChange={(e) => setName(e.target.value)} onBlur={commit} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); commit(); } if (e.key === "Escape") { e.stopPropagation(); onCancelRename(); } }} />{error && <span className="art-err" role="alert">{error}</span>}</span>
+        ? <span><Input ref={input} aria-label={`New name for ${a.name}`} value={name} maxLength={200} invalid={!!error} onChange={(e) => setName(e.target.value)} onBlur={() => { if (!error) commit(); }} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); commit(); } if (e.key === "Escape") { e.stopPropagation(); cancelled.current = true; onCancelRename(); } }} />{error && <span className="art-err" role="alert">{error}</span>}</span>
         : <button type="button" className="art-name" onClick={onPreview}>{a.name}</button>}</div></td>
       <td>{ART_KIND[t]}</td>
       <td className="ui-num">{a.size === undefined ? "—" : formatSize(a.size)}</td>
@@ -119,6 +121,9 @@ export function ArtifactsPage() {
   const [types, setTypes] = useArtifactTypes();
   const [editing, setEditing] = useState<string | null>(null);
   const [editErr, setEditErr] = useState<string | null>(null);
+  const editOwner = useRef<symbol | null>(null);
+  const startRename = (path: string) => { editOwner.current = Symbol(path); setEditErr(null); setEditing(path); };
+  const cancelRename = () => { editOwner.current = null; setEditing(null); setEditErr(null); };
   const [confirm, setConfirm] = useState<ArtifactInfo | null>(null);
   const [note, setNote] = useState<{ tone: "ok" | "bad"; text: string } | null>(null);
   const list = useRef<HTMLUListElement>(null);
@@ -155,17 +160,20 @@ export function ArtifactsPage() {
   const rename = async (a: ArtifactInfo, raw: string) => {
     const scope = artifactScope();
     const next = raw.trim();
-    if (next === a.name) { setEditing(null); setEditErr(null); return; }
+    if (next === a.name) { cancelRename(); return; }
     const bad = validateName(a.name, next);
     if (bad) { setEditErr(bad); return; }
     const key = `${scope}:${a.path}`;
     if (pending.current.has(key)) return;
     pending.current.add(key);
-    setEditErr(null); setEditing(null);
+    const editor = editOwner.current;
+    const stillEditing = () => ownsArtifactRename(editOwner.current, editor, artifactScope(), scope);
+    setEditErr(null);
     try {
       const res = await tp.request<{ ok: boolean; path: string; name: string }>("artifacts.rename", { path: a.path, newName: next });
       if (scope !== artifactScope()) return;
       if (!res?.ok) throw new Error("Rename did not complete.");
+      if (stillEditing()) cancelRename();
       const guess = renamedPath(a.path, next);
       capture();
       r.setData((l) => withRenamed(l ?? [], a.path, res.name || next, res.path || guess));
@@ -174,7 +182,8 @@ export function ArtifactsPage() {
       bumpData("artifacts");
     } catch (e) {
       if (scope !== artifactScope()) return;
-      flash("bad", `Could not rename ${a.name}: ${msg(e)}`);
+      const message = `Could not rename ${a.name}: ${msg(e)}. Your proposed name was kept if this editor is still open. Press Enter to retry.`;
+      if (stillEditing()) setEditErr(message); else flash("bad", `Could not rename ${a.name}: ${msg(e)}`);
     } finally {
       pending.current.delete(key);
     }
@@ -248,13 +257,13 @@ export function ArtifactsPage() {
                     {shown.map((a) => <ArtifactItem key={a.path} a={a} view="grid" canOpen={canOpen} selected={selArtifact === a.path}
                       editing={editing === a.path} error={editing === a.path ? editErr : null}
                       onPreview={() => { intents.setSelArtifact(a.path); openPreview(a.path); }} onOpen={() => void open(a)}
-                      onStartRename={() => { setEditErr(null); setEditing(a.path); }} onRename={(n) => void rename(a, n)} onCancelRename={() => { setEditing(null); setEditErr(null); }} onDelete={() => setConfirm(a)} />)}
+                      onStartRename={() => startRename(a.path)} onRename={(n) => void rename(a, n)} onCancelRename={cancelRename} onDelete={() => setConfirm(a)} />)}
                   </ul>
                 ) : (
                   <Table caption="Artifacts" className="art-table"><thead><tr><th scope="col">Name</th><th scope="col">Kind</th><th scope="col" className="ui-num">Size</th><th scope="col">Modified</th><th scope="col">Actions</th></tr></thead><tbody>
                     {shown.map((a) => <ArtifactTableRow key={a.path} a={a} canOpen={canOpen} selected={selArtifact === a.path} editing={editing === a.path} error={editing === a.path ? editErr : null}
                       onPreview={() => { intents.setSelArtifact(a.path); openPreview(a.path); }} onOpen={() => void open(a)}
-                      onStartRename={() => { setEditErr(null); setEditing(a.path); }} onRename={(n) => void rename(a, n)} onCancelRename={() => { setEditing(null); setEditErr(null); }} onDelete={() => setConfirm(a)} />)}
+                      onStartRename={() => startRename(a.path)} onRename={(n) => void rename(a, n)} onCancelRename={cancelRename} onDelete={() => setConfirm(a)} />)}
                   </tbody></Table>
                 )}
             </div>

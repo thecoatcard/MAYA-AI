@@ -3,7 +3,7 @@ import { ALLOW_ALL_POINTS, MODES, isMode, modeInfo, nextMode } from "../lib/mode
 import { INITIAL_MODE, reduceMode } from "./useMode.js";
 import { approvalChip, canAllowPrefix, prefixLabel } from "../lib/permissions.js";
 import { reduceTurns } from "./useTurns.js";
-import { isPlanBlock, MAX_OUTPUT_CHARS, reduceOutputs } from "./useToolOutput.js";
+import { isPlanBlock, MAX_OUTPUT_CHARS, reduceOutputs, stepOutputKey } from "./useToolOutput.js";
 import { canRevise, EMPTY_PLANS, firstPendingPlan, normalizePlan, normalizePlanTrace, reducePlans, type PlanState } from "./usePlans.js";
 import { EMPTY_JOBS, normalizeJob, normalizeStatus, reduceJobs, runningCount } from "./useJobs.js";
 
@@ -72,6 +72,13 @@ describe("tool output", () => {
     s = reduceOutputs(s, "tool.output", { id: "b", text: "x" });
     expect(s.a).toEqual({ text: "one\ntwo\n", truncated: false, hasErr: true });
     expect(s.b!.hasErr).toBe(false);
+  });
+  it("does not blend output from separate turns reusing a step ID", () => {
+    let state = reduceOutputs({}, "tool.output", { id: "same", turnId: "one", text: "first" });
+    state = reduceOutputs(state, "tool.output", { id: "same", turnId: "two", text: "second" });
+    expect(state[stepOutputKey("same", "one")]?.text).toBe("first");
+    expect(state[stepOutputKey("same", "two")]?.text).toBe("second");
+    expect(state.same).toBeUndefined();
   });
   it("ignores other events and malformed payloads", () => {
     const s = {};

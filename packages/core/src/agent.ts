@@ -22,6 +22,16 @@ export function isRejectedProviderFinish(reason?: string): boolean {
   return typeof reason === "string" && (reason === "BLOCKED" || reason.startsWith("BLOCKED:") || REJECTED_FINISHES.has(reason));
 }
 
+export interface AgentSendOptions {
+  thinking?: boolean;
+  /** Validated images attached to the user message. */
+  images?: ImagePart[];
+  validateTool?: ToolContext["validateTool"];
+  finishChecklist?: "new" | "resume";
+  onChecklistPaused?: () => void;
+  onChecklistComplete?: (count: number) => void;
+}
+
 export interface AgentOptions {
   model: ModelProvider;
   tools: ToolRegistry;
@@ -119,10 +129,11 @@ export class Agent {
   }
 
   /** Run one user turn to completion (model <-> tools loop). Returns the final text. */
-  async send(text: string, opts: { thinking?: boolean; /** Validated images (see decodeImages/imagePart) attached to this user message. */ images?: ImagePart[] } = {}): Promise<string> {
+  async send(text: string, opts: AgentSendOptions = {}): Promise<string> {
     const ctrl = (this.ctrl = new AbortController());
     const signal = this.o.ctx.signal ? AbortSignal.any([this.o.ctx.signal, ctrl.signal]) : ctrl.signal;
-    const ctx: ToolContext = { ...this.o.ctx, signal };
+    const ctx: ToolContext = { ...this.o.ctx, signal, dispatched: new Set(),
+      ...(opts.validateTool ? { validateTool: opts.validateTool } : {}) };
     const check = () => signal.throwIfAborted();
     // A previous turn may have died mid-flight (or the session was resumed): make the history valid first.
     repairHistory(this.history);
@@ -131,7 +142,7 @@ export class Agent {
     if (opts.images?.length) this.o.permissions.markTainted("image");
     this.history.push({ role: "user", parts: [{ type: "text", text }, ...(opts.images ?? [])], createdAt: Date.now() });
     try {
-      return await this.loop(ctx, signal, check, opts.thinking, text);
+      return await this.loop(ctx, signal, check, opts.thinking, text, opts.finishChecklist, opts.onChecklistPaused, opts.onChecklistComplete);
     } finally {
       // Whatever happened (abort, API failure, max steps), never leave a call without its result.
       repairHistory(this.history);
@@ -164,9 +175,14 @@ export class Agent {
     }));
   }
 
-  private async loop(ctx: ToolContext, signal: AbortSignal, check: () => void, thinkingOpt: boolean | undefined, userText: string): Promise<string> {
+  private async loop(ctx: ToolContext, signal: AbortSignal, check: () => void, thinkingOpt: boolean | undefined, userText: string, finishChecklist?: "new" | "resume", onChecklistPaused?: () => void, onChecklistComplete?: (count: number) => void): Promise<string> {
     const { model } = this.o;
-    const maxSteps = this.o.maxSteps ?? 25;
+    const checklistMode = !this.o.executeTool ? finishChecklist : undefined;
+    const maxSteps = this.o.maxSteps ?? (checklistMode ? 60 : 25);
+    let checklist = checklistMode === "resume" && this.todos.some(t => t.status !== "completed") ? normalizeTodos(this.todos) : undefined;
+    let lastContinued = checklist?.filter(t => t.status === "completed").length ?? 0;
+    let nudgedToStart = false, continueChecklist = false, checklistBlocked = false, didChecklistWork = false, workSinceCheckpoint = false;
+    const checklistHint = "\n\nWork through the authorized checklist in order in this turn. Do not ask for a separate go-ahead after a finished step. Preserve normal approvals. Stop for a real blocker or cancellation; report completion only when every step is done.";
     let empties = 0;
     let sinceTodo = 0; // tool rounds since the last todo_write
     let sinceNudge = Infinity; // tool rounds since the last reminder
@@ -189,16 +205,24 @@ export class Agent {
     }
     for (let step = 0; step < maxSteps; step++) {
       check();
-      const system = this.o.system + (remind ? todoReminder : "");
+      const permittedChecklist = checklistMode && this.o.permissions.modes?.get() !== "plan";
+      const completed = checklist?.filter(t => t.status === "completed").length;
+      const next = continueChecklist && checklist
+        ? "\n\nHost checkpoint: " + completed + " of " + checklist.length + " complete. Use todo_read if needed, then do the next unfinished step now. Do not repeat completed work or bypass approvals. Pause only for a real blocker."
+        : checklistHint;
+      const system = this.o.system + (permittedChecklist ? next : remind ? todoReminder : "");
+      if (continueChecklist) ctx.progress?.("continuing-checklist", "I’m moving on to the next checklist step.");
+      continueChecklist = false;
       remind = false;
       const all = this.allSpecs();
-      const fast = step === 0 && this.o.fastPath !== false && isSmallTalk(userText, this.history.slice(0, -1));
+      const fast = step === 0 && !ctx.signal?.aborted && this.o.fastPath !== false &&
+        !this.history.at(-1)?.parts.some(p => p.type === "image") && isSmallTalk(userText, this.history.slice(0, -1));
       const recovery = recoverBook;
       recoverBook = false;
       const recoveryNames = new Set(["draft_pdf_chapter"]);
       const specs = recovery ? all.specs.filter(t => recoveryNames.has(t.name)).map(t => ({
         ...t, description: t.description + " Recovery: issue exactly ONE valid call for the next unfinished chapter. Reuse saved checkpoints. If all chapters already exist, do not write another. Do not redo previous writes or include any prose outside the call.",
-      })) : fast ? [] : all.specs;
+      })) : fast ? [] : all.specs.filter(spec => this.o.tools.get(spec.name)?.ready?.() !== false);
       const overheadTokens = Math.ceil(system.length / 4) + (recovery ? Math.ceil(JSON.stringify(specs).length / 4) : fast ? 0 : all.tokens);
       const tryBookRecovery = () => {
         if (!bookCheckpoint || bookRecoveryUsed || this.o.executeTool || this.o.permissions.modes?.get() === "plan" ||
@@ -241,6 +265,7 @@ export class Agent {
       let usageWindowOpen = true;
       const interruptedUsage = (usage: Usage) => this.o.onUsage?.(usage, { ms: Date.now() - t0, interrupted: true });
       const req = {
+        measure: ctx.measure,
         system,
         messages,
         tools: specs,
@@ -282,6 +307,7 @@ export class Agent {
         throw error;
       } finally {
         usageWindowOpen = false;
+        ctx.measure?.("inferenceMs", Date.now() - t0);
       }
       const modelMs = Date.now() - t0;
       const ttftMs = tFirst;
@@ -308,10 +334,43 @@ export class Agent {
         if (++empties <= 1) { step--; continue; } // one free retry
         throw new Error(`Model returned an empty reply${reply.finishReason ? ` (${reply.finishReason})` : ""}.`);
       }
-      this.history.push({ ...reply, createdAt: Date.now() });
-
       let out = reply.parts.filter((p) => p.type === "text").map((p) => (p as any).text).join("");
       if (calls.length === 0) {
+        if (checklist && permittedChecklist) {
+          const done = checklist.filter(t => t.status === "completed").length;
+          const open = done < checklist.length;
+          const advanced = done > lastContinued && workSinceCheckpoint;
+          const question = /(?:^|\n|\.\s+)(?:which|what|where|who)\b[^\n?]{2,200}\?/i.test(out);
+          if (open && !checklistBlocked && !question && finish !== "MAX_TOKENS" && step + 1 < maxSteps &&
+              (advanced || (!nudgedToStart && done === lastContinued))) {
+            lastContinued = done;
+            nudgedToStart = true;
+            workSinceCheckpoint = false;
+            continueChecklist = true;
+            if (hasPartial) onDelta({ type: "reset" });
+            this.replyDone(reply, modelMs, ttftMs);
+            continue;
+          }
+          if (open || checklistBlocked || !didChecklistWork) {
+            onChecklistPaused?.();
+            if (hasPartial) onDelta({ type: "reset" });
+            const state = "I stopped before verifying the whole task. The checklist shows " + done + " of " + checklist.length +
+              " steps marked complete. Unfinished steps are still in chat.";
+            out = question && open ? state + "\n\n" + out : state;
+            if (streaming) onDelta({ type: "text", text: out });
+            this.history.push({ role: "model", parts: [{ type: "text", text: out }], createdAt: Date.now() });
+            if (!streaming) this.o.onText?.(out);
+            this.replyDone(reply, modelMs, ttftMs);
+            return out;
+          }
+          if (finish !== "MAX_TOKENS") {
+            onChecklistComplete?.(done);
+            const status = "Checklist complete: " + done + " of " + checklist.length + " steps.";
+            if (streaming) onDelta({ type: "text", text: "\n\n" + status });
+            out = out ? out + "\n\n" + status : status;
+          }
+        }
+        this.history.push({ ...reply, createdAt: Date.now() });
         if (finish === "MAX_TOKENS") {
           const notice = "\n\n[Reply truncated: the model hit its output limit.]";
           out += notice;
@@ -322,6 +381,7 @@ export class Agent {
         this.replyDone(reply, modelMs, ttftMs);
         return out;
       }
+      this.history.push({ ...reply, createdAt: Date.now() });
       if (out && !streaming) this.o.onText?.(out);
       this.replyDone(reply, modelMs, ttftMs);
 
@@ -350,6 +410,26 @@ export class Agent {
           i++;
         }
       }
+      if (checklistMode && this.o.permissions.modes?.get() !== "plan") {
+        // An explicitly approved plan-mode transition can activate an existing checklist.
+        const activated = !permittedChecklist && !checklist && this.todos.length > 1;
+        const updated = activated || results.some(part => this.acceptedTodo.has(part));
+        if (updated && (!checklist || (this.todos.length === checklist.length &&
+            this.todos.every((todo, index) => todo.content === checklist![index]!.content &&
+              (checklist![index]!.status !== "completed" || todo.status === "completed"))))) {
+          if (this.todos.length > 1) checklist = normalizeTodos(this.todos);
+        } else if (updated && checklist) {
+          // An incomplete checklist cannot be replaced with a shorter finished list.
+          this.todos = normalizeTodos(checklist);
+          this.o.onTodos?.(this.todos);
+          checklistBlocked = true;
+        }
+        for (const part of results) {
+          if (part.type !== "result" || part.name === "todo_read" || part.name === "todo_write") continue;
+          if (part.isError) checklistBlocked = true;
+          else if (part.name !== "ask_user" && part.name !== "exit_plan_mode") didChecklistWork = workSinceCheckpoint = true;
+        }
+      }
       // Only an actual saved chapter arms recovery. Other effects disarm it; todo updates are bookkeeping.
       for (const part of results) {
         if (part.type !== "result" || part.isError) continue;
@@ -364,12 +444,23 @@ export class Agent {
         remind = true; nudges++; sinceNudge = 0;
       }
     }
+    if (checklist && checklistMode) {
+      onChecklistPaused?.();
+      const done = checklist.filter(t => t.status === "completed").length;
+      const out = "I reached the run limit. The checklist shows " + done + " of " + checklist.length +
+        " steps marked complete. I kept the remaining steps in chat.";
+      this.history.push({ role: "model", parts: [{ type: "text", text: out }], createdAt: Date.now() });
+      if (this.o.onDelta && model.stream) this.o.onDelta({ type: "text", text: out });
+      else this.o.onText?.(out);
+      return out;
+    }
     throw new Error("Stopped: max steps reached");
   }
 
   private parallelSafe(c: Call): boolean {
     const t = this.o.tools.get(c.name);
-    return !!t && t.risk === "read" && !(this.o.serialTools ?? ["spawn_agent", "ask_user"]).includes(c.name);
+    return !!t && t.risk === "read" && !t.riskFor && !t.alwaysReview && !t.executionKey &&
+      !(this.o.serialTools ?? ["spawn_agent", "ask_user"]).includes(c.name);
   }
 
   private async runBatch(batch: Call[], ctx: ToolContext, limit: number, signal: AbortSignal, out: Array<Part | undefined>): Promise<void> {
@@ -441,6 +532,10 @@ export class Agent {
       this.acceptedTodo.add(result);
       return result;
     }
+    if (this.o.executeTool) {
+      const blocked = ctx.validateTool?.(c.name, c.args);
+      if (blocked) return fail(blocked, "error");
+    }
     const pilot = this.o.executeTool
       ? await this.o.executeTool(c, ctx, () => this.o.onTool?.(c.name, c.args, "run", c.id)) : undefined;
     if (pilot && (pilot.status === "denied" || pilot.status === "error")) {
@@ -449,6 +544,8 @@ export class Agent {
     const outcome = this.o.executeTool ? (pilot ?? { status: "error" as const, message: "Pilot did not return a result." }) : await this.executor.execute(c, ctx, {
       tools,
       permissions,
+      request: this.history.findLast(m => m.role === "user" && m.parts[0]?.type === "text")?.parts
+        .find(p => p.type === "text")?.text,
       blocked: (name) => PLAN_ONLY_TOOLS.includes(name) && permissions.modes?.get() !== "plan"
         ? `${name} is only available in plan mode.` : undefined,
       onStatus: (args, status) => this.o.onTool?.(c.name, args, status, c.id),
@@ -465,7 +562,9 @@ export class Agent {
     const edited = outcome.editedFields
       ? `\n[Approved with the user's edits; final ${outcome.editedFields.join(", ")}.]` : "";
     try {
+      const processing = Date.now();
       const result: Part = { type: "result", id: c.id, name: c.name, output: this.clip(c, outcome.output) + edited };
+      ctx.measure?.("resultMs", Date.now() - processing);
       if (c.name === "todo_write") this.acceptedTodo.add(result);
       return result;
     } catch (e) {

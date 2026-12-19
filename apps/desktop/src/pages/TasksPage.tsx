@@ -1,3 +1,4 @@
+import { GeneratedFile } from "../components/GeneratedFile.js";
 import { ProgressGlyph } from "../components/ProgressGlyph.js";
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { RefreshButton } from "../components/PageShell.js";
@@ -77,6 +78,10 @@ export function Composer({ store, onCreated, running, globalMode }: { store: Tas
   const [warnings, setWarnings] = useState<string[]>([]);
   const [files, setFiles] = useState<TextAttachment[]>([]);
   const [dropping, setDropping] = useState(false);
+  const pendingAttachments = useRef(0);
+  const [staging, setStaging] = useState(false);
+  const beginAttachment = () => { pendingAttachments.current++; setStaging(true); };
+  const finishAttachment = () => { pendingAttachments.current--; setStaging(pendingAttachments.current > 0); };
   // the mode of THIS task: null = the default (the current global mode, snapshotted by the backend)
   const [picked, setPicked] = useState<Mode | null>(null);
   const [confirmed, setConfirmed] = useState(false);
@@ -87,8 +92,12 @@ export function Composer({ store, onCreated, running, globalMode }: { store: Tas
   const tp = useTransport();
   const sg = useSuggest(ta, prompt, setPrompt);
   const dropRevision = useRef(0);
-  useEvent("workspace", () => { dropRevision.current++; });
-  useEffect(() => () => { dropRevision.current++; }, []);
+  const draftOwner = useRef(0);
+  const submitting = useRef(false);
+  const draftRevision = useRef({ prompt, title, files, images: tray.items, picked, confirmed });
+  draftRevision.current = { prompt, title, files, images: tray.items, picked, confirmed };
+  useEvent("workspace", () => { dropRevision.current++; draftOwner.current++; });
+  useEffect(() => () => { dropRevision.current++; draftOwner.current++; }, []);
   // "New task" in the side bar asks for the composer to be focused (the page may mount after the request, so it is taken once)
   const { focusTaskComposer } = useIntents();
   useEffect(() => { if (intents.takeComposerFocus()) { ta.current?.focus(); ta.current?.scrollIntoView?.({ block: "nearest" }); } }, [focusTaskComposer]);
@@ -103,6 +112,7 @@ export function Composer({ store, onCreated, running, globalMode }: { store: Tas
     const revision = ++dropRevision.current;
     const original = prompt;
     const cursor = ta.current?.selectionStart ?? original.length;
+    beginAttachment();
     try {
       const ws = await tp.request<{ cwd: string }>("workspace.get");
       if (revision !== dropRevision.current || !ta.current) return;
@@ -119,27 +129,48 @@ export function Composer({ store, onCreated, running, globalMode }: { store: Tas
       });
     } catch {
       if (revision === dropRevision.current) setErr("Could not resolve that file in the working folder.");
-    }
+    } finally { finishAttachment(); }
   };
   const full = running >= MAX_RUNNING;
   const pics = okImages(tray.items);
   const taskPrompt = composeTaskPrompt(files, prompt, pics.length > 0);
-  const canSubmit = !!taskPrompt && !busy;
+  const preparingAttachments = staging || tray.isBusy();
+  const canSubmit = !!taskPrompt && !busy && !preparingAttachments;
   const submit = async () => {
-    if (!canSubmit) return;
+    if (!canSubmit || submitting.current || pendingAttachments.current > 0 || tray.isBusy()) return;
     dropRevision.current++;
     const mp = createModeParams(picked, confirmed);
     if ("error" in mp) { setErr(mp.error); return; }
+    const owner = draftOwner.current;
+    const saved = draftRevision.current;
+    submitting.current = true;
     setBusy(true); setErr(null); setWarnings([]);
-    const r = await store.create(taskPrompt, title, true, { ...mp, images: pics.length ? tray.wire() : undefined });
-    setBusy(false);
-    if (r.warnings?.length) setWarnings(r.warnings);
-    if (r.task) { onCreated(r.task.id); }
-    if (r.error) setErr(r.error);
-    if (r.task || !r.error) { setHelperDraft((rev) => rev + 1); setPrompt(""); setTitle(""); setShowTitle(false); setFiles([]); tray.clear(); setPicked(null); setConfirmed(false); }
+    try {
+      const r = await store.create(taskPrompt, title, true, { ...mp, images: pics.length ? tray.wire() : undefined });
+      if (draftOwner.current !== owner) return;
+      if (r.warnings?.length) setWarnings(r.warnings);
+      const id = r.id ?? r.task?.id;
+      if (r.error) setErr(r.error);
+      else if (!id) setErr("Task creation could not be confirmed. Your draft is still here. Check Tasks before retrying.");
+      if (!id) return;
+      onCreated(id);
+      const latest = draftRevision.current;
+      if (latest.prompt !== saved.prompt || latest.title !== saved.title || latest.files !== saved.files ||
+          latest.picked !== saved.picked || latest.confirmed !== saved.confirmed || pendingAttachments.current > 0 || tray.isBusy() ||
+          latest.images.length !== saved.images.length || latest.images.some((image, at) => image !== saved.images[at])) return;
+      setHelperDraft((rev) => rev + 1); setPrompt(""); setTitle(""); setShowTitle(false); setFiles([]); tray.clear(); setPicked(null); setConfirmed(false);
+    } catch {
+      if (draftOwner.current === owner) setErr("Task creation could not be confirmed. Your draft is still here. Check Tasks before retrying.");
+    } finally {
+      submitting.current = false;
+      setBusy(false);
+    }
   };
   const pickAny = async (list: FileList | null) => {
     const all = Array.from(list ?? []);
+    if (!all.length) return;
+    beginAttachment();
+    try {
     const pics = all.filter((f) => f.type.startsWith("image/"));
     const rest = all.filter((f) => !f.type.startsWith("image/"));
     if (pics.length) await tray.add(pics);
@@ -151,7 +182,10 @@ export function Composer({ store, onCreated, running, globalMode }: { store: Tas
         setFiles((current) => [...current, { name: f.name, text }]);
       } catch { setErr(`Could not read ${f.name}.`); }
     }
-    if (imgInput.current) imgInput.current.value = "";
+    } finally {
+      finishAttachment();
+      if (imgInput.current) imgInput.current.value = "";
+    }
   };
   const onKey = (e: KeyboardEvent<HTMLTextAreaElement | HTMLInputElement>) => {
     if (e.currentTarget.tagName === "TEXTAREA" && sg.onKeyDown(e as KeyboardEvent<HTMLTextAreaElement>)) return;
@@ -185,7 +219,7 @@ export function Composer({ store, onCreated, running, globalMode }: { store: Tas
         {!showTitle && <button type="button" className="btn small ghost" onClick={() => setShowTitle(true)}><PlusIcon size={14} /> Add title</button>}
         <button type="button" className="btn small ghost" aria-label="Attach files or images" title={`Attach text files up to ${MAX_ATTACH / 1024} KB and up to ${MAX_IMAGES} images.`} onClick={() => imgInput.current?.click()}><ImageIcon size={14} /> Attach files</button>
         <span className="muted small grow">Enter starts. Shift+Enter adds a line. {running}/{MAX_RUNNING} active{full ? ". New tasks wait until one finishes." : "."}</span>
-        <button type="button" className="btn primary" disabled={!canSubmit} onClick={() => void submit()}>{busy ? "Starting..." : "Start"}</button>
+        <button type="button" className="btn primary" disabled={!canSubmit} onClick={() => void submit()}>{busy ? "Starting..." : preparingAttachments ? "Preparing attachments..." : "Start"}</button>
       </div>
       <TaskHelperPreview key={helperDraft} />
       <input ref={imgInput} type="file" multiple hidden onChange={(e) => { void pickAny(e.target.files); }} />
@@ -325,11 +359,21 @@ export function TaskDetail({ t, store, inbox, mode, onClose, inspector = false }
         <button type="button" className="icon-btn sm" aria-label="Close details" title="Close" onClick={onClose}><CloseIcon size={16} /></button>
       </header>
 
+      {d?.files?.map(file=><GeneratedFile key={file.id} file={file} />)}
       {waiting > 0 && (
         <section className="td-approvals" aria-label="Needs your input">
           <h4>Needs your input</h4>
           {plans.map((p) => <PlanCard key={p.req.id} entry={p} onReply={inbox.replyPlan} />)}
-          {perms.map((p) => <PermissionCard key={p.id} perm={p} onReply={inbox.replyPerm} onPreview={inbox.previewPerm} onRevise={inbox.revisePerm} />)}
+          {perms.map((p) => {
+            const delivery = inbox.permissionDelivery?.[p.id];
+            return <div key={p.id} aria-busy={delivery === "sending" || undefined}>
+              <fieldset disabled={delivery === "sending" || delivery === "uncertain"} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
+                <PermissionCard perm={p} onReply={inbox.replyPerm} onPreview={inbox.previewPerm} onRevise={inbox.revisePerm} />
+              </fieldset>
+              {delivery === "not-sent" && <p role="alert">The decision wasn't sent. You can try again.</p>}
+              {delivery === "uncertain" && <p role="alert">The decision wasn't confirmed. Check the task status rather than sending it again.</p>}
+            </div>;
+          })}
           {qs.map((e) => <QuestionCard key={e.req.id} entry={e} onAnswer={inbox.answerQuestion} />)}
         </section>
       )}
@@ -420,7 +464,9 @@ export function TasksPage({ store, inbox, mode }: { store: TasksStore; inbox: Ta
           {tasks.length > 0 && (
             <p className="muted small" role="status">{counts.queued} queued · {counts.running} working · {counts["waiting-input"]} need input · {counts.done} done · {counts.failed} failed · {counts.cancelled} stopped</p>
           )}
+          {store.listFailed && <Banner tone="warn">Could not load tasks. {tasks.length ? "Showing the last available list. " : ""}<button type="button" className="btn small" onClick={() => void store.reload()}>Retry</button></Banner>}
           {!store.loaded ? <Skeleton lines={3} label="Loading tasks" />
+            : tasks.length === 0 && store.listFailed ? null
             : tasks.length === 0 ? <EmptyState icon={<TasksIcon size={24} />} title="No tasks yet" text="Describe a job above and press Start. The assistant works on it in the background and asks here when it needs you." />
             : (
               <div className={`tasks-layout${selected ? " has-detail" : ""}`}>
