@@ -117,7 +117,7 @@ export class RuleStore {
 
 const same = (a: string, b: string) => (process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b);
 
-function realOfExisting(p: string): string {
+export function realOfExisting(p: string): string {
   let cur = p;
   const tail: string[] = [];
   for (;;) {

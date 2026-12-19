@@ -24,4 +24,13 @@ describe("pcm", () => {
     const s = new Int16Array([0, -1, 32767, -32768, 258]);
     expect(bytesToInt16(int16ToBytes(s))).toEqual(s);
   });
+  it("V35 weights fractional sample boundaries at 44.1 kHz", () => {
+    const input = new Float32Array(441);
+    input[2] = 1; // Its interval overlaps both output windows at 2.75625 input samples/output.
+    const output = resample(input, 44100, 16000);
+    expect(output.length).toBe(160);
+    expect(output[0]).toBeCloseTo(0.75625 / 2.75625, 6);
+    expect(output[1]).toBeCloseTo(0.24375 / 2.75625, 6);
+    expect(output.slice(2).every(value => value === 0)).toBe(true);
+  });
 });

@@ -129,7 +129,9 @@ describe("size maths", () => {
     const b = fitHorizontal(712, { visible: true, size: 280 }, { visible: true, size: 320 });
     expect(b).toMatchObject({ sideBar: 280, rightPanel: 0, rightAutoHidden: true });
     const c = fitHorizontal(500, { visible: true, size: 400 }, { visible: false, size: 320 });
-    expect(c.sideBar).toBe(200);
+    expect(c.sideBar).toBe(0);
+    expect(fitHorizontal(370, { visible: true, size: 240 }, { visible: true, size: 300 }, 320))
+      .toMatchObject({ sideBar: 0, rightPanel: 0 });
     expect(fitHorizontal(1000, { visible: false, size: 280 }, { visible: false, size: 320 })).toMatchObject({ sideBar: 0, rightPanel: 0 });
   });
   it("fitVertical respects 70% and the editor minimum", () => {

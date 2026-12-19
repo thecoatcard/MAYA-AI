@@ -22,10 +22,12 @@ export function resample(input: Float32Array, from: number, to: number): Float32
     const pos = i * ratio;
     const a = Math.floor(pos);
     if (ratio > 1) {
-      const b = Math.min(input.length, Math.max(a + 1, Math.floor(pos + ratio)));
+      const end = Math.min(input.length, pos + ratio);
       let sum = 0;
-      for (let k = a; k < b; k++) sum += input[k];
-      out[i] = sum / (b - a);
+      for (let k = a; k < Math.ceil(end); k++) {
+        sum += input[k] * Math.max(0, Math.min(end, k + 1) - Math.max(pos, k));
+      }
+      out[i] = sum / (end - pos);
     } else {
       const b = Math.min(a + 1, input.length - 1);
       const t = pos - a;

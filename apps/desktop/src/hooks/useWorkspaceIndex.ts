@@ -37,6 +37,7 @@ export function watchWorkspaceIndex(tp: Transport, cwd: string, update: (view: I
   let view = initial;
   let active = true;
   let eventRevision = 0;
+  let refreshRevision = 0;
   const publish = (patch: Partial<IndexView>) => {
     view = { ...view, ...patch };
     update(view);
@@ -59,23 +60,25 @@ export function watchWorkspaceIndex(tp: Transport, cwd: string, update: (view: I
     if (!active) return;
     publish({ loading: true, statusError: undefined, statusUnsupported: false });
     const revision = eventRevision;
+    const ticket = ++refreshRevision;
+    const current = () => active && revision === eventRevision && ticket === refreshRevision;
     try {
       const result = await tp.request<IndexStatus>("rag.status", {});
-      if (!active || revision !== eventRevision) return;
+      if (!current()) return;
       if (result?.cwd === cwd) accept(result);
       else publish({ status: undefined, loading: false, statusError: mismatch });
     } catch (error) {
-      if (!active || revision !== eventRevision) return;
+      if (!current()) return;
       publish({ status: undefined, loading: false, statusError: statusError(error), statusUnsupported: isUnsupported(error) });
     }
   };
 
-  const reindex = async () => {
+  const reindex = async (full = false) => {
     if (!active || !canReindex(view)) return;
     publish({ reindexing: true, reindexError: undefined });
     const revision = eventRevision;
     try {
-      const result = await tp.request<IndexStatus>("rag.reindex", {});
+      const result = await tp.request<IndexStatus>("rag.reindex", full ? { full: true } : {});
       if (!active) return;
       if (result?.cwd !== cwd) publish({ status: undefined, statusError: mismatch });
       else if (revision === eventRevision) accept(result);
@@ -108,6 +111,6 @@ export function useWorkspaceIndex(cwd: string) {
   return {
     ...view,
     refresh: () => void controls.current?.refresh(),
-    reindex: () => void controls.current?.reindex(),
+    reindex: (full = false) => void controls.current?.reindex(full),
   };
 }

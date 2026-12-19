@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { decodeDdgUrl, htmlToReadable, isDdgBlocked, parseDdgHtml } from "./html.js";
+import { decodeDdgUrl, htmlToReadable, isDdgBlocked, parseDdgHtml, resultUrlKey } from "./html.js";
 
 const result = (href: string, title: string, snip: string, cls = "result results_links results_links_deep web-result") =>
   `<div class="${cls}"><div class="links_main"><h2 class="result__title"><a rel="nofollow" class="result__a" href="${href}">${title}</a></h2>
@@ -28,6 +28,12 @@ describe("parseDdgHtml", () => {
     const html = result("https://a.com/x", "A", "1") + result("https://www.a.com/x/", "A again", "2") + result("https://b.com", "B", "3") + result("https://c.com", "C", "4");
     expect(parseDdgHtml(html).map((x) => x.title)).toEqual(["A", "B", "C"]);
     expect(parseDdgHtml(html, 2)).toHaveLength(2);
+  });
+  it("does not collapse distinct paths, query values or fragment routes", () => {
+    expect(resultUrlKey("https://example.test/x/?id=1")).toBe(resultUrlKey("https://www.example.test/x?id=1"));
+    expect(resultUrlKey("https://example.test/x?id=1")).not.toBe(resultUrlKey("https://example.test/x?id=2"));
+    expect(resultUrlKey("https://example.test/x#/one")).not.toBe(resultUrlKey("https://example.test/x#/two"));
+    expect(resultUrlKey("https://example.test/X")).not.toBe(resultUrlKey("https://example.test/x"));
   });
   it("captcha / anomaly page yields no results and is detected", () => {
     const html = `<html><body><div class="anomaly-modal__modal"><form id="challenge-form"><p>Unfortunately, bots use DuckDuckGo too.</p></form></div></body></html>`;

@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { Agent } from "./agent.js";
 import { compactHistory, estimateTokens } from "./compaction.js";
 import { IMAGE_LIMITS, checkImageBytes, decodeImages, forModel, hydrateImages, imagePart, persistImages, saveAttachment, sniffImageMime, safeImageName, ImageError, attachmentsRoot } from "./images.js";
@@ -75,6 +75,30 @@ describe("persistence", () => {
       await expect(stat(join(attachmentsRoot(cwd), "s1"))).rejects.toThrow();
     } finally { await rm(cwd, { recursive: true, force: true }); }
   });
+  it("persists the verified GIF media type and uses the remaining budget for an available older image", async () => {
+    const cwd = await tmp();
+    try {
+      const gif = Buffer.from("R0lGODlhAQABAPAAAP///wAAACH5BAAAAAAALAAAAAABAAEAAAICRAEAOw==", "base64");
+      const saved = await persistImages(cwd, "fixture", [{ role: "user", parts: [{ type: "image", mime: "image/png", data: gif.toString("base64") }, img(3, "missing.png")] }]);
+      const [first, last] = saved[0].parts;
+      expect(first).toMatchObject({ mime: "image/gif", ref: expect.stringMatching(/\.gif$/) });
+      if (last.type !== "image" || !last.ref) throw new Error("fixture missing ref");
+      await rm(join(attachmentsRoot(cwd), "fixture", last.ref));
+      const loaded = await hydrateImages(cwd, "fixture", saved, 1);
+      expect(loaded[0].parts).toMatchObject([{ type: "image", mime: "image/gif", data: gif.toString("base64") }, { type: "text", text: "[image: missing.png, no longer available]" }]);
+    } finally { await rm(cwd, { recursive: true, force: true }); }
+  });
+
+  it("same-clock concurrent content-addressed saves all succeed without temp leftovers", async () => {
+    const cwd = await tmp();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(4);
+    try {
+      const refs = await Promise.all(Array.from({ length: 12 }, () => saveAttachment(cwd, "fixture", png(), "image/png")));
+      expect(new Set(refs).size).toBe(1);
+      expect(await readdir(join(attachmentsRoot(cwd), "fixture"))).toEqual([refs[0]]);
+    } finally { clock.mockRestore(); await rm(cwd, { recursive: true, force: true }); }
+  });
+
   it("a missing file becomes a placeholder; storage over the cap is refused; persist never throws on a failed save", async () => {
     const cwd = await tmp();
     try {

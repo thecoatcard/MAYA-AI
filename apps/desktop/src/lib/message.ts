@@ -1,15 +1,18 @@
 import type { ChatItem, ChatMsg } from "./types.js";
+import { extractMentions } from "./mentions.js";
+export { splitAttachments } from "../../shared/inlineAttachments.js";
+import { splitAttachments } from "../../shared/inlineAttachments.js";
 import type { UiError } from "./errors.js";
 import type { TurnsState, Turn } from "../hooks/useTurns.js";
 
 /** A rendered row of the thread, derived purely from chat items + turns. */
 export type Row =
   | { kind: "user"; key: string; msg: ChatMsg }
-  | { kind: "model"; key: string; msg: ChatMsg; prevUser?: string }
-  | { kind: "turn"; key: string; turn: Turn; msgs: ChatMsg[]; prevUser?: string }
+  | { kind: "model"; key: string; msg: ChatMsg; prevUser?: ChatMsg }
+  | { kind: "turn"; key: string; turn: Turn; msgs: ChatMsg[]; prevUser?: ChatMsg }
   | { kind: "voice"; key: string; turn: Turn }
   | { kind: "tool"; key: string; name: string; status: string }
-  | { kind: "notice"; key: string; text: string; tone?: "info"; error?: UiError; retryText?: string };
+  | { kind: "notice"; key: string; text: string; tone?: "info"; error?: UiError; retryText?: ChatMsg };
 
 export function groupRows(items: ChatItem[], turns: TurnsState): Row[] {
   const workIds = new Set<string>();
@@ -21,11 +24,17 @@ export function groupRows(items: ChatItem[], turns: TurnsState): Row[] {
     }
   }
   const rows: Row[] = [];
-  let prevUser: string | undefined;
+  const owners = new Map<string, ChatMsg | undefined>();
+  let prevUser: ChatMsg | undefined;
   for (const it of items) {
     if (it.kind === "tool") { if (!(it.turnId && workIds.has(it.turnId))) rows.push({ kind: "tool", key: it.id, name: it.name, status: it.status }); continue; }
-    if (it.kind === "notice") { rows.push({ kind: "notice", key: it.id, text: it.text, tone: it.tone, ...(it.error ? { error: it.error, retryText: prevUser } : {}) }); continue; }
+    if (it.kind === "notice") {
+      const retryText = it.turnId ? owners.get(it.turnId) : prevUser;
+      rows.push({ kind: "notice", key: it.id, text: it.text, tone: it.tone, ...(it.error ? { error: it.error, retryText } : {}) });
+      continue;
+    }
     if (it.kind === "work") {
+      owners.set(it.turnId, prevUser);
       const turn = turns[it.turnId];
       if (!turn) continue;
       if (turn.voice) rows.push({ kind: "voice", key: it.id, turn });
@@ -33,24 +42,16 @@ export function groupRows(items: ChatItem[], turns: TurnsState): Row[] {
       continue;
     }
     if (it.role === "model" && it.turnId && workIds.has(it.turnId)) continue;
-    if (it.role === "user") { prevUser = it.text; rows.push({ kind: "user", key: it.id, msg: it }); }
+    if (it.role === "user") { prevUser = it; rows.push({ kind: "user", key: it.id, msg: it }); }
     else rows.push({ kind: "model", key: it.id, msg: it, prevUser });
   }
   return rows;
 }
 
-const ATTACH = /^Attached file ([^\n]+?):\n```\n[\s\S]*?\n```\n\n/;
-/** Split the composer's "Attached file X:" preamble off a user message so it can render as chips. */
-export function splitAttachments(text: string): { files: string[]; body: string } {
-  const files: string[] = [];
-  let rest = text;
-  for (;;) {
-    const m = ATTACH.exec(rest);
-    if (!m) break;
-    files.push(m[1]!);
-    rest = rest.slice(m[0].length);
-  }
-  return { files, body: rest };
+/** Replaying a plain prompt is deliberate. Replay involving a file/image/mention must be restaged by the user. */
+export function regenerationNeedsContext(msg: ChatMsg): boolean {
+  return msg.via === "voice" || msg.isClarification === true || !msg.text.trim() || !!msg.images?.length || !!msg.attachmentNames?.length ||
+    !!msg.mentions?.length || splitAttachments(msg.text).files.length > 0 || extractMentions(msg.text).length > 0 || /^\s*\//.test(msg.text);
 }
 
 /** Best-effort plain text from markdown (for "Copy message"). */

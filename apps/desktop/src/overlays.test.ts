@@ -74,6 +74,12 @@ describe("Settings has one navigation and no Connections activity", () => {
   it("the status bar deep link opens Settings > Connections", () => {
     expect(read("workbench/statusItems.tsx")).toMatch(/openSettingsSection\(wb, "connections"\)/);
   });
+  it("the Voice status controls have a dedicated named setup shortcut, not enrollment", () => {
+    const voice = read("workbench/statusItems.tsx").split("export function VoiceItem()")[1]!.split("export function ThemeItem()")[0]!;
+    expect(voice).toMatch(/label="Open Live Voice setup"[^\n]*openSettingsSection\(wb, "voice"\)/);
+    expect(voice).not.toMatch(/liveEnroll/);
+    expect(read("workbench/views/InfoSideBars.tsx")).toMatch(/label: "App", ids: \[[^\]]*"voice"/);
+  });
   it("secrets never touch localStorage", () => {
     for (const f of ["pages/settings/ConnectionsSection.tsx", "lib/secrets.ts", "lib/settings/secretsForm.ts", "mock/secretsMock.ts"]) expect(read(f), f).not.toMatch(/localStorage|sessionStorage/);
   });

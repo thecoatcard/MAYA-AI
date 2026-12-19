@@ -33,55 +33,49 @@ function setup(env: NodeJS.ProcessEnv, probes?: Deps["probes"]) {
 }
 
 describe("SecretsApplier (secrets.apply)", () => {
-  it("app values override .env for the same names, clearing restores the .env value, others are untouched", () => {
-    const env: NodeJS.ProcessEnv = { GITHUB_TOKEN: "ghp_" + "e".repeat(36), UNRELATED: "keep" };
-    const names: string[][] = [];
-    const a = new SecretsApplier(env, (n) => names.push(n));
-    expect(a.sourceOf("GITHUB_TOKEN")).toBe("env");
-    expect(a.apply({ env: { GITHUB_TOKEN: GH, NOTION_TOKEN: NT, AIMAGIC_TOKEN: K1 } })).toEqual({ applied: 3 });
-    expect(env.GITHUB_TOKEN).toBe(GH);
-    expect(a.sourceOf("GITHUB_TOKEN")).toBe("app");
-    expect(a.sourceOf("NOTION_TOKEN")).toBe("app");
-    expect(a.sourceOf("GMAIL_USER")).toBeUndefined();
-    expect(a.apply({ env: { GITHUB_TOKEN: GH } })).toEqual({ applied: 0 }); // unchanged
-    a.apply({ env: { GITHUB_TOKEN: null, NOTION_TOKEN: null, GMAIL_USER: null } });
-    expect(env.GITHUB_TOKEN).toBe("ghp_" + "e".repeat(36)); // .env value is back
-    expect(a.sourceOf("GITHUB_TOKEN")).toBe("env");
-    expect(env.NOTION_TOKEN).toBeUndefined();
+  it("overrides only active values and restores the AiMagic dotenv baseline", () => {
+    const env: NodeJS.ProcessEnv = { AIMAGIC_TOKEN: K2, UNRELATED: "keep" };
+    const changed: string[][] = [];
+    const applier = new SecretsApplier(env, names => changed.push(names));
+    expect(applier.sourceOf("AIMAGIC_TOKEN")).toBe("env");
+    expect(applier.apply({ env: { AIMAGIC_TOKEN: K1 } })).toEqual({ applied: 1 });
+    expect(env.AIMAGIC_TOKEN).toBe(K1);
+    expect(applier.sourceOf("AIMAGIC_TOKEN")).toBe("app");
+    expect(applier.apply({ env: { AIMAGIC_TOKEN: K1 } })).toEqual({ applied: 0 });
+    applier.apply({ env: { AIMAGIC_TOKEN: null } });
+    expect(env.AIMAGIC_TOKEN).toBe(K2);
+    expect(applier.sourceOf("AIMAGIC_TOKEN")).toBe("env");
     expect(env.UNRELATED).toBe("keep");
-    expect(names.length).toBe(2);
+    expect(changed).toEqual([["AIMAGIC_TOKEN"], ["AIMAGIC_TOKEN"]]);
   });
 
-  it("registers secret values for redaction (but not plain settings) and validates strictly", () => {
+  it("rejects legacy connector settings atomically and still registers active secrets for redaction", () => {
     const env: NodeJS.ProcessEnv = {};
-    const a = new SecretsApplier(env);
-    const GHX = "totallyCustomTokenValue123456789";
-    a.apply({ env: { GITHUB_TOKEN: GHX, GMAIL_USER: "me@example.com", AIMAGIC_TOKEN: "customKeyNumberTwo000" } });
-    expect(redactSecrets(`boom ${GHX} and customKeyNumberTwo000 for me@example.com`)).toBe("boom [REDACTED] and [REDACTED] for me@example.com");
-    for (const bad of [{ env: { PATH: "x" } }, { env: { NODE_OPTIONS: "--require evil" } }, { env: { GITHUB_TOKEN: "a\nb" } }, { env: { GITHUB_TOKEN: 5 } }, { env: {}, extra: 1 }, null, { env: { GITHUB_TOKEN: "x".repeat(4001) } }]) {
-      expect(() => a.apply(bad)).toThrow();
+    const applier = new SecretsApplier(env);
+    for (const [name, value] of Object.entries({ GITHUB_TOKEN: GH, NOTION_TOKEN: NT, GMAIL_USER: "archive@example.test", GMAIL_APP_PASSWORD: PW, COATCARD_MAIL_PROVIDER: "gmail" })) {
+      expect(() => applier.apply({ env: { AIMAGIC_TOKEN: K1, [name]: value } })).toThrow("unknown secret name");
+      expect(env).toEqual({});
     }
-    expect(env.PATH).toBeUndefined();
-    expect(env.NODE_OPTIONS).toBeUndefined();
+    applier.apply({ env: { AIMAGIC_EMAIL: "me@example.com", AIMAGIC_TOKEN: "customKeyNumberTwo000" } });
+    expect(redactSecrets("boom customKeyNumberTwo000 for me@example.com")).toBe("boom [REDACTED] for me@example.com");
+    for (const bad of [{ env: { PATH: "x" } }, { env: { AIMAGIC_TOKEN: "a\nb" } }, { env: { AIMAGIC_TOKEN: 5 } }, { env: {}, extra: 1 }, null, { env: { AIMAGIC_TOKEN: "x".repeat(4001) } }]) {
+      expect(() => applier.apply(bad)).toThrow();
+    }
   });
 });
 
 describe("connections.status with sources", () => {
-  it("reports source (app|env) and masked values without revealing secrets", async () => {
-    const env: NodeJS.ProcessEnv = { GITHUB_TOKEN: GH };
+  it("reports AiMagic source and masked value without exposing retired settings", async () => {
+    const env: NodeJS.ProcessEnv = { AIMAGIC_TOKEN: K2, GITHUB_TOKEN: GH, NOTION_TOKEN: NT, GMAIL_APP_PASSWORD: PW };
     const s = setup(env);
-    s.rpc.secrets.apply({ env: { AIMAGIC_TOKEN: K1, AIMAGIC_EMAIL: "me@example.com", NOTION_TOKEN: NT, GMAIL_USER: "me@example.com", GMAIL_APP_PASSWORD: PW } });
-    const st = await s.ok("connections.status");
-    clean(st);
-    const by = Object.fromEntries(st.map((x: any) => [x.id, x]));
-    expect(by.aimagic).toMatchObject({ configured: true, source: "app", masked: "AI***A1", user: "me@example.com" });
-    expect(by.github).toMatchObject({ configured: true, source: "env", masked: "gh***qq" });
-    expect(by.notion).toMatchObject({ source: "app", masked: "nt***ww" });
-    expect(by.gmail).toMatchObject({ configured: true, source: "app", user: "me@example.com", masked: "ab***op" });
+    expect(await s.ok("connections.status")).toMatchObject([{ id: "aimagic", source: "env", masked: "AI***B2" }]);
+    s.rpc.secrets.apply({ env: { AIMAGIC_TOKEN: K1, AIMAGIC_EMAIL: "me@example.com" } });
+    const status = await s.ok("connections.status");
+    clean(status);
+    expect(status).toMatchObject([{ id: "aimagic", configured: true, source: "app", masked: "AI***A1", user: "me@example.com" }]);
     expect(s.events.some((e) => e.event === "connections.changed")).toBe(true);
-    expect(maskSecret("short")).toBe("••••");
-    // nothing configured -> no source/masked
-    expect(connectionStatus({}).every((c) => c.source === undefined && c.masked === undefined)).toBe(true);
+    expect(maskSecret("short")).not.toContain("short");
+    expect(connectionStatus({}).every(c => c.source === undefined && c.masked === undefined)).toBe(true);
   });
 
   it("the renderer-facing secrets.* RPCs never store anything: {available:false, reason}", async () => {
@@ -114,50 +108,22 @@ describe("connections.test (read-only, mocked network)", () => {
     expect((await s.call("connections.test", { service: "aimagic", extra: 1 })).error).toMatch(/invalid params/);
   });
 
-  it("github: GET /user only; a rejected token gives a friendly message without the token; notion: GET /users/me", async () => {
-    const env: NodeJS.ProcessEnv = { GITHUB_TOKEN: GH, NOTION_TOKEN: NT };
-    const calls: any[] = [];
-    let status = 200;
-    const fetchMock = vi.fn(async (url: any, init: any) => { calls.push({ url: String(url), method: init?.method, auth: init?.headers?.Authorization }); return new Response(status === 200 ? "{}" : `bad credentials ${GH}`, { status }); });
-    const probes = realProbes(() => "", { env, fetch: fetchMock as any });
+  it("never exposes direct provider probes, even when legacy credentials are inherited", async () => {
+    const env: NodeJS.ProcessEnv = { AIMAGIC_TOKEN: K1, GITHUB_TOKEN: GH, NOTION_TOKEN: NT, GMAIL_APP_PASSWORD: PW };
+    const checkAiMagic = vi.fn();
+    const probes = realProbes(() => "", { env, checkAiMagic });
+    expect(Object.keys(probes)).toEqual(["aimagic"]);
     const s = setup(env, probes);
-    expect(await s.ok("connections.test", { service: "github" })).toMatchObject({ ok: true, detail: "GitHub token accepted." });
-    expect(calls[0]).toMatchObject({ url: "https://api.github.com/user", method: "GET", auth: `Bearer ${GH}` });
-    expect(await s.ok("connections.test", { service: "notion" })).toMatchObject({ ok: true });
-    expect(calls[1]).toMatchObject({ url: "https://api.notion.com/v1/users/me", method: "GET" });
-    status = 401;
-    const bad = await s.ok("connections.test", { service: "github" });
-    expect(bad).toMatchObject({ ok: false, detail: "GitHub rejected the token (HTTP 401)." });
-    clean(bad);
-    fetchMock.mockImplementationOnce(async () => { throw new Error(`ECONNRESET for ${GH}`); });
-    const net = await s.ok("connections.test", { service: "github" });
-    expect(net).toMatchObject({ ok: false, detail: "Could not reach GitHub." });
-    clean(net);
-    expect(calls.every((c) => c.method === "GET")).toBe(true);
-  });
-
-  it("mail ('mail' or 'gmail'): login only; failures are redacted; nothing is sent", async () => {
-    const env: NodeJS.ProcessEnv = { GMAIL_USER: "me@example.com", GMAIL_APP_PASSWORD: PW };
-    const checkMail = vi.fn(async () => {});
-    const s = setup(env, realProbes(() => "", { env, checkMail }));
-    expect(await s.ok("connections.test", { service: "mail" })).toMatchObject({ ok: true, detail: "Mail login succeeded." });
-    expect(checkMail).toHaveBeenCalledTimes(1);
-    checkMail.mockImplementationOnce(async () => { throw new Error(`Invalid credentials for ${PW} (abcdefghijklmnop)`); });
-    const bad = await s.ok("connections.test", { service: "gmail" });
-    expect(bad.ok).toBe(false);
-    clean(bad);
-    // unconfigured: never even probes
-    const none = setup({}, realProbes(() => "", { env: {}, checkMail }));
-    expect(await none.ok("connections.test", { service: "github" })).toMatchObject({ ok: false });
-    expect(checkMail).toHaveBeenCalledTimes(2);
+    for (const service of ["mail", "gmail", "github", "notion"]) {
+      expect((await s.call("connections.test", { service })).error).toMatch(/invalid params/);
+    }
+    expect(checkAiMagic).not.toHaveBeenCalled();
   });
 
   it("times out instead of hanging", async () => {
-    const env: NodeJS.ProcessEnv = { GITHUB_TOKEN: GH };
-    const probes = realProbes(() => "", { env, fetch: ((_u: any, init: any) => new Promise((_r, rej) => init.signal.addEventListener("abort", () => rej(new Error("aborted"))))) as any });
-    const r = await testConnection("github", probes, env, 30);
-    expect(r.ok).toBe(false);
-    expect(r.message).toMatch(/timed out/);
+    const env = { AIMAGIC_TOKEN: K1 };
+    const probes = realProbes(() => "", { env, checkAiMagic: () => new Promise(() => {}) });
+    await expect(testConnection("aimagic", probes, env, 30)).resolves.toMatchObject({ ok: false, code: "TIMEOUT" });
   });
 });
 
@@ -174,7 +140,7 @@ describe("live agent refresh", () => {
     const ok = (m: string, p: any = {}) => rpc.handle({ id: 1, method: m, params: p });
     await ok("chat.send", { text: "one" });
     await vi.waitFor(() => expect(events.some((e) => e.event === "chat.done")).toBe(true));
-    rpc.secrets.apply({ env: { GITHUB_TOKEN: GH } });
+    rpc.secrets.apply({ env: { AIMAGIC_TOKEN: K1 } });
     await ok("chat.send", { text: "two" });
     await vi.waitFor(() => expect(events.filter((e) => e.event === "chat.done").length).toBe(2));
     expect(built.length).toBe(2);

@@ -67,7 +67,7 @@ mark.hl { background: color-mix(in srgb, var(--warn) 32%, transparent); color: i
 .vlist { display: flex; flex-direction: column; }
 .vrow { position: relative; box-sizing: border-box; display: flex; align-items: center; gap: var(--s-2); height: var(--sb-row-h); min-width: 0; padding: 0 var(--s-2) 0 var(--s-3); font-size: var(--fs-sm); color: var(--fg); cursor: default; outline: none; }
 .vrow:hover { background: var(--hover); }
-.vrow.on { background: var(--accent-soft); box-shadow: inset 2px 0 0 var(--accent); }
+.vrow.on { background: var(--accent-soft); box-shadow: var(--sb-row-active-shadow, inset 2px 0 0 var(--accent)); }
 .vrow:focus-visible { outline: 1px solid var(--focus-border); outline-offset: -1px; }
 .vhead { position: sticky; top: 0; z-index: var(--z-sticky); justify-content: space-between; background: var(--sidebar-bg); color: var(--dim); font-size: var(--fs-2xs); font-weight: 650; letter-spacing: .06em; text-transform: uppercase; }
 .vhead:hover { background: var(--sidebar-bg); }
@@ -86,7 +86,7 @@ mark.hl { background: color-mix(in srgb, var(--warn) 32%, transparent); color: i
 
 .sb-section { width: 100%; box-sizing: border-box; display: flex; align-items: center; gap: var(--s-2); height: var(--sb-row-h); padding: 0 var(--s-3); border: 0; background: none; color: var(--fg); text-align: left; font-size: var(--fs-sm); }
 .sb-section:hover { background: var(--hover); }
-.sb-section.on { background: var(--accent-soft); box-shadow: inset 2px 0 0 var(--accent); }
+.sb-section.on { background: var(--accent-soft); box-shadow: var(--sb-row-active-shadow, inset 2px 0 0 var(--accent)); }
 
 @media (forced-colors: active) {
   .vrow.on, .sb-section.on { outline: 1px solid Highlight; }

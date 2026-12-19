@@ -10,7 +10,7 @@ const offline: ModelProvider = { generate: async () => { throw Error("offline");
 const old: Message[] = [
   { role: "user", parts: [{ type: "text", text: "Please finish the migration" }] },
   { role: "model", parts: [{ type: "call", id: "1", name: "read_file", args: { path: "src/a.ts" } }, { type: "call", id: "2", name: "todo_write", args: { todos: [{ content: "finish migration", status: "in_progress" }] } }, { type: "call", id: "3", name: "ask_user", args: { question: "Which API version?" } }] },
-  { role: "user", parts: [{ type: "result", id: "1", name: "read_file", output: "failed safely", isError: true }] },
+  { role: "user", parts: [{ type: "result", id: "1", name: "read_file", output: "failed safely", isError: true }, { type: "result", id: "2", name: "todo_write", output: "Updated task list." }] },
 ];
 const compact = async (summary?: string): Promise<string> => {
   const history = [...old, { role: "user", parts: [{ type: "text", text: "recent 1" }] }, { role: "user", parts: [{ type: "text", text: "recent 2" }] } ] as Message[];
@@ -25,6 +25,35 @@ describe("compaction continuation record", () => {
     for (const text of ["finish the migration", "src/a.ts", "read_file", "finish migration", "Which API version?"]) expect(record).toContain(text);
     for (const text of [await compact(), await compact("brief summary")]) for (const key of ["finish the migration", "src/a.ts", "Tool failures", "failed safely", "finish migration", "Which API version?"]) expect(text).toContain(key);
   });
+  it("keeps last confirmed mutation through failures, nonmatching results and declined plans", () => {
+    const proposal = (id: string, name: string, args: Record<string, unknown>): Message => ({ role: "model", parts: [{ type: "call", id, name, args }] });
+    const result = (id: string, name: string, output: string, isError = false): Message => ({ role: "user", parts: [{ type: "result", id, name, output, isError }] });
+    const todos = [{ content: "not accepted", status: "pending" }];
+    const history = [...old,
+      proposal("rejected", "todo_write", { todos }), result("rejected", "todo_write", "denied", true),
+      proposal("pending", "todo_write", { todos }), result("pending", "other_tool", "yes"),
+      proposal("declined", "exit_plan_mode", { plan: "declined fixture plan" }), result("declined", "exit_plan_mode", "The user rejected the plan."),
+    ];
+    const field = (h: Message[]) => continuationRecord(h).split("\n").find(x => x.startsWith("Latest todo/plan state: "))!;
+    expect(field(history)).toBe('Latest todo/plan state: [{"content":"finish migration","status":"in_progress"}]');
+    history.push(proposal("approved", "exit_plan_mode", { plan: "confirmed fixture plan" }), result("approved", "exit_plan_mode", "The user approved the plan. Plan mode is over: execute the plan."));
+    expect(field(history)).toBe('Latest todo/plan state: "Plan: confirmed fixture plan"');
+  });
+
+  it("retains whole typed todos when the continuation budget is exceeded", () => {
+    const todos = Array.from({ length: 200 }, (_, i) => ({ content: `Task ${i} ` + '"'.repeat(290), status: "pending", unused: "ignored" }));
+    const h: Message[] = [
+      { role: "model", parts: [{ type: "call", id: "lots", name: "todo_write", args: { todos } }] },
+      { role: "user", parts: [{ type: "result", id: "lots", name: "todo_write", output: "Updated task list." }] },
+    ];
+    const encoded = continuationRecord(h).split("\n").find(line => line.startsWith("Latest todo/plan state: "))!.slice("Latest todo/plan state: ".length);
+    expect(encoded.length).toBeLessThanOrEqual(1500);
+    const decoded = JSON.parse(encoded);
+    expect(decoded.length).toBeGreaterThan(1);
+    expect(decoded.length).toBeLessThan(todos.length);
+    expect(decoded[0]).toEqual({ content: expect.stringContaining("Task 0 "), status: "pending" });
+  });
+
   it("caps the structured record and redacts known secret shapes", () => {
     const record = continuationRecord([{ role: "user", parts: [{ type: "text", text: "AIza012345678901234567890123456789".repeat(1000) }] }]);
     expect(record.length).toBeLessThanOrEqual(8000);
@@ -112,5 +141,42 @@ describe("compaction continuation record", () => {
     } };
     await expect(compactHistory(history, model, { thresholdTokens: 1, keepTurns: 1 }, controller.signal)).rejects.toThrow("cancelled");
     expect(history).toEqual(before);
+  });
+});
+
+describe("150k chat context", () => {
+  it("counts system and tools, retains a large recent suffix and avoids repeated summaries", async () => {
+    const h = Array.from({ length: 15 }, (_, i) => userText(String(i).padStart(2, "0") + "x".repeat(39998)));
+    const latest = h.at(-1);
+    const below = h.slice(1);
+    expect(await compactHistory(below, offline, { overheadTokens: 9999 })).toBe(false);
+    expect(await compactHistory(below, offline, { overheadTokens: 10000 })).toBe(true);
+    expect(await compactHistory(h, offline)).toBe(true);
+    expect(h.length).toBeGreaterThan(4);
+    expect(h.at(-1)).toBe(latest);
+    expect(await compactHistory(h, offline)).toBe(false);
+  });
+
+  it("compacts short conversations before the gateway history limit is exceeded", async () => {
+    const h = Array.from({ length: 100 }, (_, i) => [userText("q" + i), modelText("a" + i)]).flat();
+    h.push(userText("current"));
+    expect(await compactHistory(h, offline)).toBe(false);
+    h.push(modelText("answer"), userText("follow up"));
+    expect(await compactHistory(h, offline)).toBe(true);
+    expect(h.length).toBeLessThan(200);
+    expect(h.at(-1)).toEqual(userText("follow up"));
+  });
+
+  it("keeps the opening brief and recent corrections when the summary input must be bounded", async () => {
+    const h = [userText("Original objective: use stable IDs"), modelText("x".repeat(601000)),
+      modelText("Final correction: skip drafts"), userText("Proceed")];
+    let prompt = "";
+    await compactHistory(h, { generate: async req => {
+      prompt = JSON.stringify(req.messages);
+      return modelText("Use stable IDs and skip drafts");
+    } });
+    expect(prompt).toContain("Original objective");
+    expect(prompt).toContain("Final correction");
+    expect(prompt.length).toBeLessThan(301000);
   });
 });

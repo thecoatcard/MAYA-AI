@@ -2,6 +2,7 @@
 const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("coatcard", {
+  managedSession: process.argv.includes("--coatcard-managed-session"),
   /** Send one JSON-RPC line to the sidecar. */
   send: (line) => ipcRenderer.invoke("rpc_send", String(line)),
   /** Subscribe to sidecar stdout lines. Returns an unsubscribe function. */
@@ -51,14 +52,42 @@ contextBridge.exposeInMainWorld("coatcard", {
   /** AiMagic OTP login, logout, session status & live quota tracking (tokens stay in safeStorage). */
   auth: {
     status: () => ipcRenderer.invoke("auth_status"),
+    checkBackendCompatibility: () => ipcRenderer.invoke("auth_check_backend_compatibility"),
     requestOtp: (req) => ipcRenderer.invoke("auth_request_otp", req),
     verifyOtp: (req) => ipcRenderer.invoke("auth_verify_otp", req),
     logout: () => ipcRenderer.invoke("auth_logout"),
-    quota: () => ipcRenderer.invoke("auth_quota"),
+    quota: (scope) => ipcRenderer.invoke("auth_quota", scope),
+    liveStatus: () => ipcRenderer.invoke("auth_live_status"),
+    liveEnroll: () => ipcRenderer.invoke("auth_live_enroll"),
+    livePrepare: () => ipcRenderer.invoke("auth_live_prepare"),
+    liveCancel: () => ipcRenderer.invoke("auth_live_cancel"),
+    onRemoteLogoutWarning: (cb) => {
+      const h = (_e, status) => { if (status === "unconfirmed") cb(status); };
+      ipcRenderer.on("auth-remote-logout", h);
+      return () => ipcRenderer.removeListener("auth-remote-logout", h);
+    },
     onSessionChanged: (cb) => {
       const h = (_e, s) => cb(s);
       ipcRenderer.on("auth-session-changed", h);
       return () => ipcRenderer.removeListener("auth-session-changed", h);
+    },
+  },
+  startup: {
+    get: () => ipcRenderer.invoke("startup_get"),
+    onStatus: (cb) => {
+      const h = (_event, status) => cb(status);
+      ipcRenderer.on("startup_status", h);
+      return () => ipcRenderer.removeListener("startup_status", h);
+    },
+  },
+  updates: {
+    get: () => ipcRenderer.invoke("update_get"),
+    check: () => ipcRenderer.invoke("update_check"),
+    install: () => ipcRenderer.invoke("update_install"),
+    onStatus: (cb) => {
+      const h = (_event, status) => cb(status);
+      ipcRenderer.on("update_status", h);
+      return () => ipcRenderer.removeListener("update_status", h);
     },
   },
   /** Runtime versions for the About page (read-only, not secret). */

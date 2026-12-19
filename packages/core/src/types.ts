@@ -22,6 +22,16 @@ export interface Answer {
 }
 
 export interface ToolContext {
+  artifactOwner?: string;
+  /** A host-owned per-turn scope guard, independent of tool permission mode. */
+  validateTool?: (name: string, input: unknown) => string | undefined;
+  /** Host-only observability. Never serialize this into a provider prompt. */
+  measure?: (stage: string, ms: number) => void;
+  progress?: (phase: string, message: string, rows?: unknown[]) => void;
+  /** Per-send guard for actions whose execution cannot safely be repeated. */
+  dispatched?: Set<string>;
+  /** Report each produced path to hosts that index artifacts. */
+  reportArtifact?: (path: string) => void;
   cwd: string;
   signal?: AbortSignal;
   /** Ask the human a question and wait for the answer. Absent when nobody can answer (headless). Must resolve {cancelled:true} when abandoned. */
@@ -31,14 +41,18 @@ export interface ToolContext {
   /** Live output streaming from long-running tools (e.g. bash). Fire-and-forget; hosts may drop chunks. */
   onOutput?: (chunk: { stream: "stdout" | "stderr"; text: string }, callId?: string) => void;
   /** Ask the user to approve a plan (exit_plan_mode). Absent when nobody can answer (headless). */
-  /** Snapshot paths before modification. May reject when a snapshot is incomplete so the Agent can report that undo is unavailable. */
-  checkpoint?: (paths: string[]) => Promise<void>;
   reviewPlan?: (plan: string) => Promise<PlanReview>;
+  /** Mark the session as tainted with a reason (e.g. web_fetch results). */
+  markUntrusted?: (reason: string) => void;
+  /** Whether the current workspace is trusted. */
+  trustedWorkspace?: boolean;
 }
 
 export interface PlanReview {
   decision: "approve-auto-edit" | "approve-manual" | "revise" | "reject";
   feedback?: string;
+  /** Host ended review without a user decision; not approval. */
+  interrupted?: "cancelled" | "expired";
 }
 
 /** What the user sees before approving a call (e.g. the rendered email). Never contains credentials. */
@@ -62,6 +76,12 @@ export interface Tool<T = any> {
   risk: Risk;
   /** Require a human review even when the workspace is in allow-all mode. */
   alwaysReview?: boolean | ((args: T, ctx: ToolContext) => boolean);
+  /** Optional stable identity for an action that should run at most once per send. */
+  executionKey?(args: T): string;
+  /** Temporarily omit a tool from model declarations until its prerequisites exist. */
+  ready?(): boolean;
+  /** Reject an action inconsistent with an explicit user constraint before review. */
+  checkRequest?(args: T, request: string): string | undefined;
   schema: z.ZodType<T>;
   run(args: T, ctx: ToolContext): Promise<string>;
   /** Optional: render what the call would do, shown with the approval prompt. Must never throw (return undefined instead). */
@@ -72,11 +92,15 @@ export interface Tool<T = any> {
   editable?: string[];
   /** Optional per-call risk override (e.g. bash: `git status` => read, `rm -rf` => destructive). Must never throw. */
   riskFor?(args: T, ctx: ToolContext): Risk | undefined;
-  /** Optional: absolute or cwd-relative paths this call will modify (for checkpoints). Must never throw. */
+  /** Optional: absolute or cwd-relative paths this call will modify (for workspace permission checks). Must never throw. */
   touches?(args: T, ctx: ToolContext): string[];
   /** Optional: JSON Schema advertised to the model instead of `z.toJSONSchema(schema)` (e.g. MCP tools; `schema` then only validates "is an object"). */
   jsonSchema?: Record<string, unknown>;
-  /** Optional: false = effects cannot be undone by a checkpoint (UI copy only; default true for local tools). */
+  /** Optional: whether this tool's results are untrusted. If true, calling this tool taints the session. */
+  untrusted?: boolean;
+  /** Optional: whether this tool can auto-approve even in auto-edit mode. */
+  autoApproveInAutoEdit?: boolean;
+  /** Optional: whether this tool's effects can be undone. */
   undoable?: boolean;
 }
 
@@ -90,6 +114,8 @@ export type Part =
 export interface Message {
   role: "user" | "model";
   parts: Part[];
+  /** Optional presentation timestamp (milliseconds since epoch); legacy history may not have one. */
+  createdAt?: number;
   /** Presentation metadata for messages captured from a voice transcript. */
   via?: "voice";
   /** Provider-native payload, replayed verbatim (e.g. Gemini thought signatures). */
@@ -117,14 +143,19 @@ export interface ToolSpec {
 }
 
 export interface GenerateRequest {
+  measure?: (stage: string, ms: number) => void;
   system: string;
   messages: Message[];
   tools: ToolSpec[];
+  /** Request exactly one named tool where supported; callers must still validate the reply. */
+  requiredTool?: string;
   signal?: AbortSignal;
   /** true => ask for a higher thinking budget/level where the model supports it. Thought summaries are always requested. */
   thinking?: boolean;
   /** Called once when the first chunk of the reply arrives (streaming) or when the reply completes (non-streaming); lets callers measure TTFT. */
   onFirstChunk?: () => void;
+  /** Provider-reported counters already observed before an ordinary stream interruption; never a completed reply. */
+  onInterruptedUsage?: (usage: Usage) => void;
 }
 
 /** Streaming event: a text chunk, a thought-summary chunk, or "reset" = discard everything streamed so far (a failover restarted the reply). */

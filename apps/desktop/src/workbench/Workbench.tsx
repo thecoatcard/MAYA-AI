@@ -1,4 +1,4 @@
-import { Suspense, useCallback, useEffect, useLayoutEffect, useState, type ReactNode } from "react";
+import { Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { installPressFeedback, preloadPlugins } from "../lib/motion.js";
 import type { Page } from "../lib/types.js";
 import { EDITOR_MIN_W, editorMinHeight, ZONE_LIMITS, type ZoneId } from "../lib/layout/schema.js";
@@ -50,14 +50,14 @@ const PAGE_RESET: Record<Exclude<Page, "chat">, () => void> = { tasks: tasksLazy
 
 /** The editor area: the page of the active activity. */
 function EditorContent() {
-  const { chat, mode, jobs, checkpoints, voice, ws, taskStore, taskInbox } = useApp();
+  const { chat, mode, jobs, voice, ws, taskStore, taskInbox } = useApp();
   const wb = useWorkbench();
   return (
     <>
       <KeepMounted active={wb.page === "chat"} className="editor-chat">
         <ErrorBoundary scope="page" name="Chat">
-        <ChatView chat={chat} mode={mode} jobs={jobs} checkpoints={checkpoints} workspaceName={ws.workspace?.name} onManage={wb.openWorkspace} onNewConversation={wb.newConversation} hidden={wb.page !== "chat"}
-          voiceOn={voice.voiceOn} voiceLive={voice.live} voiceTalking={voice.talking && !voice.muted} onToggleVoice={() => void voice.toggleVoice()} muted={voice.muted} onToggleMute={voice.toggleMute} onRunTask={wb.runTask} />
+        <ChatView chat={chat} mode={mode} jobs={jobs} workspaceName={ws.workspace?.name} onManage={wb.openWorkspace} onNewConversation={wb.newConversation} hidden={wb.page !== "chat"}
+          voiceOn={voice.voiceOn} voiceLive={voice.live} voiceMicActive={voice.micActive} voiceStatus={voice.status} voiceCaption={voice.caption} onToggleVoice={() => void voice.toggleVoice()} muted={voice.muted} onToggleMute={voice.toggleMute} onRunTask={wb.runTask} />
         </ErrorBoundary>
       </KeepMounted>
       {wb.page !== "chat" && (
@@ -97,7 +97,7 @@ function useBodySize(el: React.RefObject<HTMLDivElement | null>) {
 }
 
 function Shell() {
-  const { theme, chat, voice, mode } = useApp();
+  const { chat, mode } = useApp();
   const wb = useWorkbench();
   const layout = useLayout();
   const views = useSideBarViews();
@@ -107,13 +107,6 @@ function Shell() {
   // Global: delegated button press feedback, plugin preload once idle.
   useEffect(() => { preloadPlugins(); return installPressFeedback(); }, []);
 
-  // Escape closes the narrow-window drawer.
-  useEffect(() => {
-    if (!wb.narrow || !wb.drawerOpen) return;
-    const on = (e: KeyboardEvent) => { if (e.key === "Escape") wb.setDrawerOpen(false); };
-    document.addEventListener("keydown", on);
-    return () => document.removeEventListener("keydown", on);
-  }, [wb.narrow, wb.drawerOpen, wb]);
 
   const sb = layout.zones.sideBar, rp = layout.zones.rightPanel, bp = layout.zones.bottomPanel;
   const sl = ZONE_LIMITS.sideBar as { min: number; max: number; def: number }, rl = ZONE_LIMITS.rightPanel as { min: number; max: number; def: number }, bl = ZONE_LIMITS.bottomPanel as { min: number; def: number };
@@ -123,8 +116,9 @@ function Shell() {
   // Effective sizes: stored sizes are never rewritten by the window; they are clamped here so the editor keeps its minimum.
   const sideWanted = !wb.narrow && sb.visible && !!sideView;
   const fit = fitHorizontal(container, { visible: sideWanted, size: sb.size }, { visible: rp.visible && !wb.narrow, size: rp.size });
-  const drawerMax = Math.max(sl.min, Math.min(sl.max, container - 24));
-  const sideSize = wb.narrow ? (wb.drawerOpen && sideView ? clampSize(sb.size, sl.min, drawerMax, container) : 0) : fit.sideBar;
+  const drawerMax = Math.max(0, Math.min(sl.max, container - 24));
+  const drawerMin = Math.min(drawerMax, sl.min);
+  const sideSize = wb.narrow ? (wb.drawerOpen && sideView ? clampSize(sb.size, drawerMin, drawerMax, container) : 0) : fit.sideBar;
   const sideMax = wb.narrow ? drawerMax : Math.max(sl.min, Math.min(sl.max, container - EDITOR_MIN_W - (rp.visible ? rl.min : 0)));
   const rightMax = Math.max(rl.min, Math.min(rl.max, container - EDITOR_MIN_W - fit.sideBar));
   const maxed = bp.visible && bp.maximized;
@@ -139,6 +133,50 @@ function Shell() {
   const keySize = (id: ZoneId) => (s: number) => layoutStore.setZone(id, { size: s });
   const toggle = (id: ZoneId) => () => layoutStore.toggleZone(id);
 
+  const searchPending = useRef(false);
+  const [searchRequest, requestSearchFocus] = useState(0);
+  const searchConversations = () => {
+    searchPending.current = true;
+    wb.navigate("chat");
+    if (wb.narrow) wb.setDrawerOpen(true);
+    else layoutStore.setZone("sideBar", { visible: true });
+    requestSearchFocus((v) => v + 1);
+  };
+  const drawer = wb.narrow && wb.drawerOpen && !!sideView && sideSize > 0;
+  const closeDrawer = useCallback(() => wb.setDrawerOpen(false), [wb.setDrawerOpen]);
+  useLayoutEffect(() => {
+    if (!drawer) return;
+    const panel = document.getElementById("workbench-sidebar");
+    const previous = document.activeElement;
+    panel?.querySelector<HTMLElement>("[data-close-drawer]")?.focus();
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") { event.preventDefault(); closeDrawer(); return; }
+      if (event.key !== "Tab" || !panel) return;
+      const enabled = Array.from(panel.querySelectorAll<HTMLElement>("button, a[href], input, select, textarea, [tabindex]"))
+        .filter((item) => item.tabIndex >= 0 && !item.matches(":disabled") && item.getClientRects().length && !item.closest("[inert]"));
+      const first = enabled[0], last = enabled.at(-1);
+      if (!first || !last) return;
+      if (event.shiftKey && (document.activeElement === first || !panel.contains(document.activeElement))) {
+        event.preventDefault(); last.focus();
+      } else if (!event.shiftKey && (document.activeElement === last || !panel.contains(document.activeElement))) {
+        event.preventDefault(); first.focus();
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      const target = previous instanceof HTMLElement && previous.isConnected && !panel?.contains(previous) && previous !== document.body
+        ? previous : document.querySelector<HTMLElement>("[data-sidebar-toggle]");
+      target?.focus();
+    };
+  }, [drawer, closeDrawer]);
+
+  useLayoutEffect(() => {
+    if (!searchPending.current || sideSize === 0 || wb.page !== "chat") return;
+    const field = document.querySelector<HTMLElement>('#workbench-sidebar input[aria-label="Search conversations"]');
+    if (field) { searchPending.current = false; field.focus(); }
+  }, [searchRequest, sideSize, wb.page]);
+
   const title = wb.page === "chat" ? chat.title : PAGE_TITLE[wb.page];
   const skip = (e: React.MouseEvent) => { e.preventDefault(); document.getElementById("editor")?.focus(); };
   const sideBody: ReactNode = sideView ? <ErrorBoundary scope="zone" name={`${sideView.title} side bar`} resetKey={sideView.id}><Slot key={sideView.id} render={sideView.render} /></ErrorBoundary> : null;
@@ -146,18 +184,19 @@ function Shell() {
   return (
     <div className={`shell ${wb.narrow ? "narrow" : ""}`}>
       <a className="skip-link" href="#editor" onClick={skip}>Skip to editor</a>
-      <TitleBar title={title} sideBarShown={wb.sideBarShown} onToggleSidebar={wb.toggleSideBar} bottomShown={bp.visible} onToggleBottom={wb.toggleBottomPanel} rightShown={rp.visible} onToggleRight={wb.toggleRightPanel}
-        voiceOn={voice.voiceOn} voiceConnecting={voice.status === "connecting"} voiceTalking={voice.talking && !voice.muted} onToggleVoice={() => void voice.toggleVoice()} muted={voice.muted} onToggleMute={voice.toggleMute}
-        resolvedTheme={theme.resolved} onToggleTheme={theme.toggle} onNavigate={wb.navigate} onOpenWorkspace={wb.openWorkspace} />
+      <TitleBar title={title} sideBarShown={wb.sideBarShown} onToggleSidebar={wb.toggleSideBar} onSearch={searchConversations} onSettings={() => wb.navigate("settings")} />
       <div className="wb-body" ref={wb.bodyRef}>
         <ActivityBar page={wb.page} onActivate={wb.activate} badges={wb.badges} />
-        {wb.narrow && wb.drawerOpen && <div className="scrim" onClick={() => wb.setDrawerOpen(false)} aria-hidden="true" />}
+        {drawer && <div className="scrim" onClick={closeDrawer} aria-hidden="true" />}
         <Zone pane="side-bar" tag="aside" label="Side bar" className={`side-bar${wb.narrow ? " overlay" : ""}`} axis="x" edge="end" size={sideSize}
           animateKey={wb.narrow ? `drawer:${wb.drawerOpen}` : `${sb.visible}|${sb.size}`} min={sl.min} max={sideMax} container={container} defaultSize={sl.def} resizable={!wb.narrow}
           onCommit={commit("sideBar", sl.min, sideMax, container)} onKeySize={keySize("sideBar")} onToggle={toggle("sideBar")} onReset={reset("sideBar")}>
-          {sideBody}
+          <div id="workbench-sidebar" className="wb-sidebar-content" role={drawer ? "dialog" : undefined} aria-modal={drawer || undefined} aria-label={drawer ? "Side navigation" : undefined} inert={sideSize === 0 || undefined}>
+            {drawer && <button className="wb-drawer-close" type="button" data-close-drawer="" onClick={closeDrawer}>Close navigation</button>}
+            {sideBody}
+          </div>
         </Zone>
-        <div className="wb-center">
+        <div className="wb-center" inert={drawer || undefined}>
           <main className="editor" id="editor" data-pane="editor" tabIndex={-1} ref={wb.editorRef} inert={maxed || undefined}><EditorContent /></main>
           <Zone pane="bottom-panel" tag="section" label="Panel" className="bottom-panel" axis="y" edge="start" size={bottomSize}
             animateKey={`${bp.visible}|${bp.size}|${maxed}`} min={bl.min} max={bottomMax} container={size.h} defaultSize={bl.def} resizable={!maxed}

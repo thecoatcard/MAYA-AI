@@ -1,16 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useEvent, useRequest, useTransport } from "../../hooks/useTransport.js";
 import { RequestStatus } from "../../components/PageShell.js";
-import { ConfirmDialog } from "../../components/ConfirmDialog.js";
-import { AlertIcon, CheckCircleIcon, ChevronDown, MailIcon, PlugIcon, RefreshIcon, SpinnerIcon, TrashIcon } from "../../components/Icons.js";
-import { ENV_NAMES, CONN_ID, badgeOf, getSecretsApi, type ConnStatus, type SecretService, type SecretsApi, type SecretsStatus } from "../../lib/secrets.js";
-import { formatResetTime, getAuthApi, type AiMagicQuota, type AuthSession } from "../../lib/auth.js";
-import { MAIL_DEFAULTS, validateDecisionModel, validateMail, validateModels, validateToken, type MailForm, type MailProvider } from "../../lib/settings/secretsForm.js";
+import { AlertIcon, CheckCircleIcon, ChevronDown, PlugIcon, RefreshIcon } from "../../components/Icons.js";
+import { badgeOf, getSecretsApi, type ConnStatus, type SecretService, type SecretsApi, type SecretsStatus } from "../../lib/secrets.js";
+import { dailyQuotaMeasured, formatResetTime, getAuthApi, type AiMagicQuota, type AuthSession, type LiveSetupStatus } from "../../lib/auth.js";
+import { validateDecisionModel, validateModels } from "../../lib/settings/secretsForm.js";
 import { fmtClock } from "../../lib/message.js";
 import { hasUnsavedChanges } from "./formState.js";
 import type { SettingsInfo } from "../../lib/types.js";
-import { Banner, Input, Select } from "../../ui/index.js";
-import { InstagramSection } from "./InstagramSection.js";
+import { Banner, Input } from "../../ui/index.js";
 import { Group, Row } from "./ui.js";
 import { ComposioSection } from "./ComposioSection.js";
 
@@ -28,28 +26,33 @@ function useConnectionsData() {
   }, [api]);
   useEffect(() => { void loadSec(); }, [loadSec]);
   const reloadConns = conns.reload;
+  const configRevision = useRef(0);
   const refresh = useCallback(() => { reloadConns(); void loadSec(); }, [reloadConns, loadSec]);
-  useEvent("connections.changed", refresh);
+  const onConnectionsChanged = useCallback(() => { configRevision.current++; refresh(); }, [refresh]);
+  useEvent("connections.changed", onConnectionsChanged);
   const canEdit = !!api && sec?.available === true;
-  return { tp, api, conns, info, sec, canEdit, refresh };
+  return { tp, api, conns, info, sec, canEdit, refresh, configRevision: configRevision.current };
 }
 type Data = ReturnType<typeof useConnectionsData>;
 
-interface TestResult { ok: boolean; message: string; at: number }
-function useTester(service: SecretService) {
+interface TestResult { ok: boolean; message: string; at: number; scope: string }
+function useTester(service: SecretService, scope: string, ready: boolean) {
   const tp = useTransport();
   const [busy, setBusy] = useState<number | "all" | null>(null);
   const [res, setRes] = useState<Record<string, TestResult>>({});
+  const revision = useRef(0);
+  useEffect(() => { revision.current++; setRes({}); setBusy(null); return () => { revision.current++; }; }, [scope, ready]);
   const run = async (index?: number) => {
+    const gen = ++revision.current;
     const k = index === undefined ? "all" : String(index);
     setBusy(index ?? "all");
     try {
-      const r = await tp.request<{ ok: boolean; message: string }>("connections.test", index === undefined ? { service } : { service, index });
-      setRes((p) => ({ ...p, [k]: { ok: !!r?.ok, message: r?.ok ? "Connection works." : "Connection could not be verified.", at: Date.now() } }));
-    } catch { setRes((p) => ({ ...p, [k]: { ok: false, message: "Connection could not be verified.", at: Date.now() } })); }
-    finally { setBusy(null); }
+      const r = await tp.request<{ ok: boolean; message: string; code?: string }>("connections.test", index === undefined ? { service } : { service, index });
+      if (gen === revision.current) setRes((p) => ({ ...p, [k]: { ok: !!r?.ok, message: r?.ok ? "Connection works." : r?.code === "TIMEOUT" ? "Connection timed out. Check your network and retry." : r?.code === "UNAVAILABLE" ? "This connection does not have a test available." : r?.code === "NOT_CONFIGURED" ? "Configure the account before testing it." : "Check the account and connection settings, then retry.", at: Date.now(), scope } }));
+    } catch (err) { if (gen === revision.current) setRes((p) => ({ ...p, [k]: { ok: false, message: err instanceof Error && err.name === "TimeoutError" ? "Connection timed out. Check your network and retry." : "The connection test is unavailable. Retry or reopen Settings.", at: Date.now(), scope } })); }
+    finally { if (gen === revision.current) setBusy(null); }
   };
-  return { busy, res, run };
+  return { busy, res: Object.fromEntries(Object.entries(res).filter(([, result]) => ready && result.scope === scope)), run };
 }
 
 function LastTest({ r }: { r?: TestResult }) {
@@ -65,8 +68,8 @@ function Card({ id, icon, title, conn, children, actions }: { id: string; icon: 
     <section className="set-conn" id={`conn-${id}`} aria-label={title}>
       <header className="set-conn-head">
         <span className="set-conn-ic" aria-hidden="true">{icon}</span>
-        <div className="grow"><h3 className="set-conn-title">{title}</h3>{conn?.detail && <div className="muted small ellipsis">{conn.detail}</div>}</div>
-        <span className={`set-badge ${b.tone}`} data-status={b.tone}>{b.label}</span>
+        <div className="grow" style={{ minWidth: 0 }}><h3 className="set-conn-title">{title}</h3>{conn?.detail && <div className="muted small" style={{ overflowWrap: "anywhere", whiteSpace: "normal" }}>{conn.detail}</div>}</div>
+        <span className={`set-badge ${b.tone}`} data-status={b.tone}>{b.label === "Connected" ? "Configured" : b.label}</span>
         {actions}
       </header>
       {children}
@@ -74,8 +77,8 @@ function Card({ id, icon, title, conn, children, actions }: { id: string; icon: 
   );
 }
 
-const EnvNote = ({ service }: { service: SecretService }) => (
-  <Banner tone="info">Loaded from your <code className="md-code">.env</code> file ({ENV_NAMES[service]}), so it is read-only here. To change it, edit that file and restart the app, or save a value below to override it for this app.</Banner>
+const AppSignInNote = () => (
+  <Banner tone="info">Open the desktop app and sign in to AiMagic to use Chat and connect apps.</Banner>
 );
 
 /** Save / clear plumbing shared by the cards: busy flag, error text and the "Saved" confirmation. */
@@ -110,76 +113,142 @@ const Feedback = ({ s, dirty }: { s: { err: string | null; ok: string | null }; 
 );
 
 /** A secret input: write-only. Typed text is held in memory only until it is saved. */
-function SecretInput({ id, label, value, onChange, saved, placeholder, hint }: { id: string; label: string; value: string; onChange: (v: string) => void; saved?: string; placeholder?: string; hint?: ReactNode }) {
-  return (
-    <Row label={label} htmlFor={id} hint={hint}>
-      <div className="set-secret">
-        <Input id={id} className="field" type="password" autoComplete="off" spellCheck={false} value={value} placeholder={saved ? "Saved. Type to replace" : placeholder} onChange={(e) => onChange(e.target.value)} />
-        {saved && <span className="set-saved-tag"><CheckCircleIcon size={13} /> Saved</span>}
-      </div>
-    </Row>
-  );
-}
+export type ModelDraft = { models?: string; decision?: string };
+export type ModelDraftSlot = { current: ModelDraft };
 
-/* ---------------- AiMagic Account & Quota ---------------- */
-
-function AiMagicCard({ d }: { d: Data }) {
+function AiMagicCard({ d, modelDraft, voiceOnly = false }: { d: Data; modelDraft?: ModelDraftSlot; voiceOnly?: boolean }) {
   const conn = d.conns.data?.find((c) => c.id === "aimagic");
   const stored = d.sec?.services.aimagic;
   const auth = useMemo(() => getAuthApi(), []);
-  const t = useTester("aimagic");
+  const managedSession = typeof window !== "undefined" && (window as Window & { coatcard?: { managedSession?: boolean } }).coatcard?.managedSession === true;
   const saver = useSaver(d.api, d.refresh);
 
   const [session, setSession] = useState<AuthSession | null>(null);
   const [quota, setQuota] = useState<AiMagicQuota | null>(null);
   const [email, setEmail] = useState("");
   const [otp, setOtp] = useState("");
-  const [otpSent, setOtpSent] = useState(false);
+  const [issuedEmail, setIssuedEmail] = useState("");
+  const otpSent = !!issuedEmail;
+  const [retryAt, setRetryAt] = useState(0);
+  const [statusState, setStatusState] = useState<"loading" | "ready" | "failed">("loading");
+  const [quotaStale, setQuotaStale] = useState(false);
+  const [quotaChecking, setQuotaChecking] = useState(false);
+  const quotaRequest = useRef(0);
+  const authRevision = useRef(0);
+  const scope = useRef("");
+  const [testEpoch, setTestEpoch] = useState(0);
+  const t = useTester("aimagic", JSON.stringify([session?.baseUrl, session?.email, conn?.configured, conn?.source, stored?.updatedAt, stored?.models, stored?.decisionModel, d.configRevision, testEpoch]), session?.authenticated === true);
+
+  useEffect(() => {
+    if (!retryAt) return;
+    const timer = setTimeout(() => setRetryAt(0), Math.max(0, retryAt - Date.now()));
+    return () => clearTimeout(timer);
+  }, [retryAt]);
   const [authBusy, setAuthBusy] = useState(false);
   const [authMsg, setAuthMsg] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
 
-  const [models, setModels] = useState(""), [live, setLive] = useState(""), [decision, setDecision] = useState("");
-  const modelBaseline = useRef({ models: "", live: "", decision: "" });
+  const [models, setModels] = useState(() => modelDraft?.current.models ?? ""), [decision, setDecision] = useState(() => modelDraft?.current.decision ?? "");
+  const modelBaseline = useRef({ models: "", decision: "" });
   const loaded = useRef(false);
-
-  const refreshAuth = useCallback(async () => {
-    if (!auth) return;
-    try {
-      const s = await auth.status();
-      setSession(s);
-      setQuota(s.quota);
-      if (s.email && !email) setEmail(s.email);
-    } catch { /* ignore */ }
-  }, [auth, email]);
+  const voiceScope = statusState === "ready" && session?.authenticated && session.sidecarSync !== "pending" ? JSON.stringify([session.baseUrl, session.email, testEpoch]) : "";
+  const voiceGeneration = useRef(0);
+  const [voiceState, setVoiceState] = useState<{ key: string; result: LiveSetupStatus } | null>(null);
+  const [voicePending, setVoicePending] = useState("");
+  const [voiceMessage, setVoiceMessage] = useState<{ key: string; ok: boolean; text: string } | null>(null);
+  const voiceSetup = voiceState?.key === voiceScope ? voiceState.result : null;
+  const canEnableVoice = !!voiceSetup && !voiceSetup.enrolled && (voiceSetup.available || voiceSetup.canReenroll === true || voiceSetup.canRecover === true);
+  const refreshVoiceSetup = useCallback(async () => {
+    if (!auth?.liveStatus || !voiceScope) return;
+    const gen = ++voiceGeneration.current;
+    const authGen = authRevision.current;
+    let result: LiveSetupStatus;
+    try { result = await auth.liveStatus(); }
+    catch { result = { available: false, enrolled: false, reason: "check-failed" }; }
+    if (gen === voiceGeneration.current && authGen === authRevision.current) setVoiceState({ key: voiceScope, result });
+  }, [auth, voiceScope]);
 
   useEffect(() => {
-    void refreshAuth();
-    if (!auth) return;
-    return auth.onSessionChanged((s) => {
-      setSession(s);
-      setQuota(s.quota);
-      d.refresh();
+    setVoicePending("");
+    setVoiceMessage(null);
+    void refreshVoiceSetup();
+    return () => { voiceGeneration.current++; };
+  }, [refreshVoiceSetup]);
+
+  const enableLive = async () => {
+    if (!auth?.liveEnroll || !voiceScope || authBusy || voicePending === voiceScope || !canEnableVoice) return;
+    const gen = voiceGeneration.current;
+    const authGen = authRevision.current;
+    const current = () => gen === voiceGeneration.current && authGen === authRevision.current;
+    setVoicePending(voiceScope);
+    setVoiceMessage(null);
+    try {
+      const result = await auth.liveEnroll();
+      if (!current() || result.cancelled) return;
+      setVoiceMessage({ key: voiceScope, ok: result.ok, text: result.ok ? "This device is enrolled for AiMagic Live." : result.error || "Could not enable AiMagic Live. Check setup status before trying again." });
+      setVoicePending("");
+      await refreshVoiceSetup();
+    } catch {
+      if (current()) setVoiceMessage({ key: voiceScope, ok: false, text: "Could not confirm enrollment. AiMagic may have enrolled this device. Check your AiMagic devices before trying again." });
+    } finally { if (current()) setVoicePending(""); }
+  };
+
+  const acceptSession = useCallback((s: AuthSession) => {
+    const nextScope = s.authenticated ? JSON.stringify([s.baseUrl, s.email, s.quotaScope ?? null]) : "";
+    const same = scope.current === nextScope;
+    scope.current = nextScope;
+    setSession(s);
+    setStatusState("ready");
+    if (s.quota || !nextScope || !same) setQuota(s.quota);
+    setQuotaStale(s.authenticated && !s.quota);
+    setQuotaChecking(false);
+    if (s.email) setEmail((value) => value || s.email || "");
+  }, []);
+
+  const refreshAuth = useCallback(async () => {
+    if (!auth) { setStatusState("failed"); return; }
+    const gen = ++authRevision.current;
+    setStatusState("loading");
+    try {
+      const s = await auth.status();
+      if (gen === authRevision.current) acceptSession(s);
+    } catch {
+      if (gen === authRevision.current) setStatusState("failed");
+    }
+  }, [auth, acceptSession]);
+
+  const refreshConnections = useRef(d.refresh);
+  refreshConnections.current = d.refresh;
+  useEffect(() => {
+    const unsubscribe = auth?.onSessionChanged((s) => {
+      authRevision.current++;
+      setTestEpoch((x) => x + 1);
+      acceptSession(s);
+      refreshConnections.current();
     });
-  }, [auth, refreshAuth, d.refresh]);
+    void refreshAuth();
+    return () => { authRevision.current++; unsubscribe?.(); };
+  }, [auth, refreshAuth, acceptSession]);
 
   useEffect(() => {
     if (!stored || loaded.current) return;
     loaded.current = true;
-    const initial = { models: stored.models.join(", "), live: stored.liveModels.join(", "), decision: stored.decisionModel ?? "" };
+    const initial = { models: stored.models.join(", "), decision: stored.decisionModel ?? "" };
     modelBaseline.current = initial;
-    setModels(initial.models); setLive(initial.live); setDecision(initial.decision);
-  }, [stored]);
+    setModels(modelDraft?.current.models ?? initial.models);
+    setDecision(modelDraft?.current.decision ?? initial.decision);
+  }, [stored, modelDraft]);
 
   const sendOtp = async (e: FormEvent) => {
     e.preventDefault();
-    if (!auth || authBusy) return;
+    if (!auth || authBusy || retryAt > Date.now()) return;
+    const target = issuedEmail || email.trim();
     setAuthBusy(true); setAuthMsg(null);
     try {
-      const r = await auth.requestOtp({ email: email.trim() });
-      if (!r.ok) { setAuthMsg({ tone: "error", text: r.error || "Could not send code." }); return; }
-      setOtpSent(true);
+      const r = await auth.requestOtp({ email: target });
+      if (!r.ok) { if (r.retryAt && r.retryAt > Date.now()) setRetryAt(r.retryAt); setAuthMsg({ tone: "error", text: r.error || "Could not send code." }); return; }
+      setIssuedEmail(target);
       setAuthMsg({ tone: "ok", text: r.message || "Code sent. Check your email." });
-    } finally { setAuthBusy(false); }
+    } catch { setAuthMsg({ tone: "error", text: "Could not confirm the code request. Check your inbox before trying again." }); } finally { setAuthBusy(false); }
   };
 
   const verifyOtp = async (e: FormEvent) => {
@@ -187,51 +256,77 @@ function AiMagicCard({ d }: { d: Data }) {
     if (!auth || authBusy) return;
     setAuthBusy(true); setAuthMsg(null);
     try {
-      const r = await auth.verifyOtp({ email: email.trim(), otp: otp.trim() });
+      if (!issuedEmail || otp.length !== 6) return;
+      const gen = ++authRevision.current;
+      const r = await auth.verifyOtp({ email: issuedEmail, otp: otp.trim() });
       if (!r.ok) { setAuthMsg({ tone: "error", text: r.error || "Invalid code." }); return; }
-      setOtp(""); setOtpSent(false);
-      if (r.session) { setSession(r.session); setQuota(r.session.quota); }
-      setAuthMsg({ tone: "ok", text: "Signed in to AiMagic." });
+      setOtp(""); setIssuedEmail("");
+      if (r.session && gen === authRevision.current) acceptSession(r.session);
+      setAuthMsg({ tone: "ok", text: r.message || "Signed in to AiMagic." });
       d.refresh();
-    } finally { setAuthBusy(false); }
+    } catch { setAuthMsg({ tone: "error", text: "Could not confirm sign-in. Check session status before trying again." }); } finally { setAuthBusy(false); }
   };
 
   const logout = async () => {
     if (!auth || authBusy) return;
     setAuthBusy(true); setAuthMsg(null);
     try {
+      const gen = ++authRevision.current;
       const r = await auth.logout();
-      if (r.session) { setSession(r.session); setQuota(null); }
+      if (!r.ok) {
+        setAuthMsg({ tone: "error", text: r.error || "Could not sign out. Try again." });
+        return;
+      }
+      if (r.session && gen === authRevision.current) acceptSession(r.session);
       setAuthMsg({ tone: "ok", text: r.warning || "Signed out." });
       d.refresh();
     } finally { setAuthBusy(false); }
   };
 
-  const refreshQuota = async () => {
-    if (!auth || authBusy) return;
-    setAuthBusy(true); setAuthMsg(null);
+  const quotaKey = !voiceOnly && statusState === "ready" && session?.authenticated && session.sidecarSync !== "pending" ? session.quotaScope : undefined;
+  const refreshQuota = useCallback(async () => {
+    if (!auth || !quotaKey) return;
+    const request = ++quotaRequest.current;
+    const gen = authRevision.current;
+    const current = () => request === quotaRequest.current && gen === authRevision.current;
+    setQuotaChecking(true);
     try {
-      const r = await auth.quota();
-      if (r.ok && r.quota) setQuota(r.quota);
-      else if (r.error) setAuthMsg({ tone: "error", text: r.error });
-    } finally { setAuthBusy(false); }
-  };
+      const r = await auth.quota(quotaKey);
+      if (!current()) return;
+      if (r.ok && r.quota) { setQuota(r.quota); setQuotaStale(false); }
+      else setQuotaStale(true);
+    } catch {
+      if (current()) setQuotaStale(true);
+    } finally { if (current()) setQuotaChecking(false); }
+  }, [auth, quotaKey]);
+
+  useEffect(() => {
+    void refreshQuota();
+    return () => { quotaRequest.current++; };
+  }, [refreshQuota, session]);
 
   const saveModels = async (e: FormEvent) => {
     e.preventDefault();
-    const m = validateModels(models), l = validateModels(live, "Live models"), dm = validateDecisionModel(decision);
-    const bad = [m, l, dm].find((x) => !x.ok);
+    const m = validateModels(models), dm = validateDecisionModel(decision);
+    const bad = [m, dm].find((x) => !x.ok);
     if (bad && !bad.ok) { saver.setErr(bad.error); return; }
-    if (await saver.run((a) => a.set({ service: "aimagic", fields: { models: m.ok ? m.fields.list : null, liveModels: l.ok ? l.fields.list : null, decisionModel: dm.ok ? dm.fields.value : null } }), "Model settings saved.")) {
-      modelBaseline.current = { models, live, decision };
+    if (await saver.run((a) => a.set({ service: "aimagic", fields: { models: m.ok ? m.fields.list : null, decisionModel: dm.ok ? dm.fields.value : null } }), "Model settings saved.")) {
+      setTestEpoch((x) => x + 1);
+      modelBaseline.current = { models, decision };
+      if (modelDraft?.current.models === models) delete modelDraft.current.models;
+      if (modelDraft?.current.decision === decision) delete modelDraft.current.decision;
     }
   };
 
-  const signedIn = session?.authenticated ?? !!conn?.configured;
+  const signedIn = statusState === "ready" && session?.authenticated === true;
   const displayEmail = session?.email ?? conn?.user ?? stored?.email ?? null;
-  const pct = quota && quota.limit && quota.limit > 0 ? Math.min(100, Math.round((quota.used_today / quota.limit) * 100)) : 0;
+  const quotaMeasured = !!quota && dailyQuotaMeasured(quota, session?.role);
+  // Older quota receipts use a full day as a fallback for absent TTL.
+  const quotaReset = quota?.usage_measured === undefined && quota?.reset_in_seconds === 86400
+    ? null : quota?.reset_in_seconds ?? null;
+  const pct = quotaMeasured && quota?.limit && quota.limit > 0 ? Math.min(100, Math.round((quota.used_today / quota.limit) * 100)) : 0;
   const envModels = d.info.data;
-  const modelsDirty = hasUnsavedChanges({ models, live, decision }, modelBaseline.current);
+  const modelsDirty = hasUnsavedChanges({ models, decision }, modelBaseline.current);
 
   return (
     <Card id="aimagic" icon={<PlugIcon size={18} />} title="AiMagic Account" conn={conn}
@@ -244,6 +339,37 @@ function AiMagicCard({ d }: { d: Data }) {
       <LastTest r={t.res.all} />
       {authMsg && <Banner tone={authMsg.tone === "error" ? "error" : "info"}>{authMsg.text}</Banner>}
 
+      {auth && (statusState === "failed" || statusState === "loading" || session?.verification === "unverified" || session?.sidecarSync === "pending") && <p role="status">{statusState === "loading" ? "Checking sign-in status…" : "Sign-in status could not be verified."} {statusState !== "loading" && <button type="button" className="btn small" onClick={() => void refreshAuth()}>Retry session status</button>}</p>}
+          <section aria-label="Live Voice setup" style={{ display: "grid", gap: 8, justifyItems: "start" }}>
+          <strong>Live Voice setup</strong>
+          <p className="small muted">Voice is enabled separately for each account and device. Enabling it requires your confirmation and may sign out another Coatcard installation.</p>
+          {!auth?.liveStatus ? <p role="status" className="small muted">Live Voice setup requires the Coatcard desktop app with its native voice bridge. If you are running the desktop app, restart it to load the updated bridge.</p>
+            : statusState === "loading" ? <p role="status" className="small muted">Checking your AiMagic sign-in before checking Live Voice.</p>
+            : statusState === "failed" || session?.verification === "unverified" ? <p role="status" className="small muted">Your AiMagic session could not be verified. Check your connection, then retry the session check.</p>
+            : session?.sidecarSync === "pending" ? <p role="status" className="small muted">Waiting for the local AiMagic connection to sync. Retry the session check before enabling voice.</p>
+            : !signedIn ? <p role="status" className="small muted">Sign in to AiMagic before enabling Live Voice on this device.</p>
+            : !voiceSetup ? <p role="status" className="small muted">Checking this account and device for Live Voice.</p> : null}
+          {voiceScope && auth?.liveEnroll && canEnableVoice && voiceSetup && (
+            <button type="button" className="btn small" disabled={authBusy || voicePending === voiceScope} onClick={() => void enableLive()}>{(voiceSetup.reason === "revoked" || voiceSetup.enrollment === "revoked") ? "Review and re-enroll Live Voice" : voiceSetup.canRecover ? "Review Live Voice recovery" : "Enable Live Voice"}</button>
+          )}
+          {voiceScope && voiceSetup && <span role="status" className="small muted">{
+            voiceSetup.reason === "sign-in" ? "Sign in to AiMagic again before enabling Live Voice."
+            : voiceSetup.reason === "storage" ? "Restore your system's secure credential storage, then check Live Voice again."
+            : voiceSetup.reason === "storage-unreadable" ? "Your saved Live Voice enrollment could not be read. It was not changed. Restore access to secure credential storage and check again. If it still fails, review your device in AiMagic or contact support before replacing any saved data."
+            : voiceSetup.reason === "renewal-unknown" ? "Live Voice renewal was not confirmed. Review recovery to request a new enrollment; the old renewal will not be retried."
+            : voiceSetup.reason === "renewal-expired" ? "Live Voice renewal has expired. Review recovery to enroll this device again."
+            : voiceSetup.reason === "renewal-needed" ? "This device has a saved Live Voice enrollment. Start Live Voice to check and renew it; you don't need to enroll again now."
+            : voiceSetup.reason === "account-denied" ? "AiMagic is not allowing Live Voice for this account. Check your account access before trying again."
+            : (voiceSetup.reason === "revoked" || voiceSetup.enrollment === "revoked") ? "This device was revoked. Text Chat is still available."
+            : voiceSetup.reason === "gateway-unavailable" ? "AiMagic Backend is not allowing Live Voice for this account right now. If you manage the backend, check both Live and Coatcard Live settings, gateway readiness and a Live-capable provider credential."
+            : voiceSetup.reason === "check-failed" ? "Could not check availability with AiMagic Backend. Check your connection and try again."
+            : !voiceSetup.available ? "Live Voice is unavailable. Text Chat is still available."
+            : voiceSetup.enrolled ? "Live Voice is enrolled on this device." : "AiMagic Live is available. Enable it once for this account on this device; server settings alone do not enroll it."}</span>}
+          {typeof auth?.liveStatus === "function" && (!voiceSetup || !voiceSetup.available) && (
+            <button type="button" className="btn small" disabled={!voiceScope || authBusy || voicePending === voiceScope} onClick={() => void refreshVoiceSetup()}>Check Live Voice setup</button>
+          )}
+          {voiceScope && voiceMessage?.key === voiceScope && <Banner tone={voiceMessage.ok ? "info" : "error"}>{voiceMessage.text}</Banner>}
+          </section>
       {signedIn ? (
         <div style={{ display: "grid", gap: 10, paddingTop: 6 }}>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
@@ -252,21 +378,26 @@ function AiMagicCard({ d }: { d: Data }) {
               {quota?.plan && <> · <code className="md-code">{quota.plan}</code> plan</>}
             </span>
             {auth && (
-              <button type="button" className="btn quiet small" disabled={authBusy} onClick={() => void refreshQuota()}>
+              <button type="button" className="btn quiet small" disabled={authBusy || quotaChecking || !quotaKey} onClick={() => void refreshQuota()}>
                 <RefreshIcon size={13} /> Refresh quota
               </button>
             )}
           </div>
+          {quotaChecking ? <p role="status">{quota ? "Checking quota. Showing last known quota." : "Checking quota."}</p>
+            : quotaStale && <p role="status">{quota ? "Showing last known quota. Refresh quota to retry." : "Quota unavailable."}</p>}
           {quota && (
             <div style={{ display: "grid", gap: 5 }}>
+              <p className="small muted">Daily legacy quota covers text and Speak requests. Native Live Voice has separate limits and is not included here.</p>
               <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, opacity: 0.85 }}>
-                <span>
-                  Daily requests: <strong>{quota.used_today}</strong>
-                  {quota.limit !== null ? ` / ${quota.limit} (${quota.remaining ?? 0} remaining)` : " (unlimited)"}
-                </span>
-                {quota.reset_in_seconds ? <span>Resets in {formatResetTime(quota.reset_in_seconds)}</span> : null}
+                <span>{quotaMeasured ? <>
+                  Legacy requests: <strong>{quota.used_today}</strong>
+                  {quota.limit !== null ? ` / ${quota.limit}${quota.remaining === null ? "" : ` (${quota.remaining} remaining)`}` : " (no daily limit)"}
+                </> : quota.limit === null ? "No daily request limit. Usage not measured." : "Legacy request usage not measured."}</span>
+                {quotaMeasured && quotaReset !== null ? <span>
+                  {quotaReset === 0 ? "Reset due at last check" : `At last check: reset in ${formatResetTime(quotaReset)}`}
+                </span> : null}
               </div>
-              {quota.limit !== null && quota.limit > 0 && (
+              {quotaMeasured && quota.limit !== null && quota.limit > 0 && (
                 <div style={{ height: 6, borderRadius: 99, background: "var(--border-soft)", overflow: "hidden" }}>
                   <div style={{ width: `${pct}%`, height: "100%", background: pct >= 90 ? "var(--bad)" : pct >= 75 ? "var(--warn)" : "var(--accent)", transition: "width 200ms ease" }} />
                 </div>
@@ -276,37 +407,40 @@ function AiMagicCard({ d }: { d: Data }) {
         </div>
       ) : auth ? (
         <form className="set-form" onSubmit={(e) => void (otpSent ? verifyOtp(e) : sendOtp(e))} style={{ paddingTop: 8 }}>
-          <p className="set-hint">Sign in with your AiMagic email to route all AI models, voice, and embeddings through AiMagic Backend (no Gemini API keys needed).</p>
+          <p className="set-hint">Sign in with your AiMagic email. No API keys are needed. To link Gmail, GitHub, Notion, or other supported apps, use Connected Apps.</p>
           <Row label="Email" htmlFor="am-email">
-            <Input id="am-email" className="field" type="email" value={email} disabled={authBusy} onChange={(e) => setEmail(e.target.value)} placeholder="you@company.com" />
+            <Input id="am-email" className="field" type="email" value={issuedEmail || email} disabled={authBusy || otpSent} onChange={(e) => setEmail(e.target.value)} placeholder="you@company.com" />
           </Row>
           {otpSent && (
             <Row label="6-digit code" htmlFor="am-otp">
-              <Input id="am-otp" className="field" type="text" inputMode="numeric" maxLength={6} value={otp} disabled={authBusy} onChange={(e) => setOtp(e.target.value.replace(/\D/g, "").slice(0, 6))} placeholder="000000" />
+              <Input id="am-otp" className="field" type="text" inputMode="numeric" autoComplete="one-time-code" maxLength={6} value={otp} disabled={authBusy} onChange={(e) => setOtp(e.target.value.replace(/\D/g, "").slice(0, 6))} placeholder="000000" />
             </Row>
           )}
+          {retryAt > 0 && <p role="status">You can request another code after {fmtClock(retryAt)}.</p>}
           <div className="set-actions">
-            <button type="submit" className="btn primary small" disabled={authBusy || !email.trim() || (otpSent && otp.length !== 6)}>
+            <button type="submit" className="btn primary small" disabled={authBusy || !email.trim() || (!otpSent && retryAt > 0) || (otpSent && otp.length !== 6)}>
               {authBusy ? "Please wait..." : otpSent ? "Verify & Sign in" : "Send code"}
             </button>
-            {otpSent && <button type="button" className="btn small" disabled={authBusy} onClick={(e) => void sendOtp(e)}>Resend</button>}
+            {otpSent && <button type="button" className="btn small" disabled={authBusy} onClick={() => { setIssuedEmail(""); setOtp(""); setAuthMsg(null); }}>Change email</button>}
+            {otpSent && <button type="button" className="btn small" disabled={authBusy || retryAt > 0} onClick={(e) => void sendOtp(e)}>Resend</button>}
           </div>
         </form>
       ) : (
-        <EnvNote service="aimagic" />
+        <AppSignInNote />
       )}
 
-      {d.canEdit && (
+      {!voiceOnly && d.api && d.sec?.available === false && !managedSession && <Banner tone="error">{d.sec.reason || "Secure storage is unavailable. Advanced model overrides cannot be edited."} <button type="button" className="btn small" onClick={d.refresh}>Retry secure storage</button></Banner>}
+      {!voiceOnly && d.canEdit && !managedSession && (
         <details className="set-conn-disclosure" style={{ marginTop: 10 }}>
           <summary>
             <span>Advanced model overrides</span>
             <ChevronDown size={16} aria-hidden="true" />
           </summary>
           <div className="set-conn-disclosure-body">
-            <p className="set-hint">Leave blank to let AiMagic Backend pick the healthiest model automatically.</p>
+            <p className="set-hint">Leave blank to let AiMagic Backend pick the healthiest model automatically. The gateway chooses the Live Voice model separately.</p>
             <form className="set-form" onSubmit={(e) => void saveModels(e)} aria-label="AiMagic models">
-              <Row label="Models" htmlFor="am-models" hint={`Optional comma-separated model names. Default: backend auto-routing${envModels?.models?.length ? ` (${envModels.models.join(", ")})` : ""}.`}><Input id="am-models" className="field" value={models} onChange={(e) => { saver.setErr(null); saver.setOk(null); setModels(e.target.value); }} placeholder="Leave empty for auto" /></Row>
-              <Row label="Decision model" htmlFor="am-dec" hint="Optional fast model for decision tool calls."><Input id="am-dec" className="field" value={decision} onChange={(e) => { saver.setErr(null); saver.setOk(null); setDecision(e.target.value); }} placeholder="Leave empty for auto" /></Row>
+              <Row label="Models" htmlFor="am-models" hint={`Optional comma-separated model names. Default: backend auto-routing${envModels?.models?.length ? ` (${envModels.models.join(", ")})` : ""}.`}><Input id="am-models" className="field" value={models} onChange={(e) => { saver.setErr(null); saver.setOk(null); if (modelDraft) modelDraft.current.models = e.target.value; setModels(e.target.value); }} placeholder="Leave empty for auto" /></Row>
+              <Row label="Decision model" htmlFor="am-dec" hint="Optional fast model for decision tool calls."><Input id="am-dec" className="field" value={decision} onChange={(e) => { saver.setErr(null); saver.setOk(null); if (modelDraft) modelDraft.current.decision = e.target.value; setDecision(e.target.value); }} placeholder="Leave empty for auto" /></Row>
               <div className="set-actions"><button type="submit" className="btn small" disabled={saver.busy}>Save models</button></div>
             </form>
             <Feedback s={saver} dirty={modelsDirty} />
@@ -319,150 +453,17 @@ function AiMagicCard({ d }: { d: Data }) {
 
 /* ---------------- Mail ---------------- */
 
-const PROVIDERS: { id: MailProvider; label: string }[] = [{ id: "gmail", label: "Gmail" }, { id: "outlook", label: "Outlook / Microsoft 365" }, { id: "custom", label: "Other (custom server)" }];
-
-function MailCard({ d }: { d: Data }) {
-  const conn = d.conns.data?.find((c) => c.id === CONN_ID.mail);
-  const stored = d.sec?.services.mail;
-  const t = useTester("mail");
-  const saver = useSaver(d.api, d.refresh);
-  const [f, setF] = useState<MailForm>({ provider: "gmail", user: "", appPassword: "", imapHost: "", imapPort: "993", smtpHost: "", smtpPort: "465" });
-  const mailBaseline = useRef({ provider: "gmail" as MailProvider, user: "", imapHost: "", imapPort: "993", smtpHost: "", smtpPort: "465" });
-  const [clearing, setClearing] = useState(false);
-  const loaded = useRef(false);
-  useEffect(() => {
-    if (!stored || loaded.current) return;
-    loaded.current = true;
-    if (stored.configured) {
-      const initial = { provider: stored.provider, user: stored.user, imapHost: stored.imapHost ?? "", imapPort: String(stored.imapPort ?? 993), smtpHost: stored.smtpHost ?? "", smtpPort: String(stored.smtpPort ?? 465) };
-      mailBaseline.current = initial;
-      setF((p) => ({ ...p, ...initial }));
-    }
-  }, [stored]);
-  const set = (p: Partial<MailForm>) => { saver.setErr(null); saver.setOk(null); setF((x) => ({ ...x, ...p })); };
-  const def = f.provider === "custom" ? null : MAIL_DEFAULTS[f.provider === "outlook" ? "outlook" : "gmail"];
-  const save = async (e: FormEvent) => {
-    e.preventDefault();
-    const v = validateMail(f, !!stored?.configured);
-    if (!v.ok) { saver.setErr(v.error); return; }
-    if (await saver.run((a) => a.set({ service: "mail", fields: v.fields as unknown as Record<string, unknown> }), "Saved.")) {
-      mailBaseline.current = { provider: f.provider, user: f.user, imapHost: f.imapHost, imapPort: f.imapPort, smtpHost: f.smtpHost, smtpPort: f.smtpPort };
-      set({ appPassword: "" });
-    }
-  };
-  const clear = async () => { await saver.run((a) => a.clear({ service: "mail" }), "Mail settings cleared."); setClearing(false); loaded.current = false; set({ appPassword: "", user: "" }); };
-  const mailDirty = !!f.appPassword || hasUnsavedChanges({ provider: f.provider, user: f.user, imapHost: f.imapHost, imapPort: f.imapPort, smtpHost: f.smtpHost, smtpPort: f.smtpPort }, mailBaseline.current);
-  return (
-    <Card id="gmail" icon={<MailIcon size={18} />} title="Mail" conn={conn}
-      actions={<button type="button" className="btn small" disabled={t.busy !== null || !conn?.configured} onClick={() => void t.run()}>{t.busy === "all" ? "Testing..." : "Test connection"}</button>}>
-      <p className="set-hint">Lets the assistant search and, after you approve it, send email. It signs in with an <b>app password</b>, not your normal password. Testing only logs in and out; nothing is read or sent.</p>
-      {conn?.source === "env" && <EnvNote service="mail" />}
-      <LastTest r={t.res.all} />
-      {d.canEdit && (
-        <form className="set-form" onSubmit={(e) => void save(e)} aria-label="Mail settings">
-          <Row label="Mailbox provider" htmlFor="mail-provider">
-            <Select id="mail-provider" className="field" value={f.provider} onChange={(e) => set({ provider: e.target.value as MailProvider })}>{PROVIDERS.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}</Select>
-          </Row>
-          <Row label="Email address" htmlFor="mail-user"><Input id="mail-user" className="field" type="email" autoComplete="off" spellCheck={false} value={f.user} onChange={(e) => set({ user: e.target.value })} placeholder="name@example.com" /></Row>
-          <SecretInput id="mail-pw" label="App password" value={f.appPassword} onChange={(v) => set({ appPassword: v })} saved={stored?.configured ? stored.masked : undefined} placeholder="Paste the app password"
-            hint={f.provider === "gmail" ? "Google Account > Security > turn on 2-Step Verification > App passwords > create one for Mail. Spaces are fine." : f.provider === "outlook" ? "Microsoft account > Security > Advanced security options > App passwords (needs two-step verification). Work accounts may need an admin to allow it." : "Use the app-specific password your provider issues. A normal password usually does not work with IMAP."} />
-          {f.provider !== "gmail" && (
-            <div className="set-grid">
-              <Row label="IMAP host" htmlFor="mail-ih"><Input id="mail-ih" className="field" disabled={f.provider === "outlook"} value={f.provider === "outlook" ? def!.imapHost : f.imapHost} onChange={(e) => set({ imapHost: e.target.value })} placeholder="imap.example.com" /></Row>
-              <Row label="IMAP port" htmlFor="mail-ip"><Input id="mail-ip" className="field narrow" inputMode="numeric" disabled={f.provider === "outlook"} value={f.provider === "outlook" ? String(def!.imapPort) : f.imapPort} onChange={(e) => set({ imapPort: e.target.value })} /></Row>
-              <Row label="SMTP host" htmlFor="mail-sh"><Input id="mail-sh" className="field" disabled={f.provider === "outlook"} value={f.provider === "outlook" ? def!.smtpHost : f.smtpHost} onChange={(e) => set({ smtpHost: e.target.value })} placeholder="smtp.example.com" /></Row>
-              <Row label="SMTP port" htmlFor="mail-sp" hint={f.provider === "outlook" ? "587 uses STARTTLS." : "465 uses implicit TLS, 587 STARTTLS."}><Input id="mail-sp" className="field narrow" inputMode="numeric" disabled={f.provider === "outlook"} value={f.provider === "outlook" ? String(def!.smtpPort) : f.smtpPort} onChange={(e) => set({ smtpPort: e.target.value })} /></Row>
-            </div>
-          )}
-          <div className="set-actions">
-            <button type="submit" className="btn primary small" disabled={saver.busy}>{saver.busy ? "Saving..." : "Save"}</button>
-            {stored?.configured && <button type="button" className="btn small danger-ghost" disabled={saver.busy} onClick={() => setClearing(true)}>Clear</button>}
-          </div>
-          <Feedback s={saver} dirty={mailDirty} />
-        </form>
-      )}
-      {clearing && (
-        <ConfirmDialog title="Clear the mail settings?" confirmLabel="Clear" busy={saver.busy} onConfirm={() => void clear()} onCancel={() => setClearing(false)}>
-          <p>The saved address, app password and server settings are removed from this app. If a Gmail login exists in your <code className="md-code">.env</code> file it is used again.</p>
-        </ConfirmDialog>
-      )}
-    </Card>
-  );
-}
-
-/* ---------------- GitHub / Notion ---------------- */
-
-function TokenCard({ d, service, title, icon, help }: { d: Data; service: "github" | "notion"; title: string; icon: ReactNode; help: ReactNode }) {
-  const conn = d.conns.data?.find((c) => c.id === service);
-  const stored = d.sec?.services[service];
-  const t = useTester(service);
-  const saver = useSaver(d.api, d.refresh);
-  const [tok, setTok] = useState("");
-  const [clearing, setClearing] = useState(false);
-  const save = async (e: FormEvent) => {
-    e.preventDefault();
-    const v = validateToken(tok, `${title} token`);
-    if (!v.ok) { saver.setErr(v.error); return; }
-    if (await saver.run((a) => a.set({ service, fields: v.fields }), "Saved.")) setTok("");
-  };
-  return (
-    <Card id={service} icon={icon} title={title} conn={conn}
-      actions={<button type="button" className="btn small" disabled={t.busy !== null || !conn?.configured} onClick={() => void t.run()}>{t.busy === "all" ? "Testing..." : "Test"}</button>}>
-      <p className="set-hint">{help}</p>
-      {conn?.source === "env" && <EnvNote service={service} />}
-      <LastTest r={t.res.all} />
-      {d.canEdit && (
-        <form className="set-form" onSubmit={(e) => void save(e)} aria-label={`${title} token`}>
-          <SecretInput id={`${service}-tok`} label="Access token" value={tok} onChange={(v) => { saver.setErr(null); saver.setOk(null); setTok(v); }} saved={stored?.configured ? stored.masked : undefined} placeholder="Paste the token" />
-          <div className="set-actions">
-            <button type="submit" className="btn primary small" disabled={saver.busy || !tok.trim()}>{saver.busy ? "Saving..." : "Save"}</button>
-            {stored?.configured && <button type="button" className="btn small danger-ghost" disabled={saver.busy} onClick={() => setClearing(true)}>Clear</button>}
-          </div>
-          <Feedback s={saver} dirty={!!tok.trim()} />
-        </form>
-      )}
-      {clearing && (
-        <ConfirmDialog title={`Clear the ${title} token?`} confirmLabel="Clear" busy={saver.busy} onConfirm={() => void saver.run((a) => a.clear({ service }), "Cleared.").then(() => setClearing(false))} onCancel={() => setClearing(false)}>
-          <p>The token saved in this app is removed. A value in your <code className="md-code">.env</code> file, if any, is used again.</p>
-        </ConfirmDialog>
-      )}
-    </Card>
-  );
-}
-
-/* ---------------- section ---------------- */
-
-export function ConnectionsSection() {
+export function ConnectionsSection({ modelDraft }: { modelDraft?: ModelDraftSlot } = {}) {
   const d = useConnectionsData();
-  const reason = d.sec && !d.sec.available ? d.sec.reason : undefined;
-  return (
-    <>
-      <Group>
-        <div className="set-toolbar">
-          <p className="set-hint grow">Services the assistant can use. Values you save here are encrypted by the operating system and kept by the app; they are never shown again, only masked.</p>
-          <button type="button" className="btn small" onClick={d.refresh}><RefreshIcon size={14} /> Refresh</button>
-        </div>
-        {!d.api && (
-          <Banner tone="info" title="Read-only here.">This window cannot store keys (it is not the desktop app). Add them to the <code className="md-code">.env</code> file next to the app, then restart. The status below comes from that file.</Banner>
-        )}
-        {d.api && d.sec && !d.sec.available && (
-          <Banner tone="info" title="Secure storage is not available.">{reason ?? "Keys cannot be saved on this computer."} Use the <code className="md-code">.env</code> file instead.</Banner>
-        )}
-        {d.sec?.corrupt && <Banner tone="error" title="The saved keys file could not be read.">Nothing was loaded. Clear a service below to start fresh.</Banner>}
-      </Group>
-      <InstagramSection />
-      <ComposioSection />
-      <RequestStatus r={d.conns} what="connections" />
-      {d.conns.data && (
-        <div className="set-conns">
-          <AiMagicCard d={d} />
-          <MailCard d={d} />
-          <TokenCard d={d} service="github" title="GitHub" icon={<PlugIcon size={18} />} help={<>Lets the assistant read repositories and, after you approve it, open issues and pull requests. Create a <b>fine-grained personal access token</b> under GitHub &gt; Settings &gt; Developer settings, limited to the repositories it needs.</>} />
-          <TokenCard d={d} service="notion" title="Notion" icon={<PlugIcon size={18} />} help={<>Lets the assistant search and edit pages. Create an <b>internal integration</b> in Notion (Settings &gt; Connections &gt; Develop or manage integrations), copy its token, then share the pages it may use with that integration.</>} />
-        </div>
-      )}
-      {d.conns.data && d.conns.data.length === 0 && <p className="empty-note">No connections reported by the backend.</p>}
-      {d.conns.loading && !d.conns.data && <span className="muted small"><SpinnerIcon size={14} className="spin" /> Loading...</span>}
-    </>
-  );
+  return <>
+    <RequestStatus r={d.conns} what="AiMagic account" />
+    {(d.conns.data || getAuthApi()) && <AiMagicCard d={d} modelDraft={modelDraft} />}
+    <ComposioSection />
+  </>;
+}
+
+/** Independent of Marketplace results and visible even when native setup cannot run. */
+export function LiveVoiceSection() {
+  const d = useConnectionsData();
+  return <AiMagicCard d={d} voiceOnly />;
 }

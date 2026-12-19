@@ -11,11 +11,43 @@ describe("describeError", () => {
     expect(u.hint).toMatch(/~40 min.*AiMagic/);
     expect(JSON.stringify(u)).not.toMatch(/#1/);
   });
+  it("does not turn missing or unknown model failure evidence into quota advice", () => {
+    for (const cause of ["unknown", undefined]) {
+      const error = Object.assign(new Error(), { code: "MODELS_UNAVAILABLE", summary: { cause, slots: 0, counts: {} } });
+      const u = describeError(error);
+      expect(u.kind).toBe("models_unavailable");
+      expect(u.title).toBe("No AI model is ready");
+      expect(JSON.stringify(u)).not.toMatch(/quota|upgrade/);
+    }
+  });
   it("overloaded", () => expect(describeError(mu("overload", 20_000))).toMatchObject({ kind: "models_overloaded", retryable: true }));
+  it.each([["MAINTENANCE_MODE", "AiMagic maintenance"], ["GENERATION_DISABLED", "AiMagic generation is disabled"]])(
+    "identifies typed %s without echoing raw error details", (code, title) => {
+      const error = { status: 503, code, requestId: "req-fixture-safe", message: "network timeout, private fixture" };
+      const described = describeError(error);
+      expect(described).toMatchObject({ title, detail: code, hint: "Try again later.", requestId: error.requestId });
+      expect(JSON.stringify(described)).not.toContain(error.message);
+      expect(describeError({ ...error, retryAfterMs: 7_000 })).toMatchObject({ retryAfterMs: 7_000, hint: expect.stringContaining("7 sec") });
+    },
+  );
   it("all keys rejected", () => expect(describeError(mu("auth"))).toMatchObject({ kind: "models_auth", retryable: false }));
   it("network", () => expect(describeError(new Error("getaddrinfo ENOTFOUND generativelanguage.googleapis.com")).kind).toBe("network"));
   it("timeout", () => expect(describeError(new Error("request timed out")).kind).toBe("timeout"));
   it("cancelled", () => expect(describeError(Object.assign(new Error("This operation was aborted"), { name: "AbortError" })).kind).toBe("cancelled"));
+  it("gives safe actionable generation-rejection diagnostics without copying raw messages", () => {
+    const fields = { code: "REQUEST_SYSTEM_TOO_LONG", status: 400, message: "fixture private request", requestId: "req-safe-input" };
+    expect(describeError(fields)).toMatchObject({ retryable: false, detail: "REQUEST_SYSTEM_TOO_LONG", requestId: "req-safe-input", message: expect.stringContaining("instructions") });
+    expect(JSON.stringify(describeError(fields))).not.toContain(fields.message);
+    expect(describeError({ ...fields, requestId: "not a safe ref" }).requestId).toBeUndefined();
+  });
+
+  it("keeps only a safe support reference on terminal malformed-call output", () => {
+    const error = { code: "MALFORMED_FUNCTION_CALL", message: "Unparsed provider detail", requestId: "req-fixture-safe" };
+    expect(describeError(error)).toMatchObject({ requestId: "req-fixture-safe", retryable: false, message: expect.stringContaining("wasn’t executed") });
+    expect(JSON.stringify(describeError(error))).not.toContain(error.message);
+    expect(describeError({ ...error, requestId: "invalid reference" }).requestId).toBeUndefined();
+  });
+
   it("explains an invalid model tool call without encouraging a replay of the whole turn", () => {
     const u = describeError(new Error("Model returned an empty reply (MALFORMED_FUNCTION_CALL)."));
     expect(u).toMatchObject({ kind: "tool", retryable: false, detail: "MALFORMED_FUNCTION_CALL" });

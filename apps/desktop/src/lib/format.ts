@@ -33,8 +33,9 @@ export const canAlwaysAllow = (tool: string, risk: string) => risk === "write" &
 
 /** 8412 -> "8.4 s"; 75000 -> "1m 15s". */
 export function fmtDuration(ms: number): string {
-  const s = Math.max(0, ms) / 1000;
-  if (s < 60) return `${s.toFixed(1)} s`;
-  return `${Math.floor(s / 60)}m ${Math.round(s % 60)}s`;
+  const tenths = Math.round(Math.max(0, ms) / 100);
+  if (tenths < 600) return `${(tenths / 10).toFixed(1)} s`;
+  const seconds = Math.round(Math.max(0, ms) / 1000);
+  return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
 }
 export const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`;

@@ -5,7 +5,7 @@ import { Dialog } from "../../ui/index.js";
 import { AlertIcon, SparkleIcon } from "../../components/Icons.js";
 import { useTransport } from "../../hooks/useTransport.js";
 import {
-  AGENT_CEILINGS, AGENT_MODELS, EMPTY_AGENT_FORM, RISK_LABEL, RISK_TONE, agentFileText, agentSaveParams, applyDraft, groupTools, mergeToolCatalogue, readyServers, toggleIn, validateAgentForm,
+  AGENT_CEILINGS, AGENT_MODELS, EMPTY_AGENT_FORM, RISK_LABEL, RISK_TONE, agentFileText, agentSaveLabel, agentSaveParams, fillAgentTextDraft, groupTools, mergeToolCatalogue, readyServers, toggleIn, validateAgentForm,
   type AgentForm as Form, type AgentGenerated, type AgentInfo, type Ceiling, type McpDetail, type McpList, type ToolEntry,
 } from "../../lib/extensions.js";
 import { Banner, ChipEl, InlineError, Section, errMsg, useAction } from "./helpers.js";
@@ -27,8 +27,8 @@ export function AgentForm({ agents, mcp, limits, onClose, onSaved }: {
 }) {
   const tp = useTransport();
   const id = useId();
-  const [f, setF] = useState<Form>(EMPTY_AGENT_FORM);
-  const [ceilingTouched, setCeilingTouched] = useState(false);
+  const formId = `${id}-form`;
+  const [f, setF] = useState<Form>(() => ({ ...EMPTY_AGENT_FORM, ceiling: "plan" }));
   const [tools, setTools] = useState<ToolEntry[] | null>(null);
   const [toolsErr, setToolsErr] = useState<string | null>(null);
   const [prompt, setPrompt] = useState("");
@@ -62,12 +62,14 @@ export function AgentForm({ agents, mcp, limits, onClose, onSaved }: {
   const where = f.scope === "project" ? `.coatcard/agents/${f.name.trim() || "name"}.md` : `agents/${f.name.trim() || "name"}.md (user folder)`;
 
   const generate = async () => {
-    const r = await gen.run("gen", () => tp.request<AgentGenerated>("agents.generate", { description: prompt.trim(), ...(f.tools.length ? { grant: f.tools } : {}), ...(ceilingTouched ? { ceiling: f.ceiling } : {}) }));
+    const r = await gen.run("gen", () => tp.request<AgentGenerated>("agents.generate", { description: prompt.trim() }));
     if (!r) return;
-    setF((p) => applyDraft(p, r));
-    setRequested(r.requestedNotGranted ?? []);
+    setF((p) => fillAgentTextDraft(p, r.draft, limits?.description));
+    setRequested([...new Set([...(r.draft.tools ?? []), ...(r.requestedNotGranted ?? [])])]);
     setGenWarn(r.warnings ?? []);
   };
+
+  const useGoal = () => setF((p) => fillAgentTextDraft(p, { description: prompt, body: prompt }, limits?.description));
 
   const doSave = async (overwrite: boolean) => {
     const out = await save.run("save", () => tp.request("agents.save", agentSaveParams(f, overwrite)));
@@ -85,30 +87,37 @@ export function AgentForm({ agents, mcp, limits, onClose, onSaved }: {
   const box = (t: ToolEntry) => <ToolBox key={t.name} t={t} on={f.tools.includes(t.name)} asked={requested.includes(t.name)} onToggle={() => set("tools", toggleIn(f.tools, t.name))} />;
 
   return (
-    <Dialog open title="New agent" onClose={onClose} size="lg" className="ext-agent-dialog">
+    <Dialog open title="New agent" onClose={onClose} size="lg" className="ext-managed-dialog ext-agent-dialog" busy={!!save.busy}
+      footer={<>
+        {errors.length > 0 && <ul className="inline-err ext-errs ext-footer-error" role="alert">{errors.map((e, i) => <li key={i}>{e}</li>)}</ul>}
+        {save.error && <div className="ext-footer-error"><InlineError message={save.error} /></div>}
+        <button type="button" className="btn ghost" disabled={!!save.busy} onClick={onClose}>Cancel</button>
+        <button type="submit" form={formId} className="btn primary" disabled={!!save.busy}>{save.busy ? "Saving..." : agentSaveLabel(f)}</button>
+      </>}>
       <section className="ext-agent-form">
 
       <div className="ext-gen">
-        <label className="tc-label" htmlFor={`${id}-gen`}>Generate with AI</label>
-        <Textarea id={`${id}-gen`} className="field" rows={2} maxLength={2000} value={prompt} placeholder="Describe what the agent should do, for example: reviews pull requests for security problems and reports findings."
+        <label className="tc-label" htmlFor={`${id}-gen`}>What should this agent do?</label>
+        <Textarea id={`${id}-gen`} className="field" rows={2} maxLength={2000} value={prompt} placeholder="Example: Read my project notes and list unresolved questions."
           onChange={(e) => setPrompt(e.target.value)} />
         <div className="ext-gen-bar">
-          <button type="button" className="btn" disabled={!prompt.trim() || !!gen.busy} onClick={() => void generate()}><SparkleIcon size={16} /> {gen.busy ? "Generating..." : "Generate draft"}</button>
-          <span className="muted small grow">Nothing is saved yet. The draft fills the form below for you to edit.</span>
+          <button type="button" className="btn" disabled={!prompt.trim() || !!gen.busy} onClick={useGoal}>Fill draft locally</button>
+          <button type="button" className="btn ghost" disabled={!prompt.trim() || !!gen.busy} onClick={() => void generate()}><SparkleIcon size={16} /> {gen.busy ? "Drafting…" : "Draft with AI"}</button>
+          <span className="muted small grow">Either option fills blank text without replacing edits. Give the agent a name, then review its access. Only Draft with AI uses your configured model.</span>
         </div>
-        <Banner tone="warn">The AI can suggest tools that write files, run commands or reach outside services, but it can never grant them. Those are only granted by the boxes you tick yourself below.</Banner>
+        <Banner tone="warn">Tool suggestions do not change your access settings. Review the suggested names and choose any access yourself.</Banner>
         <InlineError message={gen.error} />
         {genWarn.length > 0 && <ul className="ext-list warn">{genWarn.map((w, i) => <li key={i}>{w}</li>)}</ul>}
       </div>
 
       <div className="ext-form-grid">
-        <form className="ext-form" onSubmit={(e) => { e.preventDefault(); submit(); }} noValidate>
+        <form id={formId} className="ext-form" onSubmit={(e) => { e.preventDefault(); submit(); }} noValidate>
           <FormField label="Name">{(a) => <Input {...a} className="mono" value={f.name} maxLength={64} placeholder="code-reviewer" autoComplete="off" spellCheck={false} onChange={(e) => set("name", e.target.value)} />}</FormField>
           <FormField label="Description" hint={`${f.description.length}/${limits?.description ?? 300}. The assistant reads this to decide when to call the agent.`}>{(a) => <Input {...a} value={f.description} maxLength={limits?.description ?? 300} placeholder="When should the assistant use this agent?" onChange={(e) => set("description", e.target.value)} />}</FormField>
-          <div className="ext-field"><Segmented label="Scope" value={f.scope} onChange={(s) => set("scope", s)} items={[{ id: "project", label: "Project" }, { id: "user", label: "User" }]} /></div>
+          <div className="ext-field"><Segmented label="Scope" value={f.scope} onChange={(s) => setF((p) => ({ ...p, scope: s, enableNow: false }))} items={[{ id: "project", label: "Project" }, { id: "user", label: "User" }]} /></div>
           <div className="ext-row2">
             <label className="ext-field"><span>Permission ceiling</span>
-              <Select value={f.ceiling} onChange={(e) => { set("ceiling", e.target.value as Ceiling); setCeilingTouched(true); }}>
+              <Select value={f.ceiling} onChange={(e) => set("ceiling", e.target.value as Ceiling)}>
                 {AGENT_CEILINGS.map((c) => <option key={c.id} value={c.id}>{c.label}</option>)}
               </Select>
               <small className="muted">{AGENT_CEILINGS.find((c) => c.id === f.ceiling)?.hint} It also never exceeds the mode you are in, and never runs in Allow all.</small>
@@ -123,9 +132,12 @@ export function AgentForm({ agents, mcp, limits, onClose, onSaved }: {
             {toolsErr && <InlineError message="Could not load the available tools. Try again after checking the backend connection." />}
             {pending.length > 0 && (
               <div className="ext-asked" role="status"><AlertIcon size={16} />
-                <div><b>Requested but not granted</b>
-                  <p className="small">The AI asked for these. Tick a box to allow one.</p>
-                  <div className="ext-asked-list">{pending.map((n) => box((tools ?? []).find((x) => x.name === n) ?? { name: n, risk: "external" }))}</div>
+                <div><b>Suggestions not selected</b>
+                  <p className="small">The draft suggested these. Access only changes when you select tools yourself.</p>
+                  <div className="ext-asked-list">{pending.map((n) => {
+                    const known = tools?.find((t) => t.name === n);
+                    return known ? box(known) : <span key={n} className="muted small">{n} (not in the tool list)</span>;
+                  })}</div>
                 </div>
               </div>
             )}
@@ -143,15 +155,15 @@ export function AgentForm({ agents, mcp, limits, onClose, onSaved }: {
           {f.scope === "project" && (
             <Checkbox checked={f.enableNow} onChange={(e) => set("enableNow", e.target.checked)} label="Enable now. Otherwise it starts disabled and you approve it from the list." />
           )}
-          {errors.length > 0 && <ul className="inline-err ext-errs" role="alert">{errors.map((e, i) => <li key={i}>{e}</li>)}</ul>}
-          <InlineError message={save.error} />
-          <div className="ext-form-actions">
-            <button type="submit" className="btn primary" disabled={!!save.busy}>{save.busy ? "Saving..." : "Save agent"}</button>
-            <button type="button" className="btn ghost" onClick={onClose}>Cancel</button>
-          </div>
+          {f.scope === "user" && <p className="muted small">A new user agent becomes available across projects when saved. Choose Project to save it disabled for review first.</p>}
         </form>
 
         <div className="ext-preview">
+          <h4>Access preview</h4>
+          <p className="small"><strong>Scope:</strong> {f.scope === "project" ? "This project" : "User (across projects)"}</p>
+          <p className="small"><strong>Permission ceiling:</strong> {AGENT_CEILINGS.find((c) => c.id === f.ceiling)?.label}</p>
+          <p className="small"><strong>Tools:</strong> {f.tools.length ? f.tools.join(", ") : "Default read-only built-in tools (not zero tools)."}</p>
+          <p className="muted small">{f.scope === "project" && !f.enableNow ? "Saved disabled. Review and enable the file from Agents when you are ready." : "Saving makes a new profile available; it does not run it."} Permission checks still apply.</p>
           <h4>File preview</h4>
           <p className="muted small mono ellipsis" title={where}>{where}</p>
           <pre className="drawer-pre" tabIndex={0} aria-label="Generated agent file">{file}</pre>
@@ -159,8 +171,8 @@ export function AgentForm({ agents, mcp, limits, onClose, onSaved }: {
       </div>
 
       {confirm && (
-        <ConfirmDialog title="Replace this agent?" confirmLabel="Replace agent" busy={!!save.busy} onCancel={() => setConfirm(false)} onConfirm={() => void doSave(true)}>
-          <p>A {f.scope} agent named <b>{f.name.trim()}</b> already exists. Saving overwrites its file.{f.scope === "project" ? " A project agent that was approved will need approval again." : ""}</p>
+        <ConfirmDialog title="Replace this agent?" confirmLabel={f.scope === "project" && f.enableNow ? "Replace and enable" : "Replace agent"} busy={!!save.busy} onCancel={() => setConfirm(false)} onConfirm={() => void doSave(true)}>
+          <p>A {f.scope} agent named <b>{f.name.trim()}</b> already exists. Saving overwrites its file.{f.scope === "project" ? " Changed instructions need fresh approval unless you explicitly chose to enable this replacement." : ""}</p>
         </ConfirmDialog>
       )}
       </section>

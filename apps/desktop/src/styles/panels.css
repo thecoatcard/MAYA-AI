@@ -93,7 +93,44 @@ mark.pn-hit.cur { background: var(--warn); color: var(--bg); }
 .ol-fail { color: var(--bad); }
 .ol-steps { padding: 0 var(--s-3); gap: var(--s-1); }
 
-/* Plan / task / preview / undo (right panel) */
+/* Plan / task / preview (right panel) */
+.inspector-body { gap: var(--s-3); }
+.inspector-heading { display: grid; gap: var(--s-1); min-width: 0; }
+.inspector-heading h3 { display: flex; align-items: center; gap: var(--s-2); margin: 0; color: var(--fg-strong); font-size: var(--fs-lg); overflow-wrap: anywhere; }
+.inspector-heading h3 > svg { flex: none; color: var(--dim); }
+.inspector-scope { margin: 0; color: var(--dim); font-size: var(--fs-2xs); font-weight: var(--fw-semibold); letter-spacing: .06em; text-transform: uppercase; }
+.inspector-card { display: flex; flex-direction: column; align-items: stretch; gap: var(--s-2); padding: var(--s-3); border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--panel-2); }
+.inspector-card > h4 { margin: 0; color: var(--fg-strong); font-size: var(--fs-sm); }
+.inspector-card .pn-dim, .inspector-heading .pn-dim { margin: 0; }
+.inspector-empty > button { align-self: flex-start; }
+.inspector-actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--s-2); }
+.inspector-spacer { flex: 1; }
+.inspector-controls .pn-sel-label { flex: none; display: flex; flex-direction: column; align-items: stretch; }
+.inspector-controls .pn-select { width: 100%; max-width: none; min-height: var(--s-6); }
+.inspector-controls .pn-check { min-height: var(--s-5); }
+.inspector-progress { display: grid; gap: var(--s-1); }
+.inspector-progress progress { width: 100%; height: var(--s-2); accent-color: var(--accent); }
+.inspector-body .inspector-todos, .inspector-trace { display: grid; gap: var(--s-1); list-style: none; margin: 0; padding: 0; }
+.inspector-body .inspector-todos li { display: grid; grid-template-columns: var(--s-4) minmax(0, 1fr); align-items: start; gap: 0 var(--s-2); padding-block: var(--s-1); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+.inspector-todos li[data-state="done"] > :first-child { color: var(--ok); }
+.inspector-todos li[data-state="active"] > :first-child { color: var(--accent); }
+.inspector-todos .todo-dot { display: inline-block; }
+.inspector-row-state { grid-column: 2; color: var(--dim); font-size: var(--fs-xs); }
+.inspector-trace-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: var(--s-2); padding-block: var(--s-1); }
+.inspector-trace-row > svg { color: var(--dim); }
+.inspector-trace-row strong, .inspector-trace-row .pn-dim { display: block; overflow-wrap: anywhere; }
+.inspector-trace-row strong { font-size: var(--fs-sm); }
+.inspector-older > summary { min-height: var(--s-5); color: var(--dim); cursor: pointer; }
+.inspector-step-meta { grid-column: 2 / -1; color: var(--dim); font-size: var(--fs-xs); }
+.pn-task .inspector-body .task-detail { padding-inline: 0; }
+.pn-task .inspector-body .td-head { display: grid; grid-template-columns: repeat(2, max-content) minmax(0, 1fr) auto; gap: var(--s-2); }
+.pn-task .inspector-body .td-head > .grow { grid-column: 1 / 4; min-width: 0; }
+.pn-task .inspector-body .td-head > [aria-label="Close details"] { grid-column: 4; grid-row: 1; align-self: start; }
+.pn-task .inspector-body .td-title { overflow-wrap: anywhere; }
+.pn-task .inspector-body .tstep-main { white-space: normal; overflow-wrap: anywhere; }
+.inspector-preview-head { border-bottom: 1px solid var(--border-soft); padding-bottom: var(--s-3); }
+.inspector-file-path { margin: 0; color: var(--dim); font-family: var(--mono); font-size: var(--fs-xs); overflow-wrap: anywhere; }
+.inspector-preview-limit { margin: 0 0 var(--s-2); color: var(--dim); font-size: var(--fs-xs); }
 .pl-plan { display: flex; flex-direction: column; gap: var(--s-2); }
 .pl-state { margin: 0; display: flex; align-items: center; gap: 6px; color: var(--dim); font-size: var(--fs-sm); }
 .pl-plan.pending .pl-state { color: var(--warn); }
@@ -105,7 +142,6 @@ mark.pn-hit.cur { background: var(--warn); color: var(--bg); }
 .pn-task .task-detail { position: static; max-height: none; min-height: 0; border: 0; border-radius: 0; box-shadow: none; background: none; }
 .pn-task .task-detail:hover { box-shadow: none; }
 .pv-body .drawer-img { max-width: 100%; }
-.ck-list { padding: 0; }
 
 /* ---- Status bar (24px, no border of its own: wb-body draws the hairline, so every control gets the full 24px hit area, UI-015) ---- */
 .status-bar { display: flex; align-items: stretch; min-width: 0; background: var(--statusbar-bg); color: var(--statusbar-fg); font-size: var(--fs-status); white-space: nowrap; overflow: hidden; }

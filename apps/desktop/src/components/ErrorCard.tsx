@@ -8,6 +8,17 @@ import { useEnter } from "../hooks/useMotion.js";
 /** Authentication failures are errors; quota, overload and network problems are warnings that usually pass. */
 export const toneOf = (kind: string): BannerTone => (kind === "models_auth" || kind === "auth" ? "error" : "warn");
 
+export function watchRetryCountdown(until: number, onChange: (left: number) => void, now = Date.now) {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  const tick = () => {
+    const left = Math.max(0, until - now());
+    onChange(left);
+    if (left > 0) timeout = setTimeout(tick, Math.min(1000, left));
+  };
+  tick();
+  return () => clearTimeout(timeout);
+}
+
 /** A failure in the thread: a Banner aligned with the assistant text. Title, one sentence, hint, "Try again" (counts down when a wait is known), collapsible details. */
 export function ErrorCard({ error, onRetry, anchor }: { error: UiError; onRetry?: () => void; /** chat item id, so Problems can scroll here */ anchor?: string }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -16,10 +27,7 @@ export function ErrorCard({ error, onRetry, anchor }: { error: UiError; onRetry?
   const [left, setLeft] = useState(error.retryAfterMs ?? 0);
   useEffect(() => {
     if (!until) return;
-    const tick = () => setLeft(Math.max(0, until - Date.now()));
-    tick();
-    const t = setInterval(tick, 1000);
-    return () => clearInterval(t);
+    return watchRetryCountdown(until, setLeft);
   }, [until]);
   const wait = retryCountdown(left);
   const canRetry = error.retryable && !!onRetry;
@@ -29,10 +37,11 @@ export function ErrorCard({ error, onRetry, anchor }: { error: UiError; onRetry?
         actions={canRetry ? <Button variant="secondary" size="sm" iconLeading={<RefreshIcon size={14} />} disabled={!!wait} onClick={onRetry}>{wait ? `Try again in ${wait}` : "Try again"}</Button> : undefined}>
         <p>{error.message}</p>
         {error.hint && <p className="err-hint">{error.hint}</p>}
-        {error.detail && (
+        {(error.detail || error.requestId) && (
           <details className="err-details">
             <summary><ChevronDown size={14} />Details</summary>
-            <code>{error.detail}</code>
+            {error.detail && <code>{error.detail}</code>}
+            {error.requestId && <p>Support request ID: <code>{error.requestId}</code></p>}
           </details>
         )}
       </Banner>

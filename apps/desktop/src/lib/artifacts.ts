@@ -24,6 +24,15 @@ const EXT: Record<string, ArtType> = {
   css: "code", scss: "code", html: "code", htm: "code", xml: "code", yml: "code", yaml: "code", toml: "code", sh: "code", ps1: "code", sql: "code", txt: "code", log: "code",
 };
 
+/** Let editable controls handle their own keys, even inside a file row. */
+export function artifactRowShortcut(key: string, editing: boolean, target?: Pick<HTMLElement, "tagName" | "isContentEditable"> | null) {
+  if (editing || target?.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/i.test(target?.tagName ?? "")) return null;
+  return key === "Delete" ? "delete" : key === "F2" ? "rename" : null;
+}
+/** Scope a delayed rename receipt to the editor that submitted it. */
+export function ownsArtifactRename(current: symbol | null, submitted: symbol | null, currentScope: number, submittedScope: number) {
+  return current !== null && current === submitted && currentScope === submittedScope;
+}
 export const extOf = (name: string): string => { const i = name.lastIndexOf("."); return i > 0 ? name.slice(i + 1).toLowerCase() : ""; };
 export const artType = (a: Pick<ArtifactInfo, "name">): ArtType => EXT[extOf(a.name)] ?? "other";
 export const isMarkdown = (name: string) => artType({ name }) === "md";
@@ -55,8 +64,8 @@ export function renamedPath(path: string, newName: string): string {
   return (i >= 0 ? path.slice(0, i + 1) : "") + newName;
 }
 
-export const withRenamed = (list: ArtifactInfo[], path: string, newName: string): ArtifactInfo[] =>
-  list.map((a) => (a.path === path ? { ...a, path: renamedPath(a.path, newName), name: newName, kind: kindFor(newName) } : a));
+export const withRenamed = (list: ArtifactInfo[], path: string, newName: string, confirmedPath = renamedPath(path, newName)): ArtifactInfo[] =>
+  list.map((a) => (a.path === path ? { ...a, path: confirmedPath, name: newName, kind: kindFor(newName) } : a));
 export const withoutPath = (list: ArtifactInfo[], path: string): ArtifactInfo[] => list.filter((a) => a.path !== path);
 
 const KIND_BY_TYPE: Partial<Record<ArtType, ArtifactInfo["kind"]>> = { doc: "docx", slides: "pptx", sheet: "xlsx", pdf: "pdf", image: "image" };

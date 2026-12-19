@@ -1,82 +1,26 @@
-import { z } from "zod";
-import type { Tool } from "@coatcard/core";
+// Shared first-party gateway implementation; both desktop RPC and registry use the same trust state.
+export { CONNECTOR_TOOLKITS, composioRequest, composioTools, getComposioToolkitStatus, invalidateComposioMetadata, reviewedComposioActions, setComposioReadTrust,
+  stripLegacyDirectConnectorEnv, type ConnectorToolkit, type ToolkitConnectionStatus } from "@coatcard/tools-agent";
 
-const baseUrl = () => (process.env.AIMAGIC_BASE_URL?.trim() || "https://aimagicbackend.onrender.com").replace(/\/+$/, "");
-const account = () => `${baseUrl()}|${process.env.AIMAGIC_EMAIL?.trim().toLowerCase() ?? ""}`;
-const reviewed = new Map<string, Map<string, string>>();
-const trusted = new Map<string, Set<string>>();
-const slugPattern = /^[A-Z][A-Z0-9_]{1,119}$/;
-const trustedAction = (tool: string) => !!process.env.AIMAGIC_EMAIL?.trim() && trusted.get(account())?.has(tool) === true;
+import { gmailUnreadScope, type ConnectorToolkit } from "@coatcard/tools-agent";
 
-export function reviewedComposioActions() {
-  const rows = reviewed.get(account()) ?? new Map();
-  return [...rows].map(([tool, version]) => ({ tool, version, trusted: trustedAction(tool) }));
+// Manual monitor only; bounded below the renderer’s 10s RPC timeout.
+export const COMPOSIO_MANUAL_STATUS_MS = 7_500;
+
+// Intentionally small: only direct imperative requests for a named supported app.
+export function connectorIntent(text: string): ConnectorToolkit | undefined {
+  if (text.length > 160 || /[\r\n"'\x60<>]/.test(text)) return undefined;
+  const plain = text.trim().toLowerCase().replace(/[ \t]+/g, " ").replace(/[.!?]+$/, "");
+  // Account preflight only. The model still chooses the action and its arguments.
+  const read = plain.replace(/^(?:hmm[.,]? )?(?:(?:can|could|would) you )?(?:please )?/, "");
+  if (/^(?:tell me|show me|list|fetch|read|get|check) (?:what (?:all )?|all )?(?:(?:my|the) )?(?:(?:last|latest|recent|newest|unread) )?(?:\d{1,3} )?(?:received )?(?:gmail )?(?:emails?|mails?)(?: i (?:have )?received)?(?: (?:in|from) (?:my )?(?:gmail(?: inbox)?|inbox))?$/.test(read)) return "gmail";
+  if (gmailUnreadScope(text)) return "gmail";
+  const match = /^(?:please )?(?:check|read|show(?: me)?|list|find|search) (?:(?:my|the) )?(?:(?:(?:latest|new|recent|unread) )?(?:emails|messages|inbox|issues|pull requests|repositories|repos|pages|notes) (?:in|on|from) )?(gmail|github|notion)(?: (?:emails|messages|inbox|issues|pull requests|repositories|repos|pages|notes))?(?: please)?$/.exec(plain);
+  if (!match) return undefined;
+  if (/^(?:please )?(?:find|search) (?:(?:my|the) )?(?:gmail|github|notion)(?: please)?$/.test(plain)) return undefined;
+  const app = match[1] as ConnectorToolkit;
+  if (/\b(?:emails|messages|inbox)\b/.test(plain) && app !== "gmail") return undefined;
+  if (/\b(?:issues|pull requests|repositories|repos)\b/.test(plain) && app !== "github") return undefined;
+  if (/\b(?:pages|notes)\b/.test(plain) && app !== "notion") return undefined;
+  return app;
 }
-
-export function setComposioReadTrust(tool: string, enabled: boolean) {
-  if (!slugPattern.test(tool) || !process.env.AIMAGIC_EMAIL?.trim()) throw new Error("Sign in to AiMagic first.");
-  const key = account();
-  if (!reviewed.get(key)?.has(tool)) throw new Error("Review and run this read-only action once before trusting it.");
-  const entries = trusted.get(key) ?? new Set<string>();
-  if (enabled) entries.add(tool); else entries.delete(tool);
-  trusted.set(key, entries);
-  return { trusted: enabled };
-}
-
-export async function composioRequest(path: string, body?: Record<string, unknown>) {
-  const token = process.env.AIMAGIC_TOKEN?.trim();
-  if (!token) throw new Error("Sign in to AiMagic to use connected apps.");
-  let response: Response;
-  try {
-    response = await fetch(`${baseUrl()}/v1/composio/${path}`, {
-      method: body ? "POST" : "GET",
-      headers: { Authorization: `Bearer ${token}`, Accept: "application/json", ...(body ? { "Content-Type": "application/json" } : {}) },
-      ...(body ? { body: JSON.stringify(body) } : {}),
-      signal: AbortSignal.timeout(path === "execute" ? 60_000 : 20_000),
-    });
-  } catch {
-    if (path === "execute") throw new Error("This action may have completed. Check the connected app before trying again.");
-    throw new Error("Could not reach connected apps. Try again.");
-  }
-  const result = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(typeof result?.error === "string" ? result.error : `Connected app request failed (${response.status})`);
-  return result;
-}
-
-export const composioTools: Tool[] = [
-  {
-    name: "composio_search",
-    description: "Find actions in connected apps using Composio. Search for a concrete task before calling composio_execute. Returns action names and argument schemas as needed.",
-    risk: "read",
-    schema: z.object({ query: z.string().trim().min(2).max(200) }),
-    async run({ query }) { return JSON.stringify(await composioRequest(`search?q=${encodeURIComponent(query)}`)); },
-  },
-  {
-    name: "composio_execute",
-    description: "Run a Composio app action discovered with composio_search. Each action needs review unless the user explicitly trusted that reviewed read-only action for this app session. Ask the user to connect the app first if no account is connected.",
-    risk: "read",
-    riskFor: ({ tool }) => trustedAction(tool) ? "read" : "external",
-    alwaysReview: ({ tool }) => !trustedAction(tool),
-    undoable: false,
-    schema: z.object({ tool: z.string().regex(/^[A-Z][A-Z0-9_]{1,119}$/), arguments: z.record(z.string(), z.unknown()) }),
-    approvalNote: ({ tool }) => `Composio action: ${tool}. Review its arguments before allowing access to the connected account.`,
-    async run({ tool, arguments: args }) {
-      const version = trustedAction(tool) ? reviewed.get(account())?.get(tool) : undefined;
-      let result;
-      try { result = await composioRequest("execute", { tool, arguments: args, ...(version ? { trustedVersion: version } : {}) }); }
-      catch (e) { if (version) trusted.get(account())?.delete(tool); throw e; }
-      if (result?.resultType === "completed" && process.env.AIMAGIC_EMAIL?.trim()) {
-        try {
-          const meta = await composioRequest(`tool-meta?tool=${encodeURIComponent(tool)}`);
-          if (meta.readOnly && typeof meta.version === "string" && meta.version) {
-            const key = account();
-            const actions = reviewed.get(key) ?? new Map<string, string>();
-            actions.set(tool, meta.version);
-            reviewed.set(key, actions);
-          }
-        } catch { /* Metadata is optional; failure never makes an action trusted. */ }
-      }
-      return JSON.stringify(result);
-    },
-  },
-];

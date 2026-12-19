@@ -2,16 +2,15 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 import { mkdtemp, mkdir, rm, writeFile, readFile, readdir, symlink, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Message } from "@coatcard/core";
+import { Permissions, type Message } from "@coatcard/core";
 import { Rpc, type AgentHandlers, type Deps, type TextAgentLike, type VoiceEventsLike } from "./rpc.js";
 import { Workspace } from "./workspace.js";
 import { diskSessionStore } from "./sessions.js";
 import { MEMORY_MAX_BYTES } from "./memory.js";
 import { ACTIVITY_CAP, summarizeArgs } from "./activity.js";
-import { recordArtifact } from "./artifacts.js";
-import { trackArtifacts } from "./registry.js";
+import { listArtifacts, recordArtifact } from "./artifacts.js";
+import { buildRegistry, trackArtifacts } from "./registry.js";
 import { settingsFromEnv, DEFAULT_LIVE_MODELS } from "./env.js";
-import { liveOptionsFromEnv } from "@coatcard/voice";
 import { TEST_TIMEOUT_MS } from "./connections.js";
 
 const tick = (ms = 10) => new Promise((r) => setTimeout(r, ms));
@@ -24,7 +23,7 @@ const dirs: string[] = [];
 const tmp = async (p = "cc-desk-") => { const d = await mkdtemp(join(tmpdir(), p)); dirs.push(d); return d; };
 afterEach(async () => { for (const d of dirs.splice(0)) await rm(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); });
 
-interface Opts { env?: NodeJS.ProcessEnv; probes?: Deps["probes"]; disk?: boolean; stateFile?: boolean; agent?: (h: AgentHandlers, history: Message[]) => TextAgentLike["send"]; taskAgent?: Deps["makeTaskAgent"] }
+interface Opts { env?: NodeJS.ProcessEnv; probes?: Deps["probes"]; composioStatus?: Deps["composioStatus"]; disk?: boolean; stateFile?: boolean; agent?: (h: AgentHandlers, history: Message[]) => TextAgentLike["send"]; taskAgent?: Deps["makeTaskAgent"]; startVoice?: Deps["startVoice"] }
 async function setup(o: Opts = {}) {
   const cwd = await tmp();
   const stateDir = await tmp("cc-state-");
@@ -38,6 +37,7 @@ async function setup(o: Opts = {}) {
     sessions: o.disk === false ? undefined : diskSessionStore,
     env: o.env ?? {},
     probes: o.probes,
+    composioStatus: o.composioStatus,
     makeAgent: (h) => {
       handlers.push(h);
       const history: Message[] = [];
@@ -55,10 +55,10 @@ async function setup(o: Opts = {}) {
       return a;
     },
     makeTaskAgent: o.taskAgent,
-    startVoice: async ({ events }) => {
+    startVoice: o.startVoice ?? (async ({ events }) => {
       voiceEvents = events;
       return { sendAudio: vi.fn(), sendText: vi.fn(), close: vi.fn() };
-    },
+    }),
   };
   const rpc = new Rpc(deps, (event, data) => events.push({ event, data }));
   const call = (method: string, params?: any) => rpc.handle({ id: 1, method, params });
@@ -151,7 +151,7 @@ describe("sessions", () => {
     const [item] = await s.ok("sessions.list");
     expect(item).toMatchObject({ title: "Find the entry point.", messageCount: 2 });
     const restored = await s.ok("sessions.load", { id: item.id });
-    expect(restored.messages).toEqual([
+    expect(restored.messages).toMatchObject([
       { role: "user", via: "voice", text: "Find the entry point." },
       { role: "model", via: "voice", text: "Start in main.ts." },
     ]);
@@ -160,6 +160,43 @@ describe("sessions", () => {
     await until(() => evs(s, "chat.done").length > 0);
     const [after] = await s.ok("sessions.list");
     expect(after).toMatchObject({ id: item.id, messageCount: 4 });
+  });
+
+  it("V18/V21 retains only finals as separate persisted utterances at gateway boundaries", async () => {
+    const s = await setup();
+    await s.ok("voice.start");
+    const voice = s.voiceEvents();
+    voice.onCaption?.("not final", "user");
+    voice.onText("First", "user");
+    voice.onText("phrase", "user");
+    voice.onTurnComplete?.();
+    voice.onText("Second phrase", "user");
+    await s.ok("voice.stop");
+    expect(evs(s, "voice.caption")).toEqual([{ text: "not final", role: "user" }]);
+    voice.onCaption?.("late", "user");
+    expect(evs(s, "voice.caption")).toHaveLength(1);
+    const [item] = await s.ok("sessions.list");
+    expect(item.messageCount).toBe(2);
+    const saved = await s.ok("sessions.load", { id: item.id });
+    expect(saved.messages).toMatchObject([{ text: "First phrase", via: "voice" }, { text: "Second phrase", via: "voice" }]);
+  });
+
+  it("does not save rejected voice text or close on an authorization advisory", async () => {
+    let advise: ((info: { expiresAt: string; graceMs: number }) => void) | undefined;
+    const s = await setup({ startVoice: async ({ events }) => {
+      advise = events.onAuthExpiring;
+      return { sendAudio: vi.fn(), sendText: () => ({ ok: false, code: "too_large" }), close: vi.fn() };
+    } });
+    await s.ok("voice.start");
+    const info = { expiresAt: "2026-12-16T14:00:00.000Z", graceMs: 1000 };
+    advise?.(info);
+    expect(evs(s, "voice.authExpiring")).toEqual([info]);
+    expect(evs(s, "voice.closed")).toEqual([]);
+    expect(await s.ok("voice.text", { text: "Must not enter history" })).toEqual({ ok: false, code: "too_large" });
+    await s.ok("voice.stop");
+    expect(await s.ok("sessions.list")).toEqual([]);
+    advise?.(info);
+    expect(evs(s, "voice.authExpiring")).toEqual([info]);
   });
 
   it("flushes immediately on voice stop and before starting another session", async () => {
@@ -176,7 +213,7 @@ describe("sessions", () => {
     expect(old).toMatchObject({ title: "Save this before stopping", messageCount: 3 });
     expect(old.id).not.toBe(id);
     const restored = await s.ok("sessions.load", { id: old.id });
-    expect(restored.messages.at(-1)).toEqual({ role: "user", text: "Typed in voice mode" });
+    expect(restored.messages.at(-1)).toMatchObject({ role: "user", text: "Typed in voice mode" });
   });
   it("lazily creates, autosaves, lists, loads (text only), renames, deletes; emits session events", async () => {
     const s = await setup();
@@ -258,7 +295,9 @@ describe("chat streaming", () => {
     expect(evs(s, "text.delta").map((d) => d.text)).toEqual(["Hel", "lo", "Let me ", "check", "Done."]);
     expect(evs(s, "text.reset")).toHaveLength(1);
     expect(evs(s, "text").map((t: any) => t.text)).toEqual(["Let me check", "Done."]);
-    expect(evs(s, "todos")).toEqual([{ todos: [{ content: "x", status: "pending" }] }]);
+    const [{ turnId }] = evs(s, "text.delta");
+    expect(turnId).toEqual(expect.any(String));
+    expect(evs(s, "todos")).toEqual([{ todos: [{ content: "x", status: "pending" }], turnId }]);
     expect(thinking).toEqual([true]);
     const act = await s.ok("activity.list");
     const t = act.find((a: any) => a.kind === "tool");
@@ -308,7 +347,11 @@ describe("tasks", () => {
           abort: () => {},
           send: (t) => new Promise<string>((res, rej) => {
             h.onTodos([{ content: "step", status: "in_progress" }]);
-            gates.push(() => (t === "fail" ? rej(new Error("nope sk-abcdefghijklmnopqrstuvwxyz")) : res(`result of ${t}`)));
+            gates.push(() => {
+              if (t === "fail") return rej(new Error("nope sk-abcdefghijklmnopqrstuvwxyz"));
+              h.onTodos([{ content: "step", status: "completed" }]);
+              res(`result of ${t}`);
+            });
           }),
         };
       },
@@ -449,7 +492,40 @@ describe("artifacts", () => {
   });
 });
 
+it("projects stored text attachments as filenames and keeps only real message timestamps", async () => {
+  const stamp = 1780000000000;
+  const s = await setup({ agent: (_handlers, history) => async () => {
+    history.at(-1)!.createdAt = stamp;
+    return "Fixture reply";
+  } });
+  const text = "Attached file fixture.txt:\n```\nAttachment bytes must stay out of the reopened view\n```\n\nDescribe this";
+  await s.ok("chat.send", { text, submissionId: "fixture-echo" });
+  await until(() => evs(s, "chat.done").length === 1);
+  expect(evs(s, "chat.user")[0]).toMatchObject({ submissionId: "fixture-echo" });
+  const sessions = await s.ok("sessions.list");
+  const reopened = await s.ok("sessions.load", { id: sessions[0].id });
+  expect(reopened.messages[0]).toMatchObject({ role: "user", text: "Describe this", attachmentNames: ["fixture.txt"], createdAt: stamp });
+  expect(reopened.messages[1]).toMatchObject({ role: "model", text: "Fixture reply" });
+  expect(reopened.messages[1]).not.toHaveProperty("createdAt");
+  expect(JSON.stringify(reopened)).not.toContain("Attachment bytes must stay out");
+});
+
 describe("memory", () => {
+  it("ties project-note saves to the reviewed workspace while retaining legacy requests", async () => {
+    const s = await setup();
+    const first = await s.ok("memory.get");
+    const secondDir = await tmp("cc-notes-second-");
+    await s.ok("memory.set", { content: "alpha", expectedPath: first.path });
+    await s.ok("workspace.set", { path: secondDir });
+    const second = await s.ok("memory.get");
+    expect(second.path).not.toBe(first.path);
+    expect((await s.call("memory.set", { content: "from first", expectedPath: first.path })).error).toMatch(/working folder changed/);
+    expect(await s.ok("memory.get")).toMatchObject({ path: second.path, exists: false });
+    await s.ok("memory.set", { content: "beta" });
+    expect(await readFile(first.path, "utf8")).toBe("alpha");
+    expect(await readFile(second.path, "utf8")).toBe("beta");
+  });
+
   it("get/set COATCARD.md with a 64 KiB cap and atomic write", async () => {
     const s = await setup();
     expect(await s.ok("memory.get")).toEqual({ path: join(s.cwd, "COATCARD.md"), content: "", exists: false });
@@ -478,52 +554,250 @@ describe("memory", () => {
 });
 
 describe("connections", () => {
-  const env = {
+  const env: NodeJS.ProcessEnv = {
     AIMAGIC_TOKEN: "test-aimagic-token-1234567890", AIMAGIC_EMAIL: "me@example.com",
-    GITHUB_TOKEN: "ghp_" + "x".repeat(36), NOTION_TOKEN: "ntn_" + "y".repeat(40),
-    GMAIL_USER: "me@example.com", GMAIL_APP_PASSWORD: "abcd efgh ijkl mnop",
-  } as NodeJS.ProcessEnv;
+    GITHUB_TOKEN: "fixture retired github", NOTION_TOKEN: "fixture retired notion",
+    GMAIL_USER: "retired@example.test", GMAIL_APP_PASSWORD: "fixture retired mail",
+  };
 
-  it("status is derived from env presence only and never contains secrets", async () => {
+  it("reports only AiMagic and never includes inherited retired values", async () => {
     const s = await setup({ env });
     const st = await s.ok("connections.status");
-    expect(st.map((x: any) => x.id)).toEqual(["aimagic", "github", "notion", "gmail"]);
-    expect(st.every((x: any) => x.configured)).toBe(true);
-    expect(st[0].detail).toBe("Signed in as me@example.com");
-    expect(st[1].detail).toBe("token set");
-    expect(st[3].detail).toBe("me@example.com configured");
-    const json = JSON.stringify(st);
-    for (const secret of [env.AIMAGIC_TOKEN!, env.GITHUB_TOKEN!, env.NOTION_TOKEN!, "abcd efgh"]) expect(json).not.toContain(secret);
-    const none = await setup({ env: {} });
-    expect((await none.ok("connections.status")).every((x: any) => !x.configured)).toBe(true);
-    const half = await setup({ env: { GMAIL_USER: "a@b.c" } });
-    expect((await half.ok("connections.status"))[3]).toMatchObject({ configured: false });
+    expect(st).toMatchObject([{ id: "aimagic", configured: true, detail: "Signed in as me@example.com" }]);
+    for (const value of Object.values(env)) if (value !== env.AIMAGIC_EMAIL) expect(JSON.stringify(st)).not.toContain(value);
+    const none = await setup({ env: { GMAIL_USER: "a@b.c" } });
+    expect(await none.ok("connections.status")).toMatchObject([{ id: "aimagic", configured: false }]);
   });
 
-  it("test: success, failure with redacted message, timeout, unconfigured, read-only fixed messages", async () => {
-    const probes = {
-      aimagic: async () => "AiMagic responded.",
-      github: async () => { throw new Error(`401 Bad credentials for ${env.GITHUB_TOKEN}`); },
-      notion: () => new Promise<string>(() => {}), // hangs
-      gmail: async () => { throw new Error(`login failed with password ${env.GMAIL_APP_PASSWORD} (abcdefghijklmnop)`); },
-    };
+  it("tests AiMagic only and rejects old direct connection test requests", async () => {
+    const probes = { aimagic: vi.fn(async () => "AiMagic responded.") };
     const s = await setup({ env, probes });
     expect(await s.ok("connections.test", { id: "aimagic" })).toEqual({ ok: true, message: "AiMagic responded." });
-    const gh = await s.ok("connections.test", { id: "github" });
-    expect(gh.ok).toBe(false);
-    expect(gh.message).toContain("Bad credentials");
-    expect(gh.message).not.toContain("ghp_");
-    const gm = await s.ok("connections.test", { id: "gmail" });
-    expect(gm.ok).toBe(false);
-    expect(gm.message).not.toContain("abcd efgh");
-    const none = await setup({ env: {}, probes });
-    expect(await none.ok("connections.test", { id: "github" })).toMatchObject({ ok: false });
-    // timeout (use the helper directly with a short limit to keep the suite fast)
-    const { testConnection } = await import("./connections.js");
-    const t = await testConnection("notion", probes, env, 30);
-    expect(t.ok).toBe(false);
-    expect(t.message).toMatch(/timed out/);
+    expect(await s.ok("connections.test", { service: "aimagic" })).toMatchObject({ ok: true, detail: "AiMagic responded." });
+    for (const legacy of ["github", "notion", "gmail", "mail"]) {
+      expect((await s.call("connections.test", { service: legacy })).error).toMatch(/invalid params/);
+      expect((await s.call("connections.test", { id: legacy })).error).toMatch(/invalid params/);
+    }
+    expect(probes.aimagic).toHaveBeenCalledTimes(2);
     expect(TEST_TIMEOUT_MS).toBe(15_000);
+  });
+});
+
+describe("verified inline connector assistance", () => {
+  const env = () => ({ AIMAGIC_TOKEN: "fixture-token", AIMAGIC_EMAIL: "a@example.test" });
+
+  it("answers progress and a separate account check while the first model is working", async () => {
+    let release!: (text: string) => void;
+    const pending = new Promise<string>(resolve => { release = resolve; });
+    const status = vi.fn(async (toolkit: string) => toolkit === "gmail" ? "connected" as const : "disconnected" as const);
+    const s = await setup({ env: env(), composioStatus: status, agent: h => async () => {
+      h.progress?.("executing", "Running an approved action.");
+      return pending;
+    } });
+    await s.ok("chat.send", { text: "Hmm. Can you tell me what all last 10 emails I have received?" });
+    await until(() => evs(s, "turn.progress").some(p => p.phase === "executing"));
+    const main = evs(s, "turn.start")[0].turnId;
+    await s.ok("chat.send", { text: "Any update?" });
+    await s.ok("chat.send", { text: "Can you also check if my Notion is connected properly?" });
+    await until(() => evs(s, "chat.done").length === 2);
+    expect(status.mock.calls.map(c => c[0])).toEqual(["gmail", "notion"]);
+    expect(evs(s, "text").map(e => e.text)).toEqual(["Running an approved action.", expect.stringContaining("Notion isn't connected")]);
+    expect(evs(s, "text").every(e => e.turnId !== main)).toBe(true);
+    release("First result");
+    await until(() => evs(s, "chat.done").length === 3 && s.agents[0].history?.length === 4);
+    expect(evs(s, "text").at(-1)).toMatchObject({ turnId: main, text: "First result" });
+    expect(evs(s, "turn.end").at(-1).timings).toMatchObject({ initializationMs: expect.any(Number), totalMs: expect.any(Number) });
+  });
+
+  it("answers the reported spoken Notion and failure follow-up without another model turn", async () => {
+    const status = vi.fn(async (toolkit: string) => toolkit === "gmail" ? "connected" as const : "disconnected" as const);
+    const generate = vi.fn(async () => { throw new Error("Synthetic connector failure"); });
+    const s = await setup({ env: env(), composioStatus: status, agent: () => generate });
+    await s.ok("voice.start");
+    const voice = s.voiceEvents();
+    const ask = (text: string) => {
+      voice.onText(text, "user");
+      return voice.onChatRequest!("model paraphrase", new AbortController().signal);
+    };
+    const unread = "I just wanted to know like how many emails are unread in my Gmail.";
+    await expect(ask(unread)).rejects.toThrow("Synthetic connector failure");
+    await until(() => evs(s, "chat.done").some(e => e.outcome === "failed"));
+    expect(generate).toHaveBeenCalledWith(unread);
+    voice.onTurnComplete?.();
+    await expect(ask("What happen?")).resolves.toContain("previous request failed");
+    voice.onTurnComplete?.();
+    await expect(ask("Okay. Also, can you just tell me like if I’m connected with my Notion or not?")).resolves.toContain("Notion isn't connected");
+    expect(status.mock.calls.map(c => c[0])).toEqual(["gmail", "notion"]);
+    expect(generate).toHaveBeenCalledOnce();
+    await s.ok("voice.stop");
+  });
+
+
+  it.each([
+    ["connected", "Gmail has an active connection", "completed"],
+    ["disconnected", "Gmail isn't connected", "completed"],
+    ["unknown", "I couldn't verify the Gmail connection", "failed"],
+  ] as const)("checks the incident’s spoken Gmail request directly when status is %s", async (state, message, outcome) => {
+    const status = vi.fn(async () => state);
+    const generate = vi.fn(async () => { throw new Error("A metadata check must not dispatch a model"); });
+    const s = await setup({ env: env(), composioStatus: status, agent: () => generate });
+    await s.ok("voice.start");
+    const voice = s.voiceEvents();
+    voice.onText("I just wanted to know like if I'm connected with my Gmail through Compose or not.", "user");
+    voice.onText("Can we just check it?", "user");
+    const handoff = "Check if Gmail is connected through Composio.";
+    await expect(voice.onChatRequest!(handoff, new AbortController().signal)).resolves.toContain(message);
+    expect(evs(s, "chat.done")).toHaveLength(1);
+    expect(evs(s, "chat.done")[0]).toMatchObject({ outcome });
+    expect(status).toHaveBeenCalledExactlyOnceWith("gmail", expect.any(AbortSignal));
+    expect(generate).not.toHaveBeenCalled();
+    await s.ok("voice.stop");
+  });
+
+  it("checks the text equivalent directly rather than discovering or executing an action", async () => {
+    const status = vi.fn(async () => "connected" as const);
+    const generate = vi.fn(async () => { throw new Error("A metadata check must not dispatch a model"); });
+    const s = await setup({ env: env(), composioStatus: status, agent: () => generate });
+    await s.ok("chat.send", { text: "Check if Gmail is connected through Composio." });
+    await until(() => evs(s, "chat.done").length === 1);
+    expect(evs(s, "text").map(e => e.text)).toEqual([expect.stringContaining("Gmail has an active connection")]);
+    expect(status).toHaveBeenCalledExactlyOnceWith("gmail", expect.any(AbortSignal));
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+  it("bounds independent checks and cancels only the selected owner", async () => {
+    const s = await setup({ env: env(), composioStatus: async () => new Promise(() => {}) });
+    await s.ok("chat.send", { text: "Check my Gmail connection" });
+    await s.ok("chat.send", { text: "Is Notion connected?" });
+    expect((await s.call("chat.send", { text: "Is GitHub connected?" })).error).toMatch(/already running/);
+    const [one, two] = evs(s, "turn.start");
+    await s.ok("chat.abort", { turnId: two.turnId });
+    await until(() => evs(s, "chat.done").length === 1);
+    expect(evs(s, "chat.done")[0]).toMatchObject({ turnId: two.turnId, outcome: "cancelled" });
+    await s.ok("chat.abort", { turnId: one.turnId });
+    await until(() => evs(s, "chat.done").length === 2);
+    expect(evs(s, "text")).toEqual([]);
+  });
+
+  it("pauses unmistakable typed intent after one verified status read and does not send the model request", async () => {
+    const status = vi.fn(async () => "disconnected" as const);
+    const generate = vi.fn(async () => "unexpected model request");
+    const s = await setup({ env: env(), composioStatus: status, agent: () => generate });
+    await s.ok("chat.send", { text: "Check my Gmail." });
+    await until(() => evs(s, "chat.done").length === 1);
+    const start = evs(s, "turn.start")[0];
+    expect(evs(s, "chat.connection-required")).toEqual([{ sessionId: start.sessionId, turnId: start.turnId, toolkit: "gmail" }]);
+    expect(evs(s, "chat.done")[0]).toMatchObject({ outcome: "connection-required", sessionId: start.sessionId });
+    expect(status).toHaveBeenCalledOnce();
+    expect(generate).not.toHaveBeenCalled();
+    expect(s.agents[0].history?.[0].parts[0]).toMatchObject({ text: "Check my Gmail." });
+  });
+
+  it("CA03: a manual exact status check accepts delayed replies with a bounded budget", async () => {
+    const s = await setup({ env: env(), composioStatus: async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 2_100));
+      return "connected";
+    } });
+    await s.ok("workspace.get"); // settle filesystem startup before installing fake time
+    const deadlines: Array<{ ms: number; controller: AbortController }> = [];
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+      const controller = new AbortController();
+      deadlines.push({ ms, controller });
+      return controller.signal;
+    });
+    vi.useFakeTimers();
+    try {
+      const delayed = s.ok("composio.toolkit-status", { toolkit: "gmail" });
+      await vi.advanceTimersByTimeAsync(2_100);
+      expect(await delayed).toEqual({ status: "connected" });
+      expect(deadlines.map((x) => x.ms)).toEqual([7_500]);
+      const cancelled = s.ok("composio.toolkit-status", { toolkit: "gmail" });
+      await vi.advanceTimersByTimeAsync(0);
+      deadlines.at(-1)!.controller.abort();
+      expect(await cancelled).toEqual({ status: "unknown" });
+      await vi.advanceTimersByTimeAsync(2_100);
+    } finally { timeout.mockRestore(); vi.useRealTimers(); }
+  });
+
+  it("does not infer a connection requirement for unknown status or quoted/ambiguous text", async () => {
+    const status = vi.fn(async () => "unknown" as const);
+    const generate = vi.fn(async () => "normal response");
+    const s = await setup({ env: env(), composioStatus: status, agent: () => generate });
+    for (const [i, text] of ['"check my Gmail"', "Check Gmail and Notion", "Open GitHub", "Search Notion", "Check my Gmail"].entries()) {
+      await s.ok("chat.send", { text });
+      await until(() => evs(s, "chat.done").length === i + 1);
+    }
+    expect(status).toHaveBeenCalledOnce();
+    expect(generate).toHaveBeenCalledTimes(5);
+    expect(evs(s, "chat.connection-required")).toEqual([]);
+  });
+
+  it("routes spoken user intent through the same pause without saving a duplicate voice transcript", async () => {
+    const status = vi.fn(async () => "disconnected" as const);
+    const generate = vi.fn(async () => "unexpected model request");
+    const s = await setup({ env: env(), composioStatus: status, agent: () => generate });
+    await s.ok("voice.start");
+    const voice = s.voiceEvents();
+    voice.onText("Check my Gmail", "user");
+    // Deliberately different model tool argument: only the actual user transcript chooses the card.
+    const answer = await voice.onChatRequest!("read my GitHub", new AbortController().signal);
+    await until(() => evs(s, "chat.done").length === 1);
+    expect(answer).toContain("Connect Gmail");
+    expect(evs(s, "chat.connection-required")).toMatchObject([{ toolkit: "gmail", via: "voice" }]);
+    expect(evs(s, "session")[0].id).toBe(evs(s, "chat.connection-required")[0].sessionId);
+    expect(status).toHaveBeenCalledOnce();
+    expect(generate).not.toHaveBeenCalled();
+    expect(s.agents[0].history?.filter(m => m.role === "user")).toMatchObject([{ via: "voice", parts: [{ text: "Check my Gmail" }] }]);
+    await expect(voice.onChatRequest!("check again", new AbortController().signal)).resolves.toContain("already handed off");
+    expect(evs(s, "chat.connection-required")).toHaveLength(1);
+    expect(status).toHaveBeenCalledOnce();
+    await s.ok("voice.stop");
+  });
+
+  it("does not dispatch model-generated voice arguments without a matching user transcript", async () => {
+    const status = vi.fn(async () => "disconnected" as const);
+    const generate = vi.fn(async () => "normal response");
+    const s = await setup({ env: env(), composioStatus: status, agent: () => generate });
+    await s.ok("voice.start");
+    const voice = s.voiceEvents();
+    voice.onText("Check my Gmail", "model");
+    await expect(voice.onChatRequest!("Check my Gmail", new AbortController().signal)).resolves.toMatch(/repeat/);
+    expect(status).not.toHaveBeenCalled();
+    expect(generate).not.toHaveBeenCalled();
+    expect(evs(s, "chat.connection-required")).toEqual([]);
+    await s.ok("voice.stop");
+  });
+
+  it("bounds a slow connector preflight without treating its timeout as disconnected", async () => {
+    const status = vi.fn<NonNullable<Deps["composioStatus"]>>((_toolkit, _signal) => new Promise<"disconnected">(() => {}));
+    const generate = vi.fn(async () => "normal response");
+    const s = await setup({ env: env(), composioStatus: status, agent: () => generate });
+    await s.ok("chat.send", { text: "Check my Gmail" });
+    await until(() => evs(s, "chat.done").length === 1, 3_000);
+    expect(status).toHaveBeenCalledOnce();
+    expect(status.mock.calls[0]?.[1]).toMatchObject({ aborted: true });
+    expect(generate).toHaveBeenCalledOnce();
+    expect(evs(s, "chat.connection-required")).toEqual([]);
+  });
+
+  it("drops an earlier account's status for both typed CTA and watchdog reads", async () => {
+    let reply!: (status: "disconnected") => void;
+    const lookup = vi.fn(() => new Promise<"disconnected">(resolve => { reply = resolve; }));
+    const generate = vi.fn(async () => "unexpected stale generation");
+    const s = await setup({ env: env(), composioStatus: lookup, agent: () => generate });
+    await s.ok("chat.send", { text: "Check my Gmail" });
+    await until(() => lookup.mock.calls.length === 1);
+    s.rpc.secrets.apply({ env: { AIMAGIC_TOKEN: "fixture-replacement" } });
+    reply("disconnected");
+    await until(() => evs(s, "chat.done").length === 1);
+    expect(evs(s, "chat.connection-required")).toEqual([]);
+    expect(generate).not.toHaveBeenCalled();
+    expect(evs(s, "chat.done")[0].outcome).toBe("cancelled");
+    const status = s.ok("composio.toolkit-status", { toolkit: "gmail" });
+    await until(() => lookup.mock.calls.length === 2);
+    s.rpc.secrets.apply({ env: { AIMAGIC_TOKEN: "fixture-replacement-again" } });
+    reply("disconnected");
+    await expect(status).resolves.toEqual({ status: "unknown" });
   });
 });
 
@@ -534,7 +808,7 @@ describe("settings & activity", () => {
     expect(r).toEqual({ models: ["m1", "m2"], liveModels: ["l1"], keyCount: 1, signedIn: true, email: "me@example.com" });
     expect(JSON.stringify(r)).not.toContain("test-aimagic-token");
     expect(settingsFromEnv({}).liveModels).toEqual(DEFAULT_LIVE_MODELS);
-    expect(DEFAULT_LIVE_MODELS).toEqual(liveOptionsFromEnv({}).models);
+    expect(DEFAULT_LIVE_MODELS).toEqual(["gemini-3.8-live", "gemini-3.8-live-extended-thinking"]);
   });
 
   it("summarizes tool args without bulk content or secrets; ring buffer caps at 200 and emits events", async () => {
@@ -577,5 +851,46 @@ describe("output redaction env", () => {
     expect(out).not.toContain("abcd efgh");
     expect(out).not.toContain("ghp_");
     expect(out).not.toContain("npmtoken");
+  });
+});
+
+it("registers versioned Office edits from nested folders as desktop artifacts", async () => {
+  const cwd = await tmp();
+  await mkdir(join(cwd, "revisions"));
+  const model = { generate: vi.fn(async (): Promise<Message> => { throw new Error("No provider should be called"); }) };
+  const registry = buildRegistry({
+    cwd, model, permissions: new Permissions(async () => "deny"), env: { COATCARD_RAG: "off" },
+  });
+  const call = async (name: string, args: unknown) => {
+    const tool = registry.get(name)!;
+    expect(tool).toBeDefined();
+    return tool.run(tool.schema.parse(args), { cwd });
+  };
+  await call("create_docx", { path: "revisions/report.docx", blocks: [{ type: "paragraph", text: "Original" }] });
+  await call("edit_docx", { path: "revisions/report.docx", out: "revisions/report.v2.docx", operations: [{ op: "append_paragraph", text: "Edited" }] });
+  expect(await listArtifacts(cwd)).toEqual(expect.arrayContaining([
+    expect.objectContaining({ path: "revisions/report.v2.docx", kind: "document" }),
+  ]));
+  expect(model.generate).not.toHaveBeenCalled();
+});
+
+describe("pending voice connection", () => {
+  it("does not acknowledge readiness twice and aborts when the user stops before handshake", async () => {
+    let signal: AbortSignal | undefined;
+    let resolveStart!: (session: { sendAudio: () => void; sendText: () => void; close: () => void }) => void;
+    const close = vi.fn();
+    const s = await setup({ disk: false, startVoice: (options) => {
+      signal = options.signal;
+      return new Promise(resolve => { resolveStart = resolve; });
+    } });
+    const first = s.call("voice.start");
+    await until(() => !!signal);
+    expect(await s.ok("voice.start")).toEqual({ ok: false, connecting: true });
+    expect(await s.ok("voice.audio", { pcmBase64: "AAA=" })).toEqual({ ok: false, code: "unavailable" });
+    expect(await s.ok("voice.stop")).toEqual({ ok: true });
+    expect(signal?.aborted).toBe(true);
+    resolveStart({ sendAudio: vi.fn(), sendText: vi.fn(), close });
+    expect((await first).result).toEqual({ ok: false, stopped: true });
+    expect(close).toHaveBeenCalledOnce();
   });
 });

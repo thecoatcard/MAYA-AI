@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { EmptyState, SUGGESTIONS } from "./components/EmptyState.js";
+import { EmptyState } from "./components/EmptyState.js";
 import { TodoPanel, todoSummary } from "./components/TodoPanel.js";
 import { toneOf } from "./components/ErrorCard.js";
 import { RISK_TONE } from "./components/PermissionCard.js";
@@ -14,17 +14,24 @@ import { MODES } from "./lib/modes.js";
 const css = (p: string) => readFileSync(join(__dirname, "styles", p), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
 
 describe("chat empty state", () => {
-  const html = renderToStaticMarkup(createElement(EmptyState, { onPick: () => {}, workspaceName: "demo", onManage: () => {} }));
+  const html = renderToStaticMarkup(createElement(EmptyState, { onPick: () => {}, hasDraft: false, workspaceName: "demo", onManage: () => {} }));
   it("is a heading, four suggestion rows and the workspace line, with no hero art", () => {
-    expect(SUGGESTIONS).toHaveLength(4);
+    expect(html).toContain("Draft only.");
+    expect(html).toContain("Turn notes into a checklist");
+    expect(html).toContain("Preview a file organization plan");
     expect(html).toContain("Start a conversation");
     expect((html.match(/class="suggest-row"/g) ?? []).length).toBe(4);
     expect(html).toContain("Working folder: demo");
     expect(html).not.toMatch(/<svg[^>]*hero/);
     expect(existsSync(join(__dirname, "components", "HeroWorkbench.tsx"))).toBe(false);
   });
+  it("disables all starters and explains why when a draft already exists", () => {
+    const h = renderToStaticMarkup(createElement(EmptyState, { onPick: () => {}, hasDraft: true }));
+    expect(h).toContain("Your current draft is kept.");
+    expect((h.match(/class="suggest-row" disabled=""/g) ?? []).length).toBe(4);
+  });
   it("shows the folder as none when no workspace is set and hides Manage without a handler", () => {
-    const h = renderToStaticMarkup(createElement(EmptyState, { onPick: () => {} }));
+    const h = renderToStaticMarkup(createElement(EmptyState, { onPick: () => {}, hasDraft: false }));
     expect(h).toContain("Working folder: none");
     expect(h).not.toContain("Manage");
   });
@@ -39,7 +46,10 @@ describe("progress row", () => {
     expect(todoSummary([]).allDone).toBe(false);
   });
   it("renders one line (no list) when the right panel owns the list, and nothing without todos", () => {
-    const one = renderToStaticMarkup(createElement(TodoPanel, { todos, inPanel: true }));
+    const one = renderToStaticMarkup(createElement(TodoPanel, { todos, inPanel: true, activity: "active" }));
+    const inactive = renderToStaticMarkup(createElement(TodoPanel, { todos, inPanel: true }));
+    expect(inactive).toContain("Not running");
+    expect(inactive).not.toContain("Write the fix");
     expect(one).toContain("1/3");
     expect(one).toContain("Write the fix");
     expect(one).not.toContain('class="todos"');

@@ -33,7 +33,7 @@ export function createIntents() {
     subscribe(fn: () => void) { listeners.add(fn); return () => { listeners.delete(fn); }; },
     selectTask(id: string) { patch({ task: { id, nonce: ++n }, selTask: id }); },
     setSelTask(id: string | null) { if (state.selTask !== id) patch({ selTask: id }); },
-    setSelArtifact(path: string | null) { if (state.selArtifact !== path) patch({ selArtifact: path }); },
+    setSelArtifact(path: string | null) { if (state.selArtifact !== path || state.artifact) patch({ selArtifact: path, artifact: null }); },
     selectArtifact(path: string, preview = true) { patch({ artifact: { path, preview, nonce: ++n }, selArtifact: path }); },
     selectMemory(id: string) { patch({ memory: { id, nonce: ++n } }); },
     setExtTab(tab: ExtTab) { patch({ extTab: { tab, nonce: ++n } }); },

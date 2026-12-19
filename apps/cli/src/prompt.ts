@@ -66,15 +66,16 @@ export class LineReader {
   /** Drop typed-ahead input (interactive only: it must not answer a permission prompt). */
   discard() { this.lines.length = 0; }
   read(prompt: string, signal?: AbortSignal): Promise<string | null> {
+    if (signal?.aborted) return Promise.resolve(null);
     if (this.lines.length) return Promise.resolve(this.lines.shift()!);
-    if (this.closed || signal?.aborted) return Promise.resolve(null);
-    this.rl.setPrompt(prompt);
-    this.rl.prompt();
+    if (this.closed) return Promise.resolve(null);
     return new Promise((res) => {
       const done = (l: string | null) => { signal?.removeEventListener("abort", onAbort); res(l); };
       const onAbort = () => { const i = this.waiters.indexOf(done); if (i >= 0) this.waiters.splice(i, 1); done(null); };
       this.waiters.push(done);
       signal?.addEventListener("abort", onAbort, { once: true });
+      this.rl.setPrompt(prompt);
+      this.rl.prompt();
     });
   }
 }

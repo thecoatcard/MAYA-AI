@@ -7,6 +7,14 @@ import { SpinnerIcon } from "./Icons.js";
 export function JobRow({ job, onKill, onRefresh, defaultOpen = false }: { job: Job; onKill: (id: string) => Promise<void>; onRefresh: (id: string) => Promise<void>; defaultOpen?: boolean }) {
   const [open, setOpen] = useState(defaultOpen);
   const [stopping, setStopping] = useState(false);
+  const [stopError, setStopError] = useState(false);
+  const stop = async () => {
+    if (stopping) return;
+    setStopping(true); setStopError(false);
+    try { await onKill(job.id); }
+    catch { setStopError(true); }
+    finally { setStopping(false); }
+  };
   const running = job.status === "running";
   useEffect(() => {
     if (!open) return;
@@ -28,8 +36,9 @@ export function JobRow({ job, onKill, onRefresh, defaultOpen = false }: { job: J
       </div>
       <div className="job-actions">
         <button type="button" className="linkish" aria-expanded={open} onClick={() => setOpen((o) => !o)}>{open ? "Hide output" : "Show output"}</button>
-        {running && <button type="button" className="btn small" disabled={stopping} aria-label={`Stop ${job.command}`} onClick={() => { setStopping(true); void onKill(job.id).catch(() => {}).finally(() => setStopping(false)); }}>{stopping ? "Stopping…" : "Stop"}</button>}
+        {running && <button type="button" className="btn small" disabled={stopping} aria-label={`Stop ${job.command}`} onClick={() => void stop()}>{stopping ? "Stopping…" : "Stop"}</button>}
       </div>
+      {running && stopError && <p className="inline-err" role="alert">Could not confirm that this job stopped. Check its status before trying again.</p>}
       {open && <pre className="term-body mono job-tail" tabIndex={0} role="log" aria-label={`Output of ${job.command}`}>{job.tail?.trim() ? job.tail : "No output yet."}</pre>}
     </li>
   );

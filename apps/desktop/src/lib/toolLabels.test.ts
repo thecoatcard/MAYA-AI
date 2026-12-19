@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { prettify, toolIconKey, toolLabel } from "./toolLabels.js";
+import { prettify, toolIconKey, toolLabel, toolStepLabel } from "./toolLabels.js";
 
 describe("toolLabel", () => {
   it("maps known tools", () => {
@@ -28,4 +28,10 @@ describe("toolLabel", () => {
     expect(toolIconKey("gmail_read")).toBe("mail");
     expect(toolIconKey("zzz")).toBe("tool");
   });
+});
+
+it("labels announced tool steps without claiming the effect started", () => {
+  expect(toolStepLabel("bash")).toBe("Command step");
+  expect(toolStepLabel("gmail_send")).toBe("Email send step");
+  expect(toolStepLabel("edit_file")).toBe("Edit file step");
 });

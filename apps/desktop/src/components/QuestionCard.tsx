@@ -14,11 +14,12 @@ interface Props {
   onAnswer: (id: string, answer: QAnswer) => void;
 }
 
-const typingElsewhere = (card: HTMLElement | null) => {
-  const a = document.activeElement as HTMLElement | null;
-  if (!a || a === document.body || card?.contains(a)) return false;
-  return a.tagName === "TEXTAREA" || a.tagName === "INPUT" || a.isContentEditable;
-};
+export function questionAttentionElsewhere(card: HTMLElement | null) {
+  const a = document.activeElement;
+  if (a && a !== document.body && !card?.contains(a)) return true;
+  const thread = card?.closest(".thread");
+  return !!thread && thread.scrollHeight - thread.scrollTop - thread.clientHeight > 48;
+}
 
 /** Read-only summary once a question is resolved. Stays in the thread as history. */
 function QuestionSummary({ entry }: { entry: QEntry }) {
@@ -61,16 +62,16 @@ function PendingCard({ entry, more, onAnswer }: Required<Pick<Props, "more">> & 
   const showText = req.allowFreeText && (!hasOpts || draft.other);
   const textLabel = req.placeholder ?? (hasOpts ? "Or type your own answer…" : "Type your answer…");
 
-  const focusIn = () => {
+  const focusIn = (explicit = false) => {
     const el = root.current; if (!el) return;
-    const target = el.querySelector<HTMLElement>("textarea, .q-opt[aria-checked='true'], .q-opt") ?? el;
-    target.focus();
+    const target = el.querySelector<HTMLElement>("textarea, .q-opt[tabindex='0'], .q-opt") ?? el;
+    target.focus({ preventScroll: !explicit });
+    if (explicit) el.scrollIntoView?.({ block: "nearest" });
   };
 
   useEffect(() => {
-    if (typingElsewhere(root.current)) setAttention(true); else focusIn();
+    if (questionAttentionElsewhere(root.current)) setAttention(true); else focusIn();
     setAnnounce(`The assistant needs your input: ${req.question}`); // set after mount so the polite live region fires once
-    root.current?.scrollIntoView?.({ block: "nearest" });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -111,17 +112,27 @@ function PendingCard({ entry, more, onAnswer }: Required<Pick<Props, "more">> & 
       else if (n === req.options.length && hasOpts && req.allowFreeText) { e.preventDefault(); toggleOther(); }
       return;
     }
-    if ((e.key === "ArrowDown" || e.key === "ArrowUp") && t.classList.contains("q-opt")) {
-      const all = Array.from(root.current?.querySelectorAll<HTMLElement>(".q-opt") ?? []);
+    const forward = e.key === "ArrowDown" || e.key === "ArrowRight";
+    const backward = e.key === "ArrowUp" || e.key === "ArrowLeft";
+    if (!sending && (forward || backward) && t.classList.contains("q-opt")) {
+      const all = Array.from(root.current?.querySelectorAll<HTMLElement>(".q-opt:not(:disabled)") ?? []);
       const i = all.indexOf(t);
-      const next = all[(i + (e.key === "ArrowDown" ? 1 : all.length - 1)) % all.length];
-      if (next) { e.preventDefault(); next.focus(); }
+      if (i < 0) return;
+      const next = (i + (forward ? 1 : all.length - 1)) % all.length;
+      if (!req.multiSelect) {
+        const option = req.options[next];
+        setDraft((d) => ({ ...d, picked: option ? [optionKey(option)] : [], other: !option }));
+      }
+      // Moving through choices never submits an immediate one before explicit activation.
+      e.preventDefault();
+      all[next]?.focus();
     }
   };
 
   const role = req.multiSelect ? "checkbox" : "radio";
   const isOn = (k: string) => draft.picked.includes(k);
   const ready = canSubmit(req, draft);
+  const tabKey = draft.other ? null : (draft.picked[0] ?? (req.options[0] ? optionKey(req.options[0]) : null));
 
   return (
     <section ref={root} tabIndex={-1} className={`int qcard${attention ? " attention" : ""}${sending ? " sending" : ""}`} role="group"
@@ -132,7 +143,7 @@ function PendingCard({ entry, more, onAnswer }: Required<Pick<Props, "more">> & 
         <span className="int-title">Needs your input</span>
         {req.header && <Tag>{req.header}</Tag>}
         {more > 0 && <span className="q-more" title="Questions waiting behind this one">+{more} more</span>}
-        {attention && <Button variant="primary" size="sm" className="q-answer-btn" onClick={() => { setAttention(false); focusIn(); }}>Answer</Button>}
+        {attention && <Button variant="primary" size="sm" className="q-answer-btn" onClick={() => { setAttention(false); focusIn(true); }}>Answer</Button>}
       </header>
       <p id={titleId} className="q-text">{req.question}</p>
 
@@ -142,7 +153,7 @@ function PendingCard({ entry, more, onAnswer }: Required<Pick<Props, "more">> & 
             const k = optionKey(o);
             return (
               <button key={k + i} type="button" role={role} aria-checked={isOn(k)} className={`q-opt${isOn(k) ? " on" : ""}`}
-                disabled={sending} onClick={() => pick(k)}>
+                tabIndex={req.multiSelect || k === tabKey ? 0 : -1} disabled={sending} onClick={() => pick(k)}>
                 <span className={`q-mark ${req.multiSelect ? "box" : "dot"}`} aria-hidden="true">{isOn(k) && req.multiSelect ? <CheckIcon size={12} /> : null}</span>
                 <span className="q-opt-body">
                   <span className="q-opt-label">{o.label}</span>
@@ -153,7 +164,7 @@ function PendingCard({ entry, more, onAnswer }: Required<Pick<Props, "more">> & 
             );
           })}
           {req.allowFreeText && (
-            <button type="button" role={role} aria-checked={draft.other} className={`q-opt other${draft.other ? " on" : ""}`} disabled={sending} onClick={toggleOther}>
+            <button type="button" role={role} aria-checked={draft.other} className={`q-opt other${draft.other ? " on" : ""}`} tabIndex={req.multiSelect || draft.other ? 0 : -1} disabled={sending} onClick={toggleOther}>
               <span className={`q-mark ${req.multiSelect ? "box" : "dot"}`} aria-hidden="true">{draft.other && req.multiSelect ? <CheckIcon size={12} /> : null}</span>
               <span className="q-opt-body"><span className="q-opt-label">Other{"…"}</span></span>
               {req.options.length < 9 && <kbd className="q-key" aria-hidden="true">{req.options.length + 1}</kbd>}

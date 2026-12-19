@@ -33,7 +33,7 @@ async function once(prompt: string): Promise<Run> {
   const agent = new Agent({
     model, tools: tools(), permissions: new Permissions(async () => "deny"), system, ctx: { cwd: process.cwd() }, maxSteps: 6,
     onDelta: (d) => { if (d.type === "text" && !firstText) firstText = Date.now() - t0; },
-    onUsage: (u, i) => usages.push({ out: (u.outputTokens ?? 0) + (u.thoughtTokens ?? 0), ms: i.ms, ttft: i.ttftMs ?? i.ms, cached: u.cachedTokens ?? 0, input: u.inputTokens ?? 0 }),
+    onUsage: (u, i) => { if (!i.interrupted) usages.push({ out: (u.outputTokens ?? 0) + (u.thoughtTokens ?? 0), ms: i.ms, ttft: i.ttftMs ?? i.ms, cached: u.cachedTokens ?? 0, input: u.inputTokens ?? 0 }); },
     ...(baseline ? { maxParallelTools: 1, autoThinking: false, fastPath: false, maxToolOutputChars: 0 } : {}),
   });
   await agent.send(prompt);

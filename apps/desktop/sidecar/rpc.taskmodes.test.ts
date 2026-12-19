@@ -43,7 +43,7 @@ function setup(o: { cwd?: string; calls?: Record<string, { name: string; args: a
       const key = h.taskId;
       return new Agent({
         model: script(o.calls?.[key] ?? o.calls?.["*"] ?? [], o.gates?.[key] ?? o.gates?.["*"]), tools: new ToolRegistry([writeTool(h.cwd), makeExitPlanModeTool({ modes: h.modes })]), permissions, system: "", compaction: false,
-        ctx: { cwd: h.cwd, reviewPlan: h.reviewPlan }, checkpoints: h.checkpoints, onToolEnd: h.onToolEnd, onToolStart: h.onToolStart, onTool: h.onTool,
+        ctx: { cwd: h.cwd, reviewPlan: h.reviewPlan }, onToolEnd: h.onToolEnd, onToolStart: h.onToolStart, onTool: h.onTool,
       });
     },
     startVoice: async () => ({ sendAudio() {}, sendText() {}, close: vi.fn() }),
@@ -159,15 +159,20 @@ describe("per-task permission mode", () => {
     const id = (await s.ok("tasks.create", { prompt: "p", mode: "plan" })).id;
     await s.ok("tasks.start", { id });
     await until(() => s.of("plan.request").length === 1);
-    expect(s.of("plan.request")[0]).toMatchObject({ taskId: id });
+    expect(s.of("plan.request")[0]).toMatchObject({ taskId: id, requestedAt: expect.any(String) });
+    await s.ok("mode.set", { mode: "plan" });
+    await s.ok("mode.set", { mode: "manual" });
+    expect(s.of("plan.resolved")).toEqual([]); // changing chat mode must not cancel the task's review
     await s.ok("tasks.setMode", { id, mode: "manual" });
     expect(s.of("plan.cancel").map((e) => e.id)).toContain(s.of("plan.request")[0].id);
+    expect(s.of("plan.resolved")[0]).toMatchObject({ id: s.of("plan.request")[0].id, taskId: id, decision: "cancelled", resolvedAt: expect.any(String) });
     // approval path: a second plan task approved as auto-edit records the new mode on the task
     const id2 = (await s.ok("tasks.create", { prompt: "p2", mode: "plan" })).id;
     await s.ok("tasks.start", { id: id2 });
     await until(() => s.of("plan.request").length === 2);
     await s.ok("plan.reply", { id: s.of("plan.request")[1].id, decision: "approve-auto-edit" });
     await until(async () => (await s.ok("tasks.get", { id: id2 })).mode === "auto-edit");
+    expect(s.of("plan.resolved")[1]).toMatchObject({ taskId: id2, decision: "approve-auto-edit", resolvedAt: expect.any(String) });
     expect(s.modes.get()).toBe("manual"); // global untouched
   });
 });

@@ -117,6 +117,22 @@ export function isDdgBlocked(html: string): boolean {
   return /anomaly-modal|anomaly\.js|unfortunately,? bots use duckduckgo|challenge-form|g-recaptcha|confirm this search was made by a human/i.test(html);
 }
 
+/** Canonical key for deduplication only; the returned result keeps its original URL. */
+export function resultUrlKey(raw: string): string {
+  try {
+    const u = new URL(raw);
+    for (const name of [...u.searchParams.keys()]) {
+      if (/^(?:utm_[a-z0-9_]+|fbclid|gclid|msclkid)$/i.test(name)) u.searchParams.delete(name);
+    }
+    // Keep path case, meaningful query values/order, port, and fragment-based routes.
+    // Search providers may repeat a directory-style path with one terminal
+    // slash. Canonicalize the result key only; keep the returned URL exact.
+    const path = u.pathname.replace(/([^/])\/$/, "$1").replace(/^\/$/, "");
+    const route = /^#(?:!|\/)/.test(u.hash) ? u.hash : "";
+    return `${u.hostname.replace(/^www\./i, "")}${u.port ? `:${u.port}` : ""}${path}${u.search}${route}`;
+  } catch { return raw; }
+}
+
 /** Parse the html.duckduckgo.com result page. Ads are dropped, redirect URLs decoded, duplicates removed. */
 export function parseDdgHtml(html: string, max = 50): RawResult[] {
   const out: RawResult[] = [];
@@ -126,7 +142,7 @@ export function parseDdgHtml(html: string, max = 50): RawResult[] {
   const flush = () => {
     if (cur && !cur.ad && cur.href && cur.title) {
       const url = decodeDdgUrl(cur.href);
-      const key = url ? url.replace(/^https?:\/\/(www\.)?/, "").replace(/[#/]+$/, "") : "";
+      const key = url ? resultUrlKey(url) : "";
       if (url && !seen.has(key)) { seen.add(key); out.push({ title: clean(cur.title), url, snippet: clean(cur.snippet) }); }
     }
     cur = undefined;

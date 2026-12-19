@@ -224,16 +224,14 @@ async function previewOf(cfg: Partial<GmailConfig> | undefined, a: Compose, cwd:
   }
 }
 
-const STYLE_FLOW = [
-  'REQUIRED FLOW: (1) If the user has not already said how the email should look, FIRST call ask_user with header "Email style" and options ["Professional (Recommended)" = clean formal business email, "Custom page" = richly designed HTML email with hero, sections, buttons, cards and colours, "Plain text"]; in the SAME ask_user call batch any missing recipient/subject/key details when possible. (2) Compose accordingly. (3) Call gmail_preview with the exact same arguments so the user sees the rendered email. (4) Only then call gmail_send (the user approves it with the preview in front of them).',
-  "Map the answer to format: Professional -> 'professional' (Markdown body, optional signature/senderName/preheader), Custom page -> 'custom' (blocks: start with a hero, use headings/paragraphs/cards/buttons, end with a footer; pick a theme), Plain text -> 'plain'. Write the real content yourself: never leave placeholders. Images must be https URLs or local files via imagePath/inlineImages.",
-].join(" ");
+const STYLE_PROMPT = 'If style is unspecified, call ask_user (header "Email style", options: "Professional (Recommended)", "Custom page", "Plain text") plus any missing details.';
 
 export function gmailTools(cfg?: Partial<GmailConfig>): Tool[] {
   const search: Tool = {
     name: "gmail_search",
-    description: "Search Gmail with native Gmail syntax (e.g. 'from:bob newer_than:7d has:attachment is:unread', 'label:work', quoted phrases). Returns newest first as JSON: uid, from, subject, date, snippet. Page back with offset (number of newest hits to skip). Omit query to list the latest mail. Use the uid with gmail_read.",
+    description: "Search Gmail with native Gmail syntax (e.g. 'from:bob newer_than:7d has:attachment is:unread', 'label:work', quoted phrases). Returns newest first as JSON: uid, from, subject, date, snippet, mailbox, and a scoped message selector. Page back with offset (number of newest hits to skip). Omit query to list the latest mail. Pass the message selector unchanged to gmail_read.",
     risk: "read",
+    untrusted: true,
     schema: z.object({
       query: z.string().optional(), mailbox: z.string().default("INBOX"),
       limit: z.number().int().min(1).max(50).default(10), unseenOnly: z.boolean().optional(),
@@ -241,6 +239,9 @@ export function gmailTools(cfg?: Partial<GmailConfig>): Tool[] {
     }),
     async run(a) {
       return withImap(cfg, (client) => withMailbox(client, a.mailbox ?? "INBOX", async () => {
+        const selected = client.mailbox;
+        const mailbox = (selected && selected.path) || a.mailbox || "INBOX";
+        const uidValidity = selected && selected.uidValidity != null ? String(selected.uidValidity) : undefined;
         const q: any = {};
         if (a.query?.trim()) q.gmraw = a.query.trim();
         if (a.unseenOnly) q.seen = false;
@@ -250,17 +251,32 @@ export function gmailTools(cfg?: Partial<GmailConfig>): Tool[] {
         const sorted = [...found].sort((x, y) => y - x);
         const uids = sorted.slice(off, off + lim);
         const out: any[] = [];
+        let partialFetch = false;
         if (uids.length) {
-          for await (const m of client.fetch(uids, { uid: true, envelope: true, source: { start: 0, maxLength: 6000 } } as any, { uid: true })) {
-            const snippet = m.source ? (await parse(m.source)).text.replace(/\s+/g, " ").slice(0, 160) : "";
-            out.push({
-              uid: m.uid, from: (m.envelope?.from ?? []).map((f: any) => f.address ? `${f.name ?? ""} <${f.address}>`.trim() : "").join(", "),
-              subject: m.envelope?.subject ?? "", date: m.envelope?.date ? new Date(m.envelope.date).toISOString() : "", snippet,
-            });
+          try {
+            for await (const m of client.fetch(uids, { uid: true, envelope: true, source: { start: 0, maxLength: 6000 } } as any, { uid: true })) {
+              let snippet = "";
+              let snippetStatus: "source_unavailable" | "parse_failed" | undefined;
+              if (!m.source) snippetStatus = "source_unavailable";
+              else {
+                try { snippet = (await parse(m.source)).text.replace(/\s+/g, " ").slice(0, 160); }
+                catch { snippetStatus = "parse_failed"; }
+              }
+              const date = m.envelope?.date ? new Date(m.envelope.date) : null;
+              out.push({
+                uid: m.uid, mailbox, message: { uid: m.uid, mailbox, ...(uidValidity ? { uidValidity } : {}) }, from: (m.envelope?.from ?? []).map((f: any) => f.address ? `${f.name ?? ""} <${f.address}>`.trim() : "").join(", "),
+                subject: m.envelope?.subject ?? "", date: date && Number.isFinite(date.getTime()) ? date.toISOString() : "", snippet,
+                ...(snippetStatus ? { snippetStatus } : {}),
+              });
+            }
+          } catch (error) {
+            if (!out.length) throw error;
+            partialFetch = true;
           }
         }
         out.sort((x, y) => y.uid - x.uid);
-        const note = `${found.length} match(es); showing ${out.length} from offset ${off}${off + lim < found.length ? `; next offset ${off + lim}` : ""}`;
+        const missing = out.filter((row) => row.snippetStatus).length;
+        const note = `${found.length} match(es); showing ${out.length} from offset ${off}${off + lim < found.length ? `; next offset ${off + lim}` : ""}${missing ? `; ${missing} snippet(s) unavailable (message metadata retained)` : ""}${partialFetch ? `; partial page, ${uids.length - out.length} requested message(s) could not be loaded. To recheck this page use offset ${off}` : ""}`;
         return wrap(`${note}\n${JSON.stringify(out, null, 2)}`);
       }));
     },
@@ -268,13 +284,29 @@ export function gmailTools(cfg?: Partial<GmailConfig>): Tool[] {
 
   const read: Tool = {
     name: "gmail_read",
-    description: "Read one email by uid (from gmail_search): headers and plain-text body (truncated at 20k chars; message source capped at 2 MB). Attachments are listed by name/size, never downloaded.",
+    description: "Read one email using the scoped message selector from gmail_search, or a legacy numeric uid plus mailbox (default INBOX): headers and plain-text body (truncated at 20k chars; message source capped at 2 MB). Attachments are listed by name/size, never downloaded.",
     risk: "read",
-    schema: z.object({ uid: z.number().int(), mailbox: z.string().default("INBOX") }),
+    untrusted: true,
+    schema: z.object({
+      uid: z.number().int().optional(),
+      mailbox: z.string().min(1).optional(),
+      message: z.object({ uid: z.number().int().positive(), mailbox: z.string().min(1), uidValidity: z.string().regex(/^\d+$/).optional() }).strict().optional(),
+    }).strict(),
     async run(a) {
-      return withImap(cfg, (client) => withMailbox(client, a.mailbox ?? "INBOX", async () => {
-        const m: any = await client.fetchOne(String(a.uid), { uid: true, bodyStructure: true, source: { start: 0, maxLength: MAX_SOURCE } } as any, { uid: true });
-        if (!m || !m.source) throw new Error(`No message with uid ${a.uid} in ${a.mailbox}`);
+      const scoped = a.message;
+      if (scoped && (a.uid !== undefined || a.mailbox !== undefined)) throw new Error("Pass the scoped message or the legacy UID and mailbox, not both.");
+      const uid = scoped?.uid ?? a.uid;
+      const mailbox = scoped ? scoped.mailbox : (a.mailbox ?? "INBOX");
+      if (!Number.isSafeInteger(uid) || uid <= 0 || typeof mailbox !== "string" || !mailbox.trim()) {
+        throw new Error("Pass the message selector from gmail_search, or a valid legacy UID.");
+      }
+      return withImap(cfg, (client) => withMailbox(client, mailbox, async () => {
+        const selected = client.mailbox;
+        if (scoped?.uidValidity && (!selected || String(selected.uidValidity) !== scoped.uidValidity)) {
+          throw new Error("The mailbox has changed. Search it again before reading this message.");
+        }
+        const m: any = await client.fetchOne(String(uid), { uid: true, bodyStructure: true, source: { start: 0, maxLength: MAX_SOURCE } } as any, { uid: true });
+        if (!m || !m.source) throw new Error(`No message with uid ${uid} in ${mailbox}`);
         const capped = (m.source as Buffer).length >= MAX_SOURCE;
         const parsed = await parse(m.source);
         const { headers, text } = parsed;
@@ -291,7 +323,7 @@ export function gmailTools(cfg?: Partial<GmailConfig>): Tool[] {
 
   const draft: Tool = {
     name: "gmail_draft",
-    description: "Save a draft in the account's Drafts folder (discovered automatically; does not send). Supports cc, attachments (paths inside the working dir, 20 MB total) and replyToUid for threaded replies. Styles via format: plain (default), professional (formal HTML from a Markdown body), custom (designed HTML page from blocks/html). " + STYLE_FLOW,
+    description: `Save a draft in Drafts (does not send). Supports cc, attachments (inside cwd, 20 MB max), replyToUid, and format: plain | professional | custom. ${STYLE_PROMPT} Optionally call gmail_preview to inspect before saving.`,
     risk: "write",
     schema: composeArgs,
     editable: [...EDITABLE],
@@ -309,7 +341,7 @@ export function gmailTools(cfg?: Partial<GmailConfig>): Tool[] {
 
   const send: Tool = {
     name: "gmail_send",
-    description: "Send an email via Gmail SMTP. Leaves the machine and cannot be undone. to/cc accept comma-separated addresses. To reply in an existing thread pass replyToUid (and replyToMailbox if not INBOX). Attachments: paths inside the working dir, 20 MB total. Prefer gmail_draft unless the user explicitly asked to send. Styles via format: plain (default, text only), professional (clean formal HTML email rendered from a Markdown body; optional signature, senderName, preheader, theme/accent), custom (designed HTML page: blocks and/or a sanitised html fragment, theme indigo|emerald|slate|sunset). Renders in Gmail, Outlook and Apple Mail with a plain-text alternative. " + STYLE_FLOW,
+    description: `Send an email via Gmail SMTP (cannot be undone; prefer gmail_draft unless the user explicitly asked to send). Supports cc, attachments (inside cwd, 20 MB max), replyToUid, and format: plain | professional | custom. ${STYLE_PROMPT} Call gmail_preview with the same args before sending.`,
     risk: "external",
     schema: composeArgs,
     editable: [...EDITABLE],
@@ -328,7 +360,7 @@ export function gmailTools(cfg?: Partial<GmailConfig>): Tool[] {
 
   const previewTool: Tool = {
     name: "gmail_preview",
-    description: "Render EXACTLY what gmail_send/gmail_draft would produce (same arguments, same renderer) WITHOUT sending or saving anything. The user sees the rendered email (HTML preview where the app supports it); you get the headers and the plain-text version back. Call it after the user chose the style and before gmail_send; fix any warnings and re-run if the user wants changes. Accepts the same arguments as gmail_send. " + STYLE_FLOW,
+    description: `Render an email preview without sending or saving (same args and renderer as gmail_send/gmail_draft). ${STYLE_PROMPT} Call gmail_preview before gmail_send; fix any warnings and re-preview if changes are needed.`,
     risk: "read",
     schema: composeArgs,
     async run(a, ctx) {

@@ -64,13 +64,15 @@ describe("agent history integrity", () => {
 
   it("empty replies are retried once, never stored; persistent emptiness is an error naming the finish reason", async () => {
     let n = 0;
-    const flaky: ModelProvider = { generate: async () => (n++ === 0 ? { role: "model", parts: [], finishReason: "SAFETY" } : txt("model", "fine")) };
+    const flaky: ModelProvider = { generate: async () => (n++ === 0 ? { role: "model", parts: [], finishReason: "STOP" } : txt("model", "fine")) };
     const a = mk(flaky);
     expect(await a.send("x")).toBe("fine");
     expect(a.history.every((m) => m.parts.length > 0)).toBe(true);
-    const b = mk({ generate: async () => ({ role: "model", parts: [], finishReason: "SAFETY" }) });
-    await expect(b.send("x")).rejects.toThrow(/empty reply \(SAFETY\)/);
+    const b = mk({ generate: async () => ({ role: "model", parts: [], finishReason: "STOP" }) });
+    await expect(b.send("x")).rejects.toThrow(/empty reply \(STOP\)/);
     expect(b.history.every((m) => m.parts.length > 0)).toBe(true);
+    const blocked = mk({ generate: async () => ({ role: "model", parts: [], finishReason: "SAFETY" }) });
+    await expect(blocked.send("x")).rejects.toMatchObject({ code: "MODEL_FINISH_REJECTED" });
   });
 
   it("flags truncated replies", async () => {

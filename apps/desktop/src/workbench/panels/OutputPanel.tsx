@@ -5,6 +5,8 @@ import { StepRow } from "../../components/StepRow.js";
 import { TrashIcon } from "../../components/Icons.js";
 import { useApp } from "../appContext.js";
 
+import { BottomEmpty } from "./BottomEmpty.js";
+
 /** A compact log of every step the assistant took, across chat turns and tasks. Filter by turn or task. */
 export function OutputPanel() {
   const log = useFeed((s) => s.log);
@@ -34,18 +36,18 @@ export function OutputPanel() {
           </select>
         </label>
         <span className="grow" />
-        <span className="pn-place">{entries.length} step{entries.length === 1 ? "" : "s"}</span>
+        <span className="bottom-badge">{entries.length} step{entries.length === 1 ? "" : "s"}</span>
         <button type="button" className="icon-btn small" aria-label="Clear the step log" title="Clear" disabled={!log.entries.length} onClick={() => feed.clearLog()}><TrashIcon size={14} /></button>
       </div>
       <div className="pn-scroll">
         {groups.length === 0
-          ? <p className="pn-empty">No steps yet. Tool calls from chat and tasks are listed here as they happen.</p>
+          ? <BottomEmpty title={log.entries.length ? "No matching steps" : "No steps yet"} description={log.entries.length ? "Choose a different filter to see more steps." : "Tool calls from chat and tasks appear here as they happen."} />
           : groups.map((g) => {
             const o = owners.find((x) => x.id === g.owner && x.source === g.source);
             return (
               <section key={g.key} className="ol-group" aria-label={o ? label(o, 0) : g.owner}>
                 <h4 className="ol-head">{o ? label(o, 0) : g.owner}{o?.failed ? <span className="ol-fail"> · {o.failed} failed</span> : null}</h4>
-                <ul className="steps ol-steps">{g.items.map((e) => <StepRow key={e.key} step={e.step} compact />)}</ul>
+                <ul className="steps ol-steps">{g.items.map((e) => <StepRow key={e.key} step={e.step} turnId={e.source === "chat" ? e.owner : undefined} compact />)}</ul>
               </section>
             );
           })}

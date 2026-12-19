@@ -4,12 +4,28 @@ import { EMPTY_TASKS, MAX_OUTPUT, canCancel, canStart, clipOutput, elapsedMs, fr
 const t = (o: any = {}) => ({ id: "a", title: "A", status: "running", createdAt: 1, startedAt: 10, todos: [], ...o });
 const withTask = (o: any = {}): TasksState => reduceTasks(EMPTY_TASKS, { type: "list", tasks: [t(o)] });
 
+it("marks an unavailable Tasks snapshot separately from an actual empty list", () => {
+  const failed = reduceTasks(EMPTY_TASKS, { type: "list", tasks: null });
+  expect(failed).toMatchObject({ loaded: true, available: true, listFailed: true, tasks: [] });
+  expect(reduceTasks(failed, { type: "list", tasks: [] })).toMatchObject({ loaded: true, available: true, listFailed: false, tasks: [] });
+  expect(reduceTasks(withTask(), { type: "list", tasks: null }).tasks).toHaveLength(1);
+});
+
 describe("normalize", () => {
   it("rejects payloads without an id and fills defaults", () => {
     expect(normalizeTask({ title: "x" })).toBeNull();
     const n = normalizeTask({ id: "z", status: "weird" })!;
     expect(n.status).toBe("queued");
     expect(n.todos).toEqual([]);
+  });
+  it("keeps task remediation and an opaque support ID, not old task diagnostic text", () => {
+    const error = { kind: "models_quota", title: "Daily quota reached", message: "Daily limit used.",
+      hint: "Try later.", retryable: true, retryAfterMs: 240_000, requestId: "support-fixture-123", detail: "old fixture trace" };
+    expect(normalizeTask(t({ status: "failed", error }))?.error).toEqual({
+      kind: "models_quota", title: error.title, message: error.message, hint: error.hint, retryable: true,
+      retryAfterMs: 240_000, requestId: error.requestId,
+    });
+    expect(normalizeTask(t({ status: "running", error }))?.error).toBeUndefined();
   });
   it("waitingForUser follows the waiting-input status", () => {
     expect(normalizeTask({ id: "z", status: "waiting-input" })!.waitingForUser).toBe(true);
@@ -22,6 +38,17 @@ describe("normalize", () => {
 });
 
 describe("reduceTasks", () => {
+  it("applies authoritative task output reset and cannot reintroduce stale snapshot or duplicate replacement", () => {
+    let s = withTask();
+    s = reduceTasks(s, { type: "output", taskId: "a", text: "discarded", revision: 1 });
+    s = reduceTasks(s, { type: "output", taskId: "a", text: "", replace: true, revision: 2 });
+    s = reduceTasks(s, { type: "detail", id: "a", task: t({ output: "discarded", outputRevision: 1 }) });
+    expect(s.detail.a.output).toBe("");
+    const text = { type: "output" as const, taskId: "a", text: "replacement", revision: 3 };
+    s = reduceTasks(s, text);
+    s = reduceTasks(s, text);
+    expect(s.detail.a.output).toBe("replacement");
+  });
   it("list marks loaded; non-array only marks loaded", () => {
     expect(reduceTasks(EMPTY_TASKS, { type: "list", tasks: null }).loaded).toBe(true);
     expect(withTask().tasks).toHaveLength(1);

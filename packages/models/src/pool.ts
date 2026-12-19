@@ -1,6 +1,7 @@
-import { redactError, registerSecret, type GenerateRequest, type Message, type ModelProvider, type StreamDelta } from "@coatcard/core";
-import { aimagicModel, DEFAULT_AIMAGIC_BASE_URL, normalizeBaseUrl } from "./aimagic.js";
-import { gemini } from "./gemini.js";
+import { createHash } from "node:crypto";
+import { rankModel, supportsFunctions } from "./capabilities.js";
+import { assertProviderCalls, isMalformedFunctionCall, isMalformedResponse, redactError, registerSecret, supportRequestId, type GenerateRequest, type Message, type ModelProvider, type StreamDelta } from "@coatcard/core";
+import { AiMagicError, aimagicModel, gatewayFetch, isAiMagicInputRejection, normalizeBaseUrl, receivedAiMagicModel } from "./aimagic.js";
 
 export interface Slot {
   /** Display id, e.g. "gemini-2.5-pro#2" (never contains the key). */
@@ -17,8 +18,9 @@ export type Kind = "quota" | "transient" | "auth" | "model" | "fatal";
 export function classify(e: unknown): Kind {
   const s = (e as any)?.status ?? (e as any)?.code;
   const msg = String((e as any)?.message ?? e);
+  if (s === 401 || s === 403) return "auth";
   if (s === 429 || /RESOURCE_EXHAUSTED|quota|rate limit/i.test(msg)) return "quota";
-  if (s === 401 || s === 403 || /API key (not valid|expired)|PERMISSION_DENIED|UNAUTHENTICATED/i.test(msg)) return "auth";
+  if (/API key (not valid|expired)|PERMISSION_DENIED|UNAUTHENTICATED/i.test(msg)) return "auth";
   if (s === 404 || s === 408 || (typeof s === "number" && s >= 500) || /UNAVAILABLE|overloaded|DEADLINE|ECONNRESET|ETIMEDOUT|fetch failed|network/i.test(msg)) {
     return s === 404 ? "model" : "transient";
   }
@@ -61,16 +63,19 @@ export class ModelsUnavailableError extends Error {
       models: number;
       /** ms until the earliest slot may work again; undefined when nothing will recover on its own (e.g. all keys rejected). */
       retryAfterMs?: number;
-      cause: UnavailableReason;
+      cause: UnavailableReason | "unknown";
     },
     /** Per-slot diagnostics for logs only. Never show to users. */
     public readonly detail = "",
+    public readonly requestId?: string,
   ) {
     const mins = summary.retryAfterMs === undefined ? undefined : Math.max(1, Math.ceil(summary.retryAfterMs / 60_000));
     super(
       summary.cause === "auth"
-        ? "The AI service rejected every API key. Check your Gemini keys."
-        : `All AI models are busy or out of quota right now.${mins === undefined ? "" : ` Try again in ~${mins} min.`}`,
+        ? "The AI service rejected your credentials. Reconnect your account and try again."
+        : summary.cause === "unknown"
+          ? `No AI model is ready right now.${mins === undefined ? "" : ` Try again in ~${mins} min.`}`
+          : `All AI models are busy or out of quota right now.${mins === undefined ? "" : ` Try again in ~${mins} min.`}`,
     );
   }
 }
@@ -122,17 +127,20 @@ const rotateGroups = (groups: Slot[][], turn: number) => groups.flatMap((g) => g
  * the signal is still abandoned (Promise.race) so a hung request can never block failover. `touch` re-arms the
  * deadline (streaming: silence timeout rather than total time).
  */
-async function guarded<T>(outer: AbortSignal | undefined, ms: number, fn: (signal: AbortSignal, touch: () => void) => Promise<T>): Promise<T> {
+async function guarded<T>(outer: AbortSignal | undefined, ms: number, fn: (signal: AbortSignal, touch: () => void) => Promise<T>, deadlineError?: Error): Promise<T> {
+  outer?.throwIfAborted();
   const ctrl = new AbortController();
   let rejectTimeout!: (e: unknown) => void;
   const onOuter = () => { ctrl.abort(outer!.reason); rejectTimeout(outer!.reason ?? new Error("Aborted")); };
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, rej) => (rejectTimeout = rej));
   timeout.catch(() => {});
+  let active = true;
   const arm = () => {
+    if (!active || ctrl.signal.aborted) return;
     clearTimeout(timer);
     timer = hasTimer(setTimeout(() => {
-      const e = Object.assign(new Error(`DEADLINE_EXCEEDED: no response within ${Math.round(ms / 1000)}s`), { status: 408 });
+      const e = deadlineError ?? Object.assign(new Error(`DEADLINE_EXCEEDED: no response within ${Math.round(ms / 1000)}s`), { status: 408 });
       ctrl.abort(e);
       rejectTimeout(e);
     }, ms));
@@ -145,6 +153,7 @@ async function guarded<T>(outer: AbortSignal | undefined, ms: number, fn: (signa
     work.catch(() => {}); // abandoned work must not become an unhandled rejection
     return await Promise.race([work, timeout]);
   } finally {
+    active = false;
     clearTimeout(timer);
     outer?.removeEventListener("abort", onOuter);
   }
@@ -188,20 +197,53 @@ interface Attempt {
   hedge: boolean;
   promise: Promise<{ ok: true; m: Message } | { ok: false; e: unknown }>;
 }
-type Call = (slot: Slot, request: GenerateRequest, touch: () => void, att: { delta(d: StreamDelta): void; chunk(): void }) => Promise<Message>;
+type Call = (slot: Slot, request: GenerateRequest, touch: () => void, att: { delta(d: StreamDelta): void }) => Promise<Message>;
 
-class MalformedFunctionCallError extends Error {
-  readonly code = "MALFORMED_FUNCTION_CALL";
-  constructor() { super("The model returned an invalid tool call (MALFORMED_FUNCTION_CALL)."); }
+const ACCOUNT_RETRY_MAX_MS = 24 * 60 * 60 * 1000;
+const accountGateMessages = {
+  DAILY_LIMIT_EXCEEDED: "You have used your daily AiMagic request quota.",
+  RATE_LIMIT_EXCEEDED: "Too many AiMagic requests in a short window.",
+  MAINTENANCE_MODE: "AiMagic is temporarily under maintenance.",
+  GENERATION_DISABLED: "AiMagic generation is temporarily disabled.",
+} as const;
+
+type AccountGateCode = keyof typeof accountGateMessages;
+function aiMagicAccountGate(e: unknown): { code: AccountGateCode; retryAfterMs?: number } | undefined {
+  if (!(e instanceof AiMagicError)) return;
+  const code = e.code;
+  const daily = e.status === 429 && code === "DAILY_LIMIT_EXCEEDED";
+  const rate = e.status === 429 && code === "RATE_LIMIT_EXCEEDED";
+  if (!daily && !rate && !(e.status === 503 && (code === "MAINTENANCE_MODE" || code === "GENERATION_DISABLED"))) return;
+  const delay = e.retryAfterMs;
+  return {
+    code: code as AccountGateCode,
+    retryAfterMs: typeof delay === "number" && Number.isFinite(delay) && delay > 0
+      ? Math.min(delay, ACCOUNT_RETRY_MAX_MS)
+      : daily ? DAILY_QUOTA_MS : rate ? COOLDOWN_MS.quota : undefined,
+  };
 }
 
-const TOOL_CALL_REPAIR = "The previous model attempt produced an invalid tool call. Continue from the existing conversation and tool results. If another tool is needed, send one function call using the exact declared name and arguments that match its schema. If no tool is needed, respond in plain text.";
-
 export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
+  return createFallbackPool(slots, o, false);
+}
+
+function createFallbackPool(slots: Slot[], o: PoolOptions, gatewayAccount: boolean): PoolProvider {
   const now = o.now ?? Date.now;
+  // Every slot in an AiMagic pool already uses the same configured token and origin.
+  // No global account key or raw identity is needed to retain a bounded cooldown.
+  let accountGate: { code: AccountGateCode; status: number; until: number } | undefined;
+  const checkAccountGate = () => {
+    if (!accountGate) return;
+    const remaining = accountGate.until - now();
+    if (remaining > 0) throw new AiMagicError(accountGateMessages[accountGate.code], {
+      code: accountGate.code, status: accountGate.status, retryAfterMs: remaining,
+    });
+    accountGate = undefined;
+  };
   const clock = o.clock ?? (() => performance.now());
   const sleep = o.sleep ?? defaultSleep;
-  const maxWait = o.maxWaitMs ?? 30_000;
+  // The gateway already rotates keys. Avoid a second 30s cooldown/replay on the desktop.
+  const maxWait = o.maxWaitMs ?? (gatewayAccount ? 0 : 30_000);
   const maxTotal = o.maxTotalMs ?? 90_000;
   const attemptMs = o.attemptTimeoutMs ?? 60_000;
   const routing = o.routing ?? "priority";
@@ -215,6 +257,11 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
   const readyAt = (s: Slot) => (deadKeys.has(s.keyId) ? Infinity : Math.max(slotUntil.get(s.id) ?? 0, modelUntil.get(s.model) ?? 0));
 
   const record = (model: string, total: number, ttft?: number) => {
+    if (!lat.has(model) && lat.size >= 128) {
+      // Unconfigured fallback names are useful for stats, but cannot grow the pool indefinitely.
+      const oldest = lat.keys().next().value;
+      if (oldest !== undefined) lat.delete(oldest);
+    }
     const l = lat.get(model) ?? lat.set(model, { recent: [], n: 0 }).get(model)!;
     l.total = ewma(l.total, total);
     if (ttft !== undefined) { l.ttft = ewma(l.ttft, ttft); l.recent.push(ttft); if (l.recent.length > WINDOW) l.recent.shift(); }
@@ -238,40 +285,64 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
 
   /** Shared failover loop; `call` runs one attempt on a slot, `onFail` lets streaming discard partial output. */
   async function run(
-    req: GenerateRequest,
+    input: GenerateRequest,
     call: Call,
     sink?: { emit(d: StreamDelta): void; onFail(): void },
   ): Promise<Message> {
     const errors: string[] = [];
     const reasons = new Map<string, UnavailableReason>();
     const startedAt = now();
-    let fatals = 0;
-    let malformed: { model: string; error: MalformedFunctionCallError } | undefined;
+    let lastRequestId: string | undefined;
+    const fatalSlots = new Set<Slot>();
+    let lastFatal: { error: unknown } | undefined;
     let waited = 0;
     const turn = rr++;
+    const deadline = new Error("Model request time budget exceeded");
+    const deadlineAt = clock() + maxTotal;
+    const check = (signal: AbortSignal) => {
+      signal.throwIfAborted();
+      if (clock() >= deadlineAt) throw deadline;
+    };
 
-    const unavailable = (retryAfterMs?: number) => {
+    const unavailable = (retryAfterMs?: number, timedOut = false) => {
       const counts: Record<UnavailableReason, number> = { quota: 0, overload: 0, auth: 0, model: 0, network: 0 };
       for (const r of reasons.values()) counts[r]++;
-      const cause = (Object.keys(counts) as UnavailableReason[]).reduce((a, b) => (counts[b] > counts[a] ? b : a), "quota" as UnavailableReason);
+      let cause: UnavailableReason | "unknown" = timedOut ? "network" : "unknown";
+      for (const observed of Object.keys(counts) as UnavailableReason[]) {
+        if (counts[observed] > (cause === "unknown" ? 0 : counts[cause])) cause = observed;
+      }
       return new ModelsUnavailableError(
         { counts, slots: slots.length, keys: new Set(slots.map((x) => x.keyId)).size, models: new Set(slots.map((x) => x.model)).size, retryAfterMs, cause },
         errors.length ? [...new Set(errors)].join(", ") : "no slot was ready",
+        lastRequestId,
       );
     };
 
+    const execute = async (signal: AbortSignal) => {
+    const req = { ...input, signal };
+    const selecting = clock();
+    const needsTools = gatewayAccount && req.tools.length > 0;
+    const candidates = needsTools ? slots.filter(s => s.model === "auto" || supportsFunctions(s.model)) : slots;
+    if (needsTools && !candidates.length) throw new Error("No configured model has verified native tool support. Check your AiMagic models.");
+    const lastModel = req.messages.findLast(m => m.role === "model");
+    const continuation = needsTools && lastModel?.parts.some(p => p.type === "call") ? receivedAiMagicModel(lastModel) : undefined;
+    const rank = (s: Slot) => s.model === continuation ? -1 : rankModel(s.model, needsTools, !!req.thinking);
     /** Bookkeeping for one failed attempt; throws when the error should surface. */
     const handleFail = (slot: Slot, e: unknown) => {
       sink?.onFail();
       redactError(e);
       if (req.signal?.aborted) throw e;
-      if (e instanceof MalformedFunctionCallError) {
-        errors.push(`${slot.id}: malformed tool call`);
-        st.fallbacks++;
-        o.onFallback?.(slot.id, "fatal", e);
-        if (malformed) throw e;
-        malformed = { model: slot.model, error: e };
-        return;
+      lastRequestId = supportRequestId((e as { requestId?: unknown } | null)?.requestId) ?? lastRequestId;
+      // A malformed turn is terminal. A new inference could repeat actions already completed in this turn.
+      if (isMalformedFunctionCall(e) || isMalformedResponse(e) || isAiMagicInputRejection(e) || (e instanceof AiMagicError && e.code === "EMPTY_STREAM_OUTPUT")) throw e;
+      const gate = gatewayAccount ? aiMagicAccountGate(e) : undefined;
+      if (gate && e instanceof AiMagicError) {
+        if (gate.retryAfterMs !== undefined) accountGate = {
+          code: gate.code, status: e.status, until: now() + gate.retryAfterMs,
+        };
+        throw new AiMagicError(accountGateMessages[gate.code], {
+          ...gate, status: e.status, requestId: supportRequestId(e.requestId),
+        });
       }
       const kind = classify(e);
       errors.push(`${slot.id}: ${kind}`);
@@ -280,7 +351,9 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
       o.onFallback?.(slot.id, kind, e);
       if (kind === "fatal") {
         // Probably a bad request; give one other model a chance, then surface it.
-        if (++fatals >= 2) throw e;
+        fatalSlots.add(slot);
+        lastFatal = { error: e };
+        if (fatalSlots.size >= 2) throw e;
       } else if (kind === "auth") deadKeys.add(slot.keyId);
       else if (kind === "model") modelUntil.set(slot.model, now() + COOLDOWN_MS.model);
       else if (kind === "transient" && isOverload(e)) modelUntil.set(slot.model, now() + OVERLOAD_MS);
@@ -300,15 +373,15 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
       const cancelOthers = (keep: Attempt) => {
         for (const x of atts) if (x !== keep && !x.done) { x.cancelled = true; x.ac.abort(new Error("hedge: another attempt won")); }
       };
-      const claim = (a: Attempt) => {
-        if (winner || a.cancelled) return;
+      const claim = (a: Attempt, substantive = false) => {
+        if (winner || a.cancelled || req.signal.aborted || clock() >= deadlineAt) return;
         winner = a;
         clearTimeout(hedgeTimer);
-        a.ttft = clock() - a.t0;
+        if (substantive) a.ttft = clock() - a.t0;
         cancelOthers(a);
         if (a.hedge) st.hedgesWon++;
         for (const d of a.buf.splice(0)) sink?.emit(d);
-        req.onFirstChunk?.();
+        if (substantive || !sink) req.onFirstChunk?.();
       };
       const start = (slot: Slot, hedge: boolean): Attempt => {
         used.add(slot);
@@ -320,20 +393,20 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
         // so after any failure (or on another model) we replay the portable parts instead.
         const messages = !clean && slot.model === primary.model ? req.messages : req.messages.map(({ raw, ...m }) => m);
         const a: Attempt = { slot, ac, buf: [], t0: clock(), cancelled: false, done: false, hedge, promise: undefined as any };
+        let attemptSignal: AbortSignal | undefined;
         const hooks = {
           delta: (d: StreamDelta) => {
+            if (a.done || a.cancelled || attemptSignal?.aborted || ac.signal.aborted || req.signal.aborted || clock() >= deadlineAt) return;
             if (winner === a) return sink?.emit(d);
-            if (winner || a.cancelled) return;
+            if (winner) return;
             a.buf.push(d);
-            if (d.type === "text" || d.type === "thought") claim(a);
+            if ((d.type === "text" || d.type === "thought") && d.text.length > 0) claim(a, true);
           },
-          chunk: () => claim(a),
         };
-        const system = malformed ? `${req.system}\n\n${TOOL_CALL_REPAIR}` : req.system;
         a.promise = guarded(ac.signal, attemptMs, async (signal, touch) => {
-          const reply = await call(slot, { ...req, system, messages, signal }, touch, hooks);
-          // Even a partial reply with text or calls is invalid when this finish reason is set.
-          if (reply.finishReason === "MALFORMED_FUNCTION_CALL") throw new MalformedFunctionCallError();
+          attemptSignal = signal;
+          const reply = await call(slot, { ...req, messages, signal, onFirstChunk: undefined }, touch, hooks);
+          assertProviderCalls(reply);
           return reply;
         }).then(
           (m) => (req.signal?.removeEventListener("abort", link), { ok: true as const, m }),
@@ -346,7 +419,9 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
       try {
         start(primary, false);
         let hedgeFired: Promise<"hedge"> | undefined;
-        const delay = hedgeDelay(primary.model);
+        // Legacy AiMagic admission charges independent requests and has no idempotent hedge receipt.
+        // Keep non-gateway hedges unchanged, but never launch a second gateway request in parallel.
+        const delay = gatewayAccount ? 0 : hedgeDelay(primary.model);
         if (delay > 0) hedgeFired = new Promise((res) => { hedgeTimer = hasTimer(setTimeout(() => res("hedge"), delay)); });
         let hedgeDone = !hedgeFired;
         for (;;) {
@@ -355,10 +430,14 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
           const events: Promise<any>[] = live.map((a) => a.promise.then((r) => ({ a, r })));
           if (!hedgeDone && !winner && hedgeFired) events.push(hedgeFired);
           const ev = await Promise.race(events);
+          check(req.signal);
           if (ev === "hedge") {
             hedgeDone = true;
+            // Let an already-dispatched request finish, but don't launch a new
+            // same-account hedge after another request found the account limited.
+            if (accountGate && accountGate.until > now()) continue;
             const t = now();
-            const next = ready.find((s) => !used.has(s) && readyAt(s) <= t);
+            const next = ready.find((s) => !used.has(s) && !fatalSlots.has(s) && readyAt(s) <= t);
             if (next && !req.signal?.aborted) { st.hedgesStarted++; start(next, true); }
             continue;
           }
@@ -367,7 +446,7 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
           if (r.ok) {
             claim(a); // non-streaming (or silent) replies win on completion
             if (winner !== a) continue; // lost the race while finishing
-            record(a.slot.model, clock() - a.t0, a.ttft !== undefined && sink ? a.ttft : undefined);
+            record(receivedAiMagicModel(r.m) ?? a.slot.model, clock() - a.t0, a.ttft !== undefined && sink ? a.ttft : undefined);
             return r.m;
           }
           if (a.cancelled) continue;
@@ -380,27 +459,40 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
     }
 
     for (;;) {
-      if (req.signal?.aborted) throw req.signal.reason ?? new Error("Aborted");
+      check(req.signal);
       const t = now();
-      const ready = order(slots.filter((s) => readyAt(s) <= t), turn);
+      const ready = order(candidates.filter((s) => !fatalSlots.has(s) && readyAt(s) <= t), turn);
+      if (gatewayAccount) ready.sort((a, b) => rank(a) - rank(b));
+      if (waited === 0) req.measure?.("selectionMs", clock() - selecting);
       const used = new Set<Slot>();
       for (;;) {
-        const eligible = ready.filter((slot) => !used.has(slot) && readyAt(slot) <= now());
-        const slot = (malformed && eligible.find((candidate) => candidate.model !== malformed?.model)) || eligible[0];
+        check(req.signal);
+        checkAccountGate();
+        const eligible = ready.filter((slot) => !used.has(slot) && !fatalSlots.has(slot) && readyAt(slot) <= now());
+        const slot = eligible[0];
         if (!slot) break;
         const m = await attempt(slot, eligible, used);
         if (m) return m;
       }
       // Nothing worked (or nothing was ready). Wait for the soonest recovery rather than failing.
-      const next = Math.min(...slots.map(readyAt));
+      const next = Math.min(...candidates.filter((s) => !fatalSlots.has(s)).map(readyAt));
       const wait = next - now();
       if (!Number.isFinite(next) || waited + wait > maxWait || now() - startedAt + wait > maxTotal) {
-        if (malformed) throw malformed.error;
+        if (lastFatal) throw lastFatal.error;
         throw unavailable(Number.isFinite(next) ? Math.max(wait, 0) : undefined);
       }
       const ms = Math.max(wait, 0);
       await sleep(ms, req.signal);
       waited += ms;
+    }
+    };
+    try {
+      return await guarded(input.signal, maxTotal, execute, deadline);
+    } catch (error) {
+      if (input.signal?.aborted) throw input.signal.reason;
+      if (error !== deadline) throw error;
+      sink?.onFail();
+      throw unavailable(undefined, true);
     }
   }
 
@@ -413,15 +505,14 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
         (slot, request, touch, att) => {
           const p = slot.provider;
           if (!p.stream) return p.generate(request).then((m) => {
-            if (m.finishReason === "MALFORMED_FUNCTION_CALL") return m;
+            assertProviderCalls(m);
             if (m.thoughts) att.delta({ type: "thought", text: m.thoughts });
             const t = m.parts.map((x) => (x.type === "text" ? x.text : "")).join("");
             if (t) att.delta({ type: "text", text: t });
-            att.chunk();
             return m;
           });
-          // onFirstChunk is routed through the race: only the winning attempt reaches the caller's callback.
-          return p.stream({ ...request, onFirstChunk: att.chunk }, (d) => { touch(); att.delta(d); });
+          // Transport-level first-chunk notifications can be metadata only.
+          return p.stream(request, (d) => { touch(); att.delta(d); });
         },
         {
           emit: (d) => { if (d.type === "text" || d.type === "thought") emitted = true; onDelta(d); },
@@ -435,23 +526,6 @@ export function fallbackPool(slots: Slot[], o: PoolOptions = {}): PoolProvider {
     }),
   };
   return pool;
-}
-
-/**
- * Models are priority-ordered (first = preferred). For each model, keys are tried in
- * order, with the starting key rotated per slot group so load spreads across keys.
- */
-export function geminiPool(opts: { keys: string[]; models: string[] }, pool: PoolOptions = {}): PoolProvider {
-  if (!opts.keys.length) throw new Error("No Gemini API keys configured");
-  opts.keys.forEach(registerSecret);
-  if (!opts.models.length) throw new Error("No Gemini models configured");
-  const slots: Slot[] = opts.models.flatMap((model, mi) =>
-    opts.keys.map((_, ki) => {
-      const k = (ki + mi) % opts.keys.length; // rotate start per model
-      return { id: `${model}#${k + 1}`, keyId: `key${k + 1}`, model, provider: gemini({ apiKey: opts.keys[k], model }) };
-    }),
-  );
-  return fallbackPool(slots, pool);
 }
 
 /**
@@ -471,9 +545,9 @@ export function aimagicPool(
     id: `aimagic:${model}#${idx + 1}`,
     keyId: "aimagic",
     model,
-    provider: aimagicModel({ token, baseUrl: opts.baseUrl, model: model === "auto" ? undefined : model, fetchImpl: opts.fetchImpl }),
+    provider: aimagicModel({ token, baseUrl: opts.baseUrl, model: model === "auto" ? undefined : model, fetchImpl: opts.fetchImpl, verifyTools: true }),
   }));
-  return fallbackPool(slots, pool);
+  return createFallbackPool(slots, pool, true);
 }
 
 const pools = new Map<string, PoolProvider>();
@@ -497,8 +571,15 @@ export function aimagicPoolFromEnv(env = process.env, pool: PoolOptions = {}): P
   };
   const make = () => aimagicPool({ token, baseUrl, models: models.length ? models : undefined }, opts);
   if (pool.onFallback || pool.now || pool.sleep || pool.clock) return make();
-  const id = JSON.stringify(["aimagic", token.slice(-8), baseUrl, models, opts]);
-  return pools.get(id) ?? (pools.set(id, make()), pools.get(id)!);
+  const sessionId = createHash("sha256").update(token).digest("hex");
+  const id = JSON.stringify(["aimagic", sessionId, baseUrl, models, opts]);
+  const existing = pools.get(id);
+  if (existing) return existing;
+  const next = make();
+  // Bound the number of old session-bound providers retained in this desktop process.
+  if (pools.size >= 8) pools.delete(pools.keys().next().value!);
+  pools.set(id, next);
+  return next;
 }
 
 /**
@@ -510,11 +591,11 @@ export function geminiPoolFromEnv(env = process.env, pool: PoolOptions = {}): Po
 }
 
 /** Fire-and-forget TLS/DNS preconnect to the AiMagic backend so the first real request skips the handshake. */
-export function prewarm(host = `${normalizeBaseUrl(process.env.AIMAGIC_BASE_URL || DEFAULT_AIMAGIC_BASE_URL)}/health`): void {
+export function prewarm(): void {
   try {
     const ac = new AbortController();
     const t = setTimeout(() => ac.abort(), 5000);
     t.unref?.();
-    fetch(host, { method: "GET", signal: ac.signal }).then(() => clearTimeout(t), () => clearTimeout(t));
+    gatewayFetch(process.env.AIMAGIC_BASE_URL, "/health", { method: "GET", signal: ac.signal }).then(() => clearTimeout(t), () => clearTimeout(t));
   } catch { /* best effort */ }
 }

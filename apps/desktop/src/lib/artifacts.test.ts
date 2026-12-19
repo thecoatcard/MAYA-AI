@@ -1,11 +1,25 @@
 import { describe, expect, it } from "vitest";
-import { artType, extOf, filterByTypes, renamedPath, searchArtifacts, sortArtifacts, typeCounts, validateName, withRenamed, withoutPath } from "./artifacts.js";
+import { artType, artifactRowShortcut, ownsArtifactRename, extOf, filterByTypes, renamedPath, searchArtifacts, sortArtifacts, typeCounts, validateName, withRenamed, withoutPath } from "./artifacts.js";
 import type { ArtifactInfo } from "./types.js";
 
 const a = (name: string, size = 1, modifiedAt = 1, dir = "out/"): ArtifactInfo => ({ path: dir + name, name, kind: "other", size, modifiedAt });
 const list = [a("deck.pptx", 500, 3), a("Report.PDF", 100, 5), a("notes.md", 5, 1), a("app.ts", 50, 4), a("pic.PNG", 900, 2), a("data.bin", 7, 6), a("plan.docx", 20, 7), a("sheet.xlsx", 30, 8)];
 
 describe("artifacts", () => {
+  it("leaves Delete and F2 to the rename input but keeps them for files", () => {
+    expect(artifactRowShortcut("Delete", true)).toBeNull();
+    expect(artifactRowShortcut("Delete", false, { tagName: "INPUT", isContentEditable: false })).toBeNull();
+    expect(artifactRowShortcut("F2", true)).toBeNull();
+    expect(artifactRowShortcut("Delete", false)).toBe("delete");
+    expect(artifactRowShortcut("F2", false)).toBe("rename");
+  });
+  it("ignores stale rename receipts after Escape, a different editor, or workspace change", () => {
+    const original = Symbol("same file");
+    expect(ownsArtifactRename(original, original, 1, 1)).toBe(true);
+    expect(ownsArtifactRename(Symbol("same file"), original, 1, 1)).toBe(false);
+    expect(ownsArtifactRename(null, original, 1, 1)).toBe(false);
+    expect(ownsArtifactRename(original, original, 2, 1)).toBe(false);
+  });
   it("classifies by extension, case-insensitively", () => {
     expect(list.map(artType)).toEqual(["slides", "pdf", "md", "code", "image", "other", "doc", "sheet"]);
     expect(extOf("archive.tar.gz")).toBe("gz");

@@ -41,8 +41,8 @@ export function useAction() {
 }
 
 /** Side panel used for reviews, details and forms. Focus moves to its heading on open; Escape closes it. */
-export function Drawer({ title, subtitle, onClose, children, actions }: { title: string; subtitle?: ReactNode; onClose: () => void; children: ReactNode; actions?: ReactNode }) {
-  return <Dialog open title={title} description={subtitle} onClose={onClose} size="lg" footer={actions} className="ext-dialog">{children}</Dialog>;
+export function Drawer({ title, subtitle, onClose, children, actions, managed, busy }: { title: string; subtitle?: ReactNode; onClose: () => void; children: ReactNode; actions?: ReactNode; managed?: boolean; busy?: boolean }) {
+  return <Dialog open title={title} description={subtitle} onClose={onClose} size="lg" footer={actions} busy={busy} className={managed ? "ext-managed-dialog" : "ext-dialog"}>{children}</Dialog>;
 }
 
 export const InlineError = ({ message }: { message: string | null }) => (message ? <UiBanner tone="error">{message}</UiBanner> : null);

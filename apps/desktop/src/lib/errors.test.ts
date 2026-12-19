@@ -25,6 +25,17 @@ describe("groupRows", () => {
   it("passes the error card through with the last user text for retry", () => {
     const error = { kind: "models_quota", title: "t", message: "m", retryable: true };
     const rows = groupRows([{ kind: "msg", id: "1", role: "user", text: "hello" }, { kind: "notice", id: "2", text: "Error", error }], {});
-    expect(rows[1]).toMatchObject({ kind: "notice", error, retryText: "hello" });
+    expect(rows[1]).toMatchObject({ kind: "notice", error, retryText: { role: "user", text: "hello" } });
+  });
+  it("retries the request that failed even when an independent check arrived later", () => {
+    const error = { kind: "models_quota", title: "t", message: "m", retryable: true };
+    const rows = groupRows([
+      { kind: "msg", id: "1", role: "user", text: "fetch inbox" },
+      { kind: "work", id: "2", turnId: "mail" },
+      { kind: "msg", id: "3", role: "user", text: "is Notion connected?" },
+      { kind: "work", id: "4", turnId: "check" },
+      { kind: "notice", id: "5", turnId: "mail", text: "Error", error },
+    ], {});
+    expect(rows.at(-1)).toMatchObject({ retryText: { id: "1", text: "fetch inbox" } });
   });
 });

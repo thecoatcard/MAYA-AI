@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build
+        run: pnpm build
+
+      - name: Test
+        run: pnpm test
+
+      - name: Mocked connector product contracts
+        if: runner.os == 'Linux'
+        run: >-
+          pnpm exec vitest run
+          packages/rag/src/rag.test.ts packages/tools-github/src/index.test.ts
+          packages/tools-gmail/src/gmail.test.ts packages/tools-notion/src/markdown.test.ts
+          packages/tools-office/src/xlsxStructure.test.ts packages/tools-web/src/html.test.ts packages/mcp/src/units.test.ts
+          -t 'finds an exact identifier|separates GitHub total|decodes RFC2047|preserves mixed nested list|extracts sheets|parses direct and uddg|merges user'
+
+      - name: Desktop Backend compatibility contract (offline fixtures only)
+        if: runner.os == 'Windows' && github.event_name == 'pull_request'
+        run: pnpm exec vitest run apps/desktop/scripts/backend-contract.test.ts
+
+      - name: Disposable packaged Windows product smoke (no install or publication)
+        if: runner.os == 'Windows' && github.event_name == 'pull_request'
+        run: pnpm --filter @coatcard/desktop package:win --product-only

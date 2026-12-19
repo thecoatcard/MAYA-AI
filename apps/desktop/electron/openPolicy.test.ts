@@ -62,7 +62,8 @@ describe("sanitizeState", () => {
     expect(sanitizeState({ width: 1000, height: 700, x: 5000, y: 5000 }, displays).x).toBeUndefined();
     expect(sanitizeState({ width: NaN, height: "x", x: "1", y: 2 }, displays)).toEqual(DEFAULT_STATE);
     expect(sanitizeState({ width: 1000, height: 700, maximized: true }, displays).maximized).toBe(true);
-    expect(sanitizeState({ width: 99999, height: 99999 }, displays)).toMatchObject({ width: 10000, height: 10000 });
+    expect(sanitizeState({ width: 99999, height: 99999 }, displays)).toMatchObject({ width: 1920, height: 1080 });
+    expect(sanitizeState({ width: 99999, height: 99999 }, [])).toMatchObject({ width: 10000, height: 10000 });
   });
 });
 

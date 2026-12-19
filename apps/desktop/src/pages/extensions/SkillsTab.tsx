@@ -5,7 +5,7 @@ import { BookIcon, CheckIcon, LockIcon } from "../../components/Icons.js";
 import { Markdown } from "../../lib/markdown.js";
 import { formatSize } from "../../lib/format.js";
 import { useTransport, type RequestState } from "../../hooks/useTransport.js";
-import { Table } from "../../ui/index.js";
+import { Dialog, Table } from "../../ui/index.js";
 import {
   SKILL_STATUS_TONE, filterSkills, isClaudeFolderSkill, skillCanToggle, splitSkillGroups, skillNeedsReview, skillScopeChips, skillWarningChips,
   type SkillDetail, type SkillInfo, type SkillsList,
@@ -35,12 +35,12 @@ function SkillReview({ target, onClose, onDone }: { target: SkillInfo; onClose: 
   const warns = skillWarningChips(s);
 
   return (
-    <Drawer title={s.name} onClose={onClose} subtitle={review ? "Review before enabling" : "Skill details"}
-      actions={d && (
+    <Drawer title={s.name} onClose={onClose} subtitle={review ? "Review before enabling" : "Skill details"} managed busy={!!act.busy}
+      actions={(
         <>
-          {can && s.status === "disabled" && <button type="button" className="btn primary" disabled={!!act.busy} onClick={() => void enable()}><CheckIcon size={16} /> {review ? "Approve & enable" : "Enable"}</button>}
-          {can && s.status === "enabled" && <button type="button" className="btn" disabled={!!act.busy} onClick={() => void disable()}>Disable</button>}
-          <button type="button" className="btn ghost" onClick={onClose}>Close</button>
+          {d && can && s.status === "disabled" && <button type="button" className="btn primary" disabled={!!act.busy} onClick={() => void enable()}><CheckIcon size={16} /> {review ? "Approve & enable" : "Enable"}</button>}
+          {d && can && s.status === "enabled" && <button type="button" className="btn" disabled={!!act.busy} onClick={() => void disable()}>Disable</button>}
+          <button type="button" className="btn ghost" disabled={!!act.busy} onClick={onClose}>Close</button>
         </>
       )}>
       <div className="ext-chips">
@@ -54,7 +54,7 @@ function SkillReview({ target, onClose, onDone }: { target: SkillInfo; onClose: 
       {s.reason && <p className="muted small">{s.reason}</p>}
       {s.shadowedBy && <p className="muted small">Hidden by the skill of the same name in {s.shadowedBy}. It cannot be enabled.</p>}
       {review && s.status === "disabled" && (
-        <Banner tone="warn">{isClaudeFolderSkill(s) ? "This skill comes from a Claude Code folder and is off by default." : "This skill comes from the project folder, so it is shared repository content."} Read the whole SKILL.md below. Approving pins this exact file: if it changes later, the skill turns off again.</Banner>
+        <Banner tone="warn">{s.overridesBuiltin ? "This skill overrides a built-in skill, so it is off until reviewed." : isClaudeFolderSkill(s) ? "This skill comes from a Claude Code folder and is off by default." : "This skill comes from the project folder, so it is shared repository content."} Read the whole SKILL.md below. Approving pins this exact file: if it changes later, the skill turns off again.</Banner>
       )}
       {s.changed && <Banner tone="warn">SKILL.md changed since you approved it. Review the current text before enabling it again.</Banner>}
       {d && (
@@ -97,7 +97,7 @@ function SkillList({ items, label, sel, busy, onOpen, onToggle }: { items: Skill
           <td><button type="button" className="task-open" onClick={() => onOpen(s)} aria-label={`${review ? "Review" : "Details for"} ${s.name}`}><span className="card-title">{s.name}</span><span className="muted small ext-clamp">{s.description}</span>{s.status === "disabled" && s.reason && <span className="muted small">{s.reason}</span>}</button></td>
           <td><div className="ext-chips"><Chips chips={skillScopeChips(s)} /><Chips chips={skillWarningChips(s)} /></div></td>
           <td><ChipEl c={{ label: s.status, tone: SKILL_STATUS_TONE[s.status], title: s.reason }} icon={review && s.status === "disabled" ? <LockIcon size={12} /> : undefined} /></td>
-          <td><Switch on={s.status === "enabled"} disabled={!toggleable || busy === key(s)} label={`${s.status === "enabled" ? "Disable" : review ? "Review and enable" : "Enable"} ${s.name}`} title={!toggleable ? (s.reason ?? `This skill is ${s.status}`) : review ? "Opens the review first" : undefined} onChange={() => onToggle(s)} /></td>
+          <td>{toggleable && review && s.status === "disabled" ? <button type="button" className="btn small" aria-label={`Review and enable ${s.name}`} onClick={() => onOpen(s)}>Review &amp; enable</button> : <Switch on={s.status === "enabled"} disabled={!toggleable || busy === key(s)} label={`${s.status === "enabled" ? "Disable" : "Enable"} ${s.name}`} title={!toggleable ? (s.reason ?? `This skill is ${s.status}`) : undefined} onChange={() => onToggle(s)} />}</td>
         </tr>;
       })}</tbody>
     </Table>
@@ -107,6 +107,7 @@ function SkillList({ items, label, sel, busy, onOpen, onToggle }: { items: Skill
 export function SkillsTab({ r, onChanged }: { r: RequestState<SkillsList>; onChanged: () => void }) {
   const tp = useTransport();
   const [q, setQ] = useState("");
+  const [adding, setAdding] = useState(false);
   const [sel, setSel] = useState<SkillInfo | null>(null);
   const act = useAction();
   const list = useMemo(() => filterSkills(r.data?.skills ?? [], q), [r.data, q]);
@@ -121,11 +122,20 @@ export function SkillsTab({ r, onChanged }: { r: RequestState<SkillsList>; onCha
   return (
     <div className="ext-tab">
       <Banner>Project skills are off until you approve them. Skills can only run scripts through the normal, permission-gated terminal.</Banner>
+      <Dialog open={adding} title="Add a project skill" onClose={() => setAdding(false)} className="ext-managed-dialog"
+        description="Project skills are created as files in your workspace."
+        footer={<button type="button" className="btn primary" onClick={() => setAdding(false)}>Done</button>}>
+        <ol className="ext-list">
+          <li>Write its goal and reusable instructions in <code>.coatcard/skills/&lt;name&gt;/SKILL.md</code>. Add <code>name</code> and <code>description</code> in the front matter.</li>
+          <li>Refresh Extensions, open the skill, and review the file and warnings before enabling. Approval is tied to the reviewed file, not a tool grant.</li>
+          <li>When enabled and available for manual use, choose <code>/skill:&lt;name&gt;</code> in Chat. Normal tool permissions still apply.</li>
+        </ol>
+      </Dialog>
       <RequestStatus r={r} what="skills" />
       {r.data && (
         <div className={`art-layout${sel ? " has-drawer" : ""}`}>
           <div className="art-main">
-            <div className="art-toolbar"><SearchBox value={q} onChange={setQ} label="Search skills" placeholder="Search skills by name or description" /></div>
+            <div className="art-toolbar ext-list-toolbar"><SearchBox value={q} onChange={setQ} label="Search skills" placeholder="Search skills by name or description" /><button type="button" className="btn" onClick={() => setAdding(true)}>Add a skill</button></div>
             <InlineError message={act.error} />
             {r.data.skills.length === 0
               ? <EmptyCard icon={BookIcon} title="No skills found">Add a folder with a SKILL.md to .coatcard/skills in your project, or to your user skills folder, then refresh.</EmptyCard>

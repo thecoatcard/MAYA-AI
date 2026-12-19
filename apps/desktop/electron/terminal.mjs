@@ -120,7 +120,9 @@ export function registerTerminalIpc({ ipcMain, guard, getDirectory, spawn = (...
   });
   bind("terminal_input", (event, args) => {
     if (typeof args?.data !== "string" || args.data.length > 65536) throw new Error("Terminal input is too large.");
-    get(event.sender, args.id)?.pty?.write(args.data);
+    const pty = get(event.sender, args.id)?.pty;
+    if (!pty) throw new Error("Terminal session ended. Open a new terminal.");
+    try { pty.write(args.data); } catch { throw new Error("Terminal session ended. Open a new terminal."); }
   });
   bind("terminal_resize", (event, args) => {
     if (!dimensions(args?.cols, args?.rows)) return;
