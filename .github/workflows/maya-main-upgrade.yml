@@ -2,20 +2,30 @@ name: Maya Windows upgrade verification (no release)
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   windows-package-smoke:
-    if: github.repository == 'thecoatcard/MAYA-AI' && github.ref == 'refs/heads/main'
+    if: >-
+      github.repository == 'thecoatcard/MAYA-AI' &&
+      (github.ref == 'refs/heads/main' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.number == 21 &&
+      github.event.pull_request.head.repo.full_name == 'thecoatcard/MAYA-AI' &&
+      github.event.pull_request.head.ref == 'review/coatcardai-verified-4a9174e'))
     runs-on: windows-latest
     timeout-minutes: 40
     env:
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      MAYA_TEST_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+          ref: ${{ env.MAYA_TEST_SHA }}
       - uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa
         with:
           version: 9.15.9
@@ -42,7 +52,7 @@ jobs:
           if (-not $IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
             throw 'Run only on a disposable GitHub-hosted Windows machine'
           }
-          if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA) { throw 'Checkout does not match triggering commit' }
+          if ((git rev-parse HEAD).Trim() -cne $env:MAYA_TEST_SHA) { throw 'Checkout does not match triggering commit' }
           $prefix = Join-Path $env:RUNNER_TEMP ('coatcard-upgrade-' + [guid]::NewGuid().ToString('N'))
           New-Item -ItemType Directory -Path $prefix | Out-Null
           $from = Join-Path $prefix 'Maya-AI-Setup-0.2.0-x64.exe'
@@ -137,7 +147,7 @@ jobs:
           Write-Host 'Public 0.2.0 -> test 0.2.1 upgrade, profile preservation and manifest SHA-512 passed without live update requests'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: maya-upgrade-test-${{ github.sha }}
+          name: maya-upgrade-test-${{ env.MAYA_TEST_SHA }}
           path: |
             apps/desktop/release/Maya-AI-Setup-0.2.1-x64.exe
             apps/desktop/release/Maya-AI-Setup-0.2.1-x64.exe.blockmap
